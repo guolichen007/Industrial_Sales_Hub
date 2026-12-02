@@ -6,7 +6,8 @@ from rest_framework.routers import DefaultRouter
 from apps.accounts import views as acc
 from apps.audit.views import AuditViewSet
 from apps.common.dashboard import DashboardView
-from apps.contracts.views import ContractDocumentViewSet, ContractLineViewSet, ContractRevisionViewSet, OrderViewSet
+from apps.contracts.views import (ContractDocumentViewSet, ContractLineViewSet, ContractRevisionViewSet, FinanceOrdersView, FinanceRetentionDueView,
+                                      FinanceReverseView, OrderFinanceView, OrderInvoicesView, OrderPaymentsView, OrderRetentionsView, OrderViewSet)
 from apps.files import views as files
 from apps.imports import views as imports
 from apps.organizations import views as org
@@ -78,6 +79,15 @@ api = [
     path("dashboard/", DashboardView.as_view()),
     path("case-preview/", perf.CasePreviewView.as_view()),
     # R02-06：客户业绩六字段导出（preview/pdf/xlsx；权限与授权在视图内复核）
+    # R02-08：财务执行明细（受控财务视图/登记/冲销/质保金到期工作台）
+    path("orders/<int:pk>/finance/", OrderFinanceView.as_view()),
+    path("orders/<int:pk>/payments/", OrderPaymentsView.as_view()),
+    path("orders/<int:pk>/invoices/", OrderInvoicesView.as_view()),
+    path("orders/<int:pk>/retentions/", OrderRetentionsView.as_view()),
+    path("finance/payments/<int:pk>/reverse/", FinanceReverseView.as_view(), {"kind": "payments"}),
+    path("finance/invoices/<int:pk>/reverse/", FinanceReverseView.as_view(), {"kind": "invoices"}),
+    path("finance/orders/", FinanceOrdersView.as_view()),
+    path("finance/retention-due/", FinanceRetentionDueView.as_view()),
     path("performances/customer-export/preview/", perf.CustomerExportView.as_view(), {"kind": "preview"}),
     path("performances/customer-export/pdf/", perf.CustomerExportView.as_view(), {"kind": "pdf"}),
     path("performances/customer-export/xlsx/", perf.CustomerExportView.as_view(), {"kind": "xlsx"}),

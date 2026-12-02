@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { get, post, qs, todayBusinessDate } from "../api";
+import { dt, get, money, post, qs, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
 import { EXECUTION_PHASES, msLabel } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, TrackStatusCell, useForm, useLoad, useToast } from "../ui";
@@ -147,6 +147,7 @@ export default function Execution() {
         {loading && !projects ? <Loading err={err} /> : (projects || []).map((p) => <ExecCard key={p.id} p={p} />)}
         {projects && projects.length === 0 && <div className="card"><div className="empty">没有符合条件的项目</div></div>}
       </div>
+      {can("finance.read") && <FinancePanel />}
       {can("order.access") && (
         <div className="card cardpad" style={{ marginTop: 20 }}>
           <div className="sectionhead"><h2>合同 / 订单确认记录</h2><small>业绩归集的唯一受控入口 · 状态机 待确认 → 已确认 → 已撤销</small></div>
@@ -195,6 +196,268 @@ function ExecCard({ p }: { p: any }) {
           {d.milestones.map((m: any) => <div key={m.id} className={"progress-tile " + (m.state === "DONE" ? "done" : m.state === "IN_PROGRESS" || m.state === "DELAYED" ? "current" : "")} title={m.note}>{m.stage}<br />{msLabel(m.state)}</div>)}
         </div>
       ) : <div className="sub">尚未建立执行节点</div>) : <div className="sub">加载中…</div>}
+    </div>
+  );
+}
+
+function PayModal({ order, onClose, onSaved }: { order: any; onClose: () => void; onSaved: () => void }) {
+  const { notify, fail } = useToast();
+  const f = useForm<any>({ kind: "ADVANCE", amount: "", received_on: todayBusinessDate(), receipt_ref: "", note_private: "", over_reason: "", retention_plan: "" });
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await post(`/orders/${order.id}/payments/`, { ...f.v, retention_plan: f.v.kind === "RETENTION_RECEIPT" ? f.v.retention_plan || null : null, request_id: `pay-${order.id}-${Date.now()}` });
+      notify("回款已登记（金额由后端权威计算）");
+      onSaved();
+    } catch (e) {
+      f.catchErr(e);
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`登记回款 · ${order.internal_code || order.order_ref || "合同"}`} onClose={onClose}
+      foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.amount} onClick={save}>登记</button></>}>
+      <div className="notice" style={{ marginBottom: 12 }}>发票与回款分开统计：开具发票不等于实际到账。质保金到账需选择对应质保金计划并计入总实收。</div>
+      <div className="fieldset">
+        <Field label="类型 *"><select className="select" {...f.bind("kind")}>
+          <option value="ADVANCE">预付款</option><option value="RECEIPT">其他回款</option><option value="RETENTION_RECEIPT">质保金到账</option>
+        </select></Field>
+        {f.v.kind === "RETENTION_RECEIPT" && (
+          <Field label="质保金计划 *" err={f.errs.retention_plan}>
+            <select className="select" {...f.bind("retention_plan")}>
+              <option value="">请选择</option>{(order.retention?.plans || []).filter((x: any) => x.status === "ACTIVE").map((x: any) => (
+                <option key={x.id} value={x.id}>V{x.version} · 计划 {money(x.amount)} · 未收 {money(x.unreceived)} · 到期 {x.due_on || "待补齐"}</option>))}
+            </select>
+          </Field>
+        )}
+        <Field label="金额 *" err={f.errs.amount}><input className="input" {...f.bind("amount")} inputMode="decimal" /></Field>
+        <Field label="实际到账日期 *" err={f.errs.received_on}><input className="input" type="date" {...f.bind("received_on")} /></Field>
+        <Field label="凭据号" hint="同一合同下有效凭据号不能重复"><input className="input" {...f.bind("receipt_ref")} /></Field>
+        <Field label="超收例外说明" full hint="回款将超过合同应收时必填（确属多付/代付等例外）"><input className="input" {...f.bind("over_reason")} /></Field>
+        <Field label="内部备注（不进入销售视图）" full><textarea className="input textarea" {...f.bind("note_private")} /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+function InvoiceModal({ order, onClose, onSaved }: { order: any; onClose: () => void; onSaved: () => void }) {
+  const { notify, fail } = useToast();
+  const f = useForm({ kind: "VAT", invoice_number: "", issued_on: todayBusinessDate(), gross_amount: "", note_private: "" });
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await post(`/orders/${order.id}/invoices/`, { ...f.v, request_id: `inv-${order.id}-${Date.now()}` });
+      notify("开票已登记（与回款分开统计）");
+      onSaved();
+    } catch (e) {
+      f.catchErr(e);
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`登记开票 · ${order.internal_code || order.order_ref || "合同"}`} onClose={onClose}
+      foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.gross_amount} onClick={save}>登记</button></>}>
+      <div className="fieldset">
+        <Field label="票据类型"><select className="select" {...f.bind("kind")}><option value="VAT">增值税发票</option><option value="OTHER">其他票据</option></select></Field>
+        <Field label="发票/票据号" hint="同一合同下有效票号不能重复"><input className="input" {...f.bind("invoice_number")} /></Field>
+        <Field label="开票日期 *"><input className="input" type="date" {...f.bind("issued_on")} /></Field>
+        <Field label="开票金额 *" err={f.errs.gross_amount}><input className="input" {...f.bind("gross_amount")} inputMode="decimal" /></Field>
+        <Field label="内部备注" full><textarea className="input textarea" {...f.bind("note_private")} /></Field>
+      </div>
+    </Modal>
+  );
+}
+
+function RetentionModal({ order, onClose, onSaved }: { order: any; onClose: () => void; onSaved: () => void }) {
+  const { notify, fail } = useToast();
+  const f = useForm({ mode: "ratio", ratio: "0.10", amount: "", due_on: "", diff_note: "" });
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setBusy(true);
+    try {
+      await post(`/orders/${order.id}/retentions/`, {
+        manual_amount: f.v.mode === "manual",
+        ratio: f.v.mode === "ratio" ? f.v.ratio : "0",
+        amount: f.v.mode === "manual" ? f.v.amount : undefined,
+        due_on: f.v.due_on || null, diff_note: f.v.diff_note,
+        request_id: `ret-${order.id}-${Date.now()}`,
+      });
+      notify("质保金计划已设置（调整会生成新版本并保留历史）");
+      onSaved();
+    } catch (e) {
+      f.catchErr(e);
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title={`设置/调整质保金 · ${order.internal_code || order.order_ref || "合同"}`} onClose={onClose}
+      foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy} onClick={save}>保存计划</button></>}>
+      <div className="notice" style={{ marginBottom: 12 }}>默认金额 = 合同含税金额 × 比例（后端舍入）；协议确定金额需填写差异原因。调整 = 新版本替代旧计划，历史不丢失。</div>
+      <div className="fieldset">
+        <Field label="金额方式">
+          <select className="select" {...f.bind("mode")}><option value="ratio">按比例计算</option><option value="manual">协议确定金额</option></select>
+        </Field>
+        {f.v.mode === "ratio" ? <Field label="质保金比例" hint="0.10 表示 10%"><input className="input" {...f.bind("ratio")} /></Field>
+          : <Field label="协议金额 *" err={f.errs.amount}><input className="input" {...f.bind("amount")} inputMode="decimal" /></Field>}
+        <Field label="到期日" hint="留空 = 待补齐（不假装未来）"><input className="input" type="date" {...f.bind("due_on")} /></Field>
+        {f.v.mode === "manual" && <Field label="差异原因 *" full><input className="input" {...f.bind("diff_note")} /></Field>}
+      </div>
+    </Modal>
+  );
+}
+
+function FinancePanel() {
+  const { notify, fail } = useToast();
+  const [tab, setTab] = useState("payments");
+  const [q, setQ] = useState("");
+  const [data, reload] = useLoad(() => get<any>(`/finance/orders/${qs({ q })}`), [q], 30000);
+  const [due, setDue] = useState("all");
+  const [dueData, reloadDue] = useLoad(() => get<any>(`/finance/retention-due/${qs({ due })}`), [due], 30000);
+  const [modal, setModal] = useState<any>(null);
+  const [detail, setDetail] = useState<any>(null);
+  const [payments, setPayments] = useState<any[]>([]);
+  const [invoices, setInvoices] = useState<any[]>([]);
+  const refresh = () => (reload(), reloadDue());
+  const openDetail = (o: any) => {
+    get<any>(`/orders/${o.order_id}/finance/`).then((d) => {
+      setDetail(d);
+      setPayments(d.payments || []);
+      setInvoices(d.invoices || []);
+    }).catch(fail);
+  };
+  const reverse = async (kind: "payments" | "invoices", id: number) => {
+    const reason = prompt("冲销/冲红原因（必填，将追加反向凭证并保留历史）");
+    if (!reason) return;
+    try {
+      await post(`/finance/${kind}/${id}/reverse/`, { reason });
+      notify("已冲销（追加反向凭证，原记录保留）");
+      refresh();
+      if (detail) openDetail({ order_id: detail.order_id });
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const dueLabel: Record<string, string> = { overdue: "已逾期", today: "今日到期", "7d": "7天内到期", "30d": "30天内到期", later: "未到期", cleared: "已收清", pending: "待补齐" };
+  return (
+    <div className="card cardpad" style={{ marginTop: 20 }}>
+      <div className="sectionhead"><h2>财务执行（回款明细 / 质保金到期）</h2><small>仅负责人与财务可见 · 金额由后端权威计算 · 发票与回款分开统计</small></div>
+      {data && (
+        <div className="grid cols4" style={{ margin: "10px 0" }}>
+          <div className="card kpi"><div className="orb" /><div className="label">应收合计（待补充不计 0）</div><div className="value" style={{ fontSize: 20 }}>{data.totals.receivable ? money(data.totals.receivable) : "待补充"}</div></div>
+          <div className="card kpi"><div className="orb" /><div className="label">待收合计</div><div className="value" style={{ fontSize: 20 }}>{money(data.totals.unreceived)}</div></div>
+          <div className="card kpi"><div className="orb" /><div className="label">已实收 / 已开票</div><div className="value" style={{ fontSize: 20 }}>{money(data.totals.received)} / {money(data.totals.invoiced)}</div></div>
+          <div className="card kpi"><div className="orb" /><div className="label">质保金未收合计</div><div className="value" style={{ fontSize: 20 }}>{money(data.totals.retention_unreceived)}</div></div>
+        </div>
+      )}
+      <div className="toolbar">
+        <div className="tagline">
+          <button className={`btn mini ${tab === "payments" ? "primary" : ""}`} onClick={() => setTab("payments")}>回款明细</button>
+          <button className={`btn mini ${tab === "retention" ? "primary" : ""}`} onClick={() => setTab("retention")}>质保金到期</button>
+        </div>
+        {tab === "payments" && <input className="input" placeholder="搜索合同编号/客户/项目" value={q} onChange={(e) => setQ(e.target.value)} />}
+        {tab === "retention" && (
+          <select className="select" value={due} onChange={(e) => setDue(e.target.value)}>
+            <option value="all">全部</option><option value="overdue">已逾期/今日</option><option value="7d">7天内</option><option value="30d">30天内</option>
+          </select>
+        )}
+      </div>
+      {tab === "payments" && (
+        <div className="tablewrap">
+          <table className="data">
+            <thead><tr><th>合同</th><th>客户 / 项目</th><th className="right">应收</th><th className="right">实收</th><th className="right">未收</th><th className="right">已开票</th><th className="right">质保未收</th><th /></tr></thead>
+            <tbody>
+              {(data?.rows || []).map((o: any) => (
+                <tr key={o.order_id}>
+                  <td><b>{o.internal_code}</b>{o.order_ref && <div className="micro">{o.order_ref}</div>}</td>
+                  <td className="micro">{o.customer_name}<div>{o.project_name}</div></td>
+                  <td className="right num">{o.receivable ? money(o.receivable) : <span className="micro" style={{ color: "#b55c5c" }}>待补充</span>}</td>
+                  <td className="right num">{money(o.received)}</td>
+                  <td className="right num" style={o.over_received ? { color: "#b55c5c" } : undefined}>{o.unreceived !== null ? money(o.unreceived) : "—"}{o.over_received && " 超收"}</td>
+                  <td className="right num">{money(o.invoiced)}</td>
+                  <td className="right num">{money(o.retention.total_unreceived)}</td>
+                  <td className="rowactions">
+                    <button className="btn mini" onClick={() => setModal({ kind: "pay", order: { id: o.order_id, ...o } })}>登记回款</button>
+                    <button className="btn mini" onClick={() => setModal({ kind: "invoice", order: { id: o.order_id, ...o } })}>登记开票</button>
+                    <button className="btn mini" onClick={() => setModal({ kind: "retention", order: { id: o.order_id, ...o } })}>设置质保金</button>
+                    <button className="btn mini" onClick={() => openDetail(o)}>明细/冲销</button>
+                  </td>
+                </tr>
+              ))}
+              {data && data.rows.length === 0 && <tr><td colSpan={8} className="empty-cell">暂无已确认合同（无真实基数显示“待补充”，不伪造金额）</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {tab === "retention" && (
+        <div className="tablewrap">
+          {dueData && (
+            <div className="grid cols3" style={{ marginBottom: 10 }}>
+              <div className="card kpi"><div className="orb" /><div className="label">已逾期/今日到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets.overdue.count} 项 {money(dueData.buckets.overdue.amount)}</div></div>
+              <div className="card kpi"><div className="orb" /><div className="label">7天内到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets["7d"].count} 项 {money(dueData.buckets["7d"].amount)}</div></div>
+              <div className="card kpi"><div className="orb" /><div className="label">30天内到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets["30d"].count} 项 {money(dueData.buckets["30d"].amount)}</div></div>
+            </div>
+          )}
+          <table className="data">
+            <thead><tr><th>合同</th><th>客户 / 项目</th><th>到期日</th><th>状态</th><th className="right">计划质保金</th><th className="right">已收</th><th className="right">未收</th></tr></thead>
+            <tbody>
+              {(dueData?.rows || []).map((r: any) => (
+                <tr key={r.plan_id}>
+                  <td><b>{r.internal_code}</b></td>
+                  <td className="micro">{r.customer_name}<div>{r.project_name}</div></td>
+                  <td>{r.due_on ? dt(r.due_on) : <span className="micro" style={{ color: "#b55c5c" }}>待补齐</span>}</td>
+                  <td><span className={`chip ${r.due_status === "overdue" ? "warn" : ""}`}>{dueLabel[r.due_status] || r.due_status}</span></td>
+                  <td className="right num">{money(r.amount)}</td>
+                  <td className="right num">{money(r.received)}</td>
+                  <td className="right num">{money(r.unreceived)}</td>
+                </tr>
+              ))}
+              {dueData && dueData.rows.length === 0 && <tr><td colSpan={7} className="empty-cell">暂无符合条件的质保金计划</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {detail && (
+        <Modal title={`财务明细与冲销 · ${detail.internal_code}`} onClose={() => setDetail(null)}
+          foot={<button className="btn" onClick={() => setDetail(null)}>关闭</button>}>
+          <div className="fieldset">
+            <div className="formfield full"><label>回款记录（冲销 = 追加反向凭证，不物理删除）</label>
+              <div className="tablewrap" style={{ maxHeight: 220 }}>
+                <table className="data"><thead><tr><th>类型</th><th className="right">金额</th><th>到账日</th><th>凭据</th><th>状态</th><th /></tr></thead><tbody>
+                  {(payments || []).map((x: any) => (
+                    <tr key={x.id}><td>{x.kind_label}</td><td className="right num">{money(x.amount)}</td><td>{x.received_on}</td><td>{x.receipt_ref || "—"}</td>
+                      <td>{x.void ? "已冲销" : x.is_reversal ? "反向凭证" : "有效"}</td>
+                      <td>{!x.void && !x.is_reversal && x.kind !== "REFUND" && <button className="btn mini warn" onClick={() => reverse("payments", x.id)}>冲销</button>}</td></tr>
+                  ))}
+                  {payments.length === 0 && <tr><td colSpan={6} className="empty-cell">暂无回款</td></tr>}
+                </tbody></table>
+              </div>
+            </div>
+            <div className="formfield full"><label>开票记录（冲红 = 红字票据，开票不算回款）</label>
+              <div className="tablewrap" style={{ maxHeight: 180 }}>
+                <table className="data"><thead><tr><th>类型</th><th>票号</th><th className="right">金额</th><th>开票日</th><th>状态</th><th /></tr></thead><tbody>
+                  {(invoices || []).map((x: any) => (
+                    <tr key={x.id}><td>{x.kind_label}</td><td>{x.invoice_number || "—"}</td><td className="right num">{money(x.gross_amount)}</td><td>{x.issued_on}</td>
+                      <td>{x.void ? "已冲红" : x.is_reversal ? "红字票据" : "有效"}</td>
+                      <td>{!x.void && !x.is_reversal && <button className="btn mini warn" onClick={() => reverse("invoices", x.id)}>冲红</button>}</td></tr>
+                  ))}
+                  {invoices.length === 0 && <tr><td colSpan={6} className="empty-cell">暂无开票</td></tr>}
+                </tbody></table>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {modal?.kind === "pay" && <PayModal order={modal.order} onClose={() => setModal(null)} onSaved={() => (setModal(null), refresh())} />}
+      {modal?.kind === "invoice" && <InvoiceModal order={modal.order} onClose={() => setModal(null)} onSaved={() => (setModal(null), refresh())} />}
+      {modal?.kind === "retention" && <RetentionModal order={modal.order} onClose={() => setModal(null)} onSaved={() => (setModal(null), refresh())} />}
     </div>
   );
 }

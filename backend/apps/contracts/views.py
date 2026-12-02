@@ -5,6 +5,7 @@ from rest_framework import serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
@@ -13,7 +14,7 @@ from apps.common.roles import HasCap, can
 from apps.projects.scope import visible_projects
 
 from . import services
-from .models import ContractDocument, ContractLine, ContractRevision, OrderConfirmation, OrderSupplyLine, normalize_order_ref
+from .models import ContractDocument, ContractLine, ContractRevision, InvoiceEntry, OrderConfirmation, OrderSupplyLine, PaymentEntry, RetentionPlan, normalize_order_ref
 
 
 def _set_internal_code(order, code):
@@ -852,3 +853,286 @@ class ContractLineViewSet(viewsets.GenericViewSet):
         ln.delete()
         audit(request, "delete", "contract_line", pk, f"删除合同 {doc_code} 明细行")
         return Response(status=204)
+
+
+# ============================================================ R02-08 财务执行明细（回款/开票/质保金）
+def _payment_row(p):
+    return {"id": p.id, "kind": p.kind, "kind_label": p.get_kind_display(), "amount": str(p.amount), "currency": p.currency,
+            "received_on": p.received_on.isoformat(), "receipt_ref": p.receipt_ref, "note_private": p.note_private,
+            "retention_plan": p.retention_plan_id, "void": p.void, "is_reversal": p.is_reversal,
+            "reverse_reason": p.reverse_reason, "created_by_name": p.created_by.name if p.created_by else "",
+            "created_at": p.created_at}
+
+
+def _invoice_row(i):
+    return {"id": i.id, "kind": i.kind, "kind_label": i.get_kind_display(), "invoice_number": i.invoice_number,
+            "issued_on": i.issued_on.isoformat(), "gross_amount": str(i.gross_amount), "note_private": i.note_private,
+            "void": i.void, "is_reversal": i.is_reversal, "reverse_reason": i.reverse_reason,
+            "created_by_name": i.created_by.name if i.created_by else "", "created_at": i.created_at}
+
+
+def _finance_order(user, pk):
+    """受控财务视图的订单获取：finance.read 能力 + 可见项目范围（服务端判定）。"""
+    from apps.projects.scope import visible_projects
+
+    order = OrderConfirmation.objects.select_related("project", "legal_entity", "customer").filter(pk=pk, project__in=visible_projects(user)).first()
+    if not order:
+        raise PermissionDenied("订单不存在或超出可见范围")
+    return order
+
+
+class OrderFinanceView(APIView):
+    """orders/{id}/finance/：单合同财务专用视图（财务执行所需基数+实际资金/发票/质保金额）。"""
+
+    permission_classes = [HasCap.of("finance.read")]
+
+    def get(self, request, pk):
+        order = _finance_order(request.user, int(pk))
+        from .finance import finance_summary
+
+        out = finance_summary(order)
+        out["payments"] = [_payment_row(x) for x in order.payments.select_related("created_by")]
+        out["invoices"] = [_invoice_row(x) for x in order.invoices.select_related("created_by")]
+        return Response(_json_safe(out))
+
+
+class OrderPaymentsView(APIView):
+    """orders/{id}/payments/：登记回款（幂等 request_id；质保金到账引用计划）。"""
+
+    permission_classes = [HasCap.of("finance.write")]
+
+    def post(self, request, pk):
+        from apps.common.idempotency import request_id_of, run_idempotent
+        from apps.common.params import date_param, decimal_param
+
+        order = _finance_order(request.user, int(pk))
+        data = {
+            "kind": str_param(request.data.get("kind"), "kind", 20, required=True),
+            "amount": decimal_param(request.data.get("amount"), "amount", 16, 2, required=True),
+            "received_on": date_param(request.data.get("received_on"), "received_on", required=True),
+            "receipt_ref": str_param(request.data.get("receipt_ref"), "receipt_ref", 80) or "",
+            "note_private": str_param(request.data.get("note_private"), "note_private", 1000) or "",
+            "over_reason": str_param(request.data.get("over_reason"), "over_reason", 300) or "",
+            "retention_plan": int_param(request.data.get("retention_plan"), "retention_plan"),
+        }
+        req_id = request_id_of(request)
+
+        def build():
+            from .finance import record_payment
+
+            p = record_payment(order, request.user, {**data, "idempotency_key": None})
+            return _json_safe(_payment_row(p))
+
+        if req_id:
+            from apps.common.idempotency import payload_hash
+
+            payload = {"order": order.id, **{k: (str(v) if hasattr(v, "isoformat") or hasattr(v, "as_tuple") else v) for k, v in data.items()}}
+            resp, _replayed = run_idempotent("order-payment", req_id, payload, build)
+            return Response(resp, status=200 if _replayed else 201)
+        from django.db import IntegrityError
+
+        try:
+            with transaction.atomic():
+                p = _save_payment(order, request.user, data)
+        except IntegrityError:
+            raise BusinessError("凭据号已登记，禁止重复。", code="duplicate_receipt_ref", http_status=409)
+        audit(request, "create", "payment", p.id, f"登记回款（{order.internal_code}）{p.get_kind_display()} 凭据 {p.receipt_ref or '无'}")
+        return Response(_payment_row(p), status=201)
+
+
+class OrderInvoicesView(APIView):
+    """orders/{id}/invoices/：登记开票（幂等 request_id；开票与回款分开统计）。"""
+
+    permission_classes = [HasCap.of("finance.write")]
+
+    def post(self, request, pk):
+        from apps.common.idempotency import request_id_of, run_idempotent
+        from apps.common.params import date_param, decimal_param
+
+        order = _finance_order(request.user, int(pk))
+        data = {
+            "kind": str_param(request.data.get("kind"), "kind", 10) or "VAT",
+            "invoice_number": str_param(request.data.get("invoice_number"), "invoice_number", 80) or "",
+            "issued_on": date_param(request.data.get("issued_on"), "issued_on", required=True),
+            "gross_amount": decimal_param(request.data.get("gross_amount"), "gross_amount", 16, 2, required=True),
+            "note_private": str_param(request.data.get("note_private"), "note_private", 1000) or "",
+        }
+        req_id = request_id_of(request)
+
+        def build():
+            from .finance import record_invoice
+
+            return _json_safe(_invoice_row(record_invoice(order, request.user, data)))
+
+        if req_id:
+            payload = {"order": order.id, **{k: (str(v) if hasattr(v, "isoformat") or hasattr(v, "as_tuple") else v) for k, v in data.items()}}
+            resp, _replayed = run_idempotent("order-invoice", req_id, payload, build)
+            return Response(resp, status=200 if _replayed else 201)
+        from django.db import IntegrityError
+
+        try:
+            with transaction.atomic():
+                i = _save_invoice(order, request.user, data)
+        except IntegrityError:
+            raise BusinessError("发票/票据号已登记，禁止重复。", code="duplicate_invoice_number", http_status=409)
+        audit(request, "create", "invoice", i.id, f"登记开票（{order.internal_code}）票号 {i.invoice_number or '无'}")
+        return Response(_invoice_row(i), status=201)
+
+
+class OrderRetentionsView(APIView):
+    """orders/{id}/retentions/：设置/调整质保金计划（调整=新版本 supersede，保留历史）。"""
+
+    permission_classes = [HasCap.of("finance.retention.manage")]
+
+    def post(self, request, pk):
+        from apps.common.idempotency import request_id_of, run_idempotent
+        from apps.common.params import date_param, decimal_param
+
+        order = _finance_order(request.user, int(pk))
+        manual = request.data.get("manual_amount") in (True, "true", "1", 1)
+        data = {
+            "manual_amount": manual,
+            "ratio": str(request.data.get("ratio") or "0"),
+            "amount": decimal_param(request.data.get("amount"), "amount", 16, 2) if manual else None,
+            "due_on": date_param(request.data.get("due_on"), "due_on"),
+            "diff_note": str_param(request.data.get("diff_note"), "diff_note", 300) or "",
+            "replace": request.data.get("replace", True) not in (False, "false", "0", 0),
+        }
+        req_id = request_id_of(request)
+
+        def build():
+            from .finance import finance_summary, set_retention_plan
+
+            set_retention_plan(order, request.user, data)
+            return _json_safe({"finance": finance_summary(order)})
+
+        if req_id:
+            payload = {"order": order.id, **{k: (str(v) if hasattr(v, "isoformat") or hasattr(v, "as_tuple") else v) for k, v in data.items()}}
+            resp, _replayed = run_idempotent("order-retention", req_id, payload, build)
+            return Response(resp, status=200 if _replayed else 201)
+        return Response(build(), status=201)
+
+
+class FinanceReverseView(APIView):
+    """finance/{payments|invoices}/{id}/reverse/：受控冲销/冲红（追加反向凭证与原由，不物理删除）。"""
+
+    permission_classes = [HasCap.of("finance.write")]
+
+    def post(self, request, kind, pk):
+        from .finance import reverse_entry
+
+        entry = reverse_entry(kind, int(pk), request.user, str_param(request.data.get("reason"), "reason", 300))
+        audit(request, "reverse", kind, entry.id, f"冲销{'回款' if kind == 'payments' else '开票'}记录（原因已记录）")
+        from .finance import finance_summary
+
+        return Response(_json_safe({"reversed": True, "finance": finance_summary(entry.order)}))
+
+
+class FinanceOrdersView(APIView):
+    """finance/orders/：财务工作台合同列表（已确认有效订单的应收/实收/未收/开票汇总；授权金额）。"""
+
+    permission_classes = [HasCap.of("finance.read")]
+
+    def get(self, request):
+        from .finance import D, finance_summary
+
+        p = request.query_params
+        qs = OrderConfirmation.objects.select_related("project", "legal_entity", "customer").filter(
+            status="CONFIRMED", project__in=visible_projects(request.user))
+        if q := p.get("q"):
+            q = str_param(q, "q", 100)
+            qs = qs.filter(Q(internal_code__icontains=q) | Q(order_ref__icontains=q) | Q(customer__name__icontains=q) | Q(project__name__icontains=q))
+        if (v := int_param(p.get("legal_entity"), "legal_entity")) is not None:
+            qs = qs.filter(legal_entity_id=v)
+        if (v := int_param(p.get("customer"), "customer")) is not None:
+            qs = qs.filter(customer_id=v)
+        rows, totals = [], {"receivable": D("0"), "received": D("0"), "unreceived": D("0"), "invoiced": D("0"), "retention_unreceived": D("0")}
+        for o in qs.prefetch_related("payments", "invoices", "retention_plans").order_by("-id")[:200]:
+            s = finance_summary(o)
+            rows.append(s)
+            if s["receivable"] is not None:
+                totals["receivable"] += D(s["receivable"])
+                totals["unreceived"] += D(s["unreceived"])
+            totals["received"] += D(s["received"])
+            totals["invoiced"] += D(s["invoiced"])
+            totals["retention_unreceived"] += D(s["retention"]["total_unreceived"])
+        return Response(_json_safe({"rows": rows, "totals": {k: str(v) for k, v in totals.items()}}))
+
+
+class FinanceRetentionDueView(APIView):
+    """finance/retention-due/：质保金到期工作台（已确认有效订单的 ACTIVE 计划；授权金额）。"""
+
+    permission_classes = [HasCap.of("finance.read")]
+
+    def get(self, request):
+        from .finance import D, DUE_7D, DUE_30D, DUE_OVERDUE, DUE_TODAY, plan_received, retention_due_status
+
+        p = request.query_params
+        plans_qs = RetentionPlan.objects.select_related("order", "order__project", "order__legal_entity", "order__customer").filter(
+            order__status="CONFIRMED", order__project__in=visible_projects(request.user), status="ACTIVE")
+        if q := p.get("q"):
+            q = str_param(q, "q", 100)
+            plans_qs = plans_qs.filter(Q(order__internal_code__icontains=q) | Q(order__order_ref__icontains=q) | Q(order__customer__name__icontains=q) | Q(order__project__name__icontains=q))
+        if (v := int_param(p.get("legal_entity"), "legal_entity")) is not None:
+            plans_qs = plans_qs.filter(order__legal_entity_id=v)
+        if (v := int_param(p.get("customer"), "customer")) is not None:
+            plans_qs = plans_qs.filter(order__customer_id=v)
+        today = timezone.localdate()
+        rows = []
+        buckets = {"overdue": {"count": 0, "amount": D("0")}, "7d": {"count": 0, "amount": D("0")}, "30d": {"count": 0, "amount": D("0")}}
+        for plan in plans_qs:
+            st = retention_due_status(plan, today)
+            if st in (DUE_OVERDUE, DUE_TODAY):
+                buckets["overdue"]["count"] += 1
+                buckets["overdue"]["amount"] += D(plan.amount) - plan_received(plan)
+            elif st == DUE_7D:
+                buckets["7d"]["count"] += 1
+                buckets["7d"]["amount"] += D(plan.amount) - plan_received(plan)
+            elif st == DUE_30D:
+                buckets["30d"]["count"] += 1
+                buckets["30d"]["amount"] += D(plan.amount) - plan_received(plan)
+        due = p.get("due") or "all"
+        if due in ("overdue", "today"):
+            rows_qs = [x for x in plans_qs if retention_due_status(x, today) in (DUE_OVERDUE, DUE_TODAY)]
+        elif due == "7d":
+            rows_qs = [x for x in plans_qs if retention_due_status(x, today) == DUE_7D]
+        elif due == "30d":
+            rows_qs = [x for x in plans_qs if retention_due_status(x, today) == DUE_30D]
+        elif due == "all":
+            rows_qs = list(plans_qs)
+        else:
+            raise BusinessError("due 只能是 all / overdue / 7d / 30d", code="bad_filter", http_status=400)
+        for plan in rows_qs[:200]:
+            got = plan_received(plan)
+            rows.append({
+                "plan_id": plan.id,
+                "order": plan.order_id,
+                "internal_code": plan.order.internal_code,
+                "order_ref": plan.order.order_ref,
+                "customer_name": plan.order.customer.name if plan.order.customer_id else "",
+                "project_name": plan.order.project.name,
+                "legal_entity_name": plan.order.legal_entity.short_name,
+                "amount": str(plan.amount),
+                "received": str(got),
+                "unreceived": str(D(plan.amount) - got),
+                "due_on": plan.due_on.isoformat() if plan.due_on else None,
+                "due_status": retention_due_status(plan, today),
+            })
+        return Response({
+            "today": today.isoformat(),
+            "buckets": {k: {"count": v["count"], "amount": str(v["amount"])} for k, v in buckets.items()},
+            "rows": rows,
+            "total": len(rows_qs),
+        })
+
+
+def _save_payment(order, user, data):
+    from .finance import record_payment
+
+    return record_payment(order, user, data)
+
+
+def _save_invoice(order, user, data):
+    from .finance import record_invoice
+
+    return record_invoice(order, user, data)

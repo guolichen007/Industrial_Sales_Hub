@@ -85,6 +85,103 @@ class OrderSupplyLine(models.Model):
         ordering = ["sort", "id"]
 
 
+class PaymentEntry(models.Model):
+    """R02-08：实际回款（预付款/其他回款/质保金到账/退款）。仅已确认有效订单可记录；
+    修改/撤销追加反向凭证与原由，不物理删除；同订单凭据号唯一。"""
+
+    KINDS = [("ADVANCE", "预付款"), ("RECEIPT", "其他回款"), ("RETENTION_RECEIPT", "质保金到账"), ("REFUND", "退款")]
+
+    order = models.ForeignKey(OrderConfirmation, on_delete=models.PROTECT, related_name="payments")
+    kind = models.CharField("类型", max_length=20, choices=KINDS)
+    amount = models.DecimalField("金额", max_digits=16, decimal_places=2)
+    currency = models.CharField("币种", max_length=8, default="CNY")
+    received_on = models.DateField("实际到账日期")
+    receipt_ref = models.CharField("凭据号", max_length=80, blank=True)
+    receipt_ref_norm = models.CharField(max_length=80, blank=True, editable=False, db_index=True)
+    note_private = models.TextField("内部备注", blank=True)
+    over_reason = models.CharField("超收例外说明", max_length=300, blank=True)
+    idempotency_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    retention_plan = models.ForeignKey("contracts.RetentionPlan", null=True, blank=True, on_delete=models.SET_NULL, related_name="receipts")
+    void = models.BooleanField("已冲销", default=False)
+    is_reversal = models.BooleanField("反向凭证", default=False)
+    reversal_of = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="reversals")
+    reverse_reason = models.CharField("冲销原因", max_length=300, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *a, **kw):
+        self.receipt_ref_norm = normalize_order_ref(self.receipt_ref)
+        super().save(*a, **kw)
+
+    class Meta:
+        ordering = ["-received_on", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "receipt_ref_norm"],
+                condition=Q(~Q(void=True) & ~Q(receipt_ref_norm="") & Q(is_reversal=False)),
+                name="uniq_active_payment_receipt_ref",
+            )
+        ]
+
+
+class InvoiceEntry(models.Model):
+    """R02-08：开票记录（与回款严格分开统计；冲红=追加反向凭证，不物理删除）。"""
+
+    KINDS = [("VAT", "增值税发票"), ("OTHER", "其他票据")]
+
+    order = models.ForeignKey(OrderConfirmation, on_delete=models.PROTECT, related_name="invoices")
+    kind = models.CharField("票据类型", max_length=10, choices=KINDS)
+    invoice_number = models.CharField("发票/票据号", max_length=80, blank=True)
+    invoice_number_norm = models.CharField(max_length=80, blank=True, editable=False, db_index=True)
+    issued_on = models.DateField("开票日期")
+    gross_amount = models.DecimalField("开票金额", max_digits=16, decimal_places=2)
+    note_private = models.TextField("内部备注", blank=True)
+    idempotency_key = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    void = models.BooleanField("已冲红", default=False)
+    is_reversal = models.BooleanField("红字票据", default=False)
+    reversal_of = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="reversals")
+    reverse_reason = models.CharField("冲红原因", max_length=300, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def save(self, *a, **kw):
+        self.invoice_number_norm = normalize_order_ref(self.invoice_number)
+        super().save(*a, **kw)
+
+    class Meta:
+        ordering = ["-issued_on", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "invoice_number_norm"],
+                condition=Q(~Q(void=True) & ~Q(invoice_number_norm="") & Q(is_reversal=False)),
+                name="uniq_active_invoice_number",
+            )
+        ]
+
+
+class RetentionPlan(models.Model):
+    """R02-08：质保金计划。默认一合同一计划；多计划（多到期段）合计不超过应收基数；
+    合同金额变更不静默重写历史计划——调整=新增版本并 supersede 旧计划（保留历史与原因）。"""
+
+    STATUS = [("ACTIVE", "生效中"), ("CLOSED", "已收清"), ("SUPERSEDED", "已被新计划替代")]
+
+    order = models.ForeignKey(OrderConfirmation, on_delete=models.PROTECT, related_name="retention_plans")
+    ratio = models.DecimalField("质保金比例", max_digits=5, decimal_places=4, default=0)
+    basis_gross = models.DecimalField("计算基数（合同含税金额）", max_digits=16, decimal_places=2)
+    amount = models.DecimalField("计划质保金额", max_digits=16, decimal_places=2)
+    manual_amount = models.BooleanField("协议确定金额", default=False)
+    diff_note = models.CharField("差异原因", max_length=300, blank=True)
+    due_on = models.DateField("到期日", null=True, blank=True)
+    status = models.CharField(max_length=12, choices=STATUS, default="ACTIVE")
+    version = models.PositiveIntegerField(default=1)
+    superseded_by = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-id"]
+
+
 class ContractDocument(models.Model):
     """R02-09：工业品通用合同文档（草稿 → 正式生成 → 签署登记 → 订单确认 → 履约）。
     生成/预览/下载不创建业绩、不改项目状态、不建回款；正式签订需人工登记。"""

@@ -61,6 +61,12 @@ CAP = {
     # R02-09：合同文档（草稿/生成/下载/签署登记：负责人与商务助理；取消/重要撤销仅负责人；财务无全文访问）
     "contract.doc": {LEADER, ASSISTANT},
     "contract.doc_manage": {LEADER},
+    # R02-08：财务执行明细（最小权限扩展，明确待业务签收）：负责人与财务。
+    # 财务只读合同应收基数并读写实际资金/发票/质保金额；不获得 order.amount 编辑、业绩内部金额、
+    # 公开授权、中标撤销或模板签收；ASSISTANT/SALES/ADMIN 不获得任何真实资金明细。
+    "finance.read": {LEADER, FINANCE},
+    "finance.write": {LEADER, FINANCE},
+    "finance.retention.manage": {LEADER, FINANCE},
     # ---- 业绩与案例 ----
     "performance.read": BUSINESS,
     "performance.see_all": {LEADER, ASSISTANT, FINANCE},

@@ -254,9 +254,11 @@ def revoke_order(order_id: int, user, reason: str) -> OrderConfirmation:
         order = OrderConfirmation.objects.select_for_update(of=("self",)).get(pk=order_id)
         if order.status == "REVOKED":
             return order
-        # R02-06/07：已存在实际交付事实时撤销需受控更正（历史不丢失）；本版显式阻断
+        # R02-06/07/08：已存在实际交付/资金事实时撤销需受控更正（历史不丢失）；本版显式阻断
         if getattr(order, "performance", None) and order.performance.items.filter(actual_delivery_date__isnull=False).exists():
             raise BusinessError("该订单业绩已登记实际交付明细，撤销需先经负责人受控更正交付记录。", code="delivery_exists", http_status=409)
+        if order.payments.filter(void=False).exists() or order.invoices.filter(void=False).exists():
+            raise BusinessError("该订单已登记回款/开票事实，撤销需先经受控冲销与更正（历史不丢失）。", code="finance_exists", http_status=409)
         was_confirmed = order.status == "CONFIRMED"
         order.status = "REVOKED"
         order.revoked_by = user

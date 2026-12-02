@@ -64,3 +64,17 @@ def decimal_param(value, name, max_digits=14, places=2, required=False):
     if not d.is_finite() or d < 0 or d >= Decimal(10) ** (max_digits - places):
         raise ValidationError({name: "数值无效或超出范围"})
     return d
+
+
+def date_param(value, name, required=False):
+    """R02-08：业务日期参数（YYYY-MM-DD；未来日期等业务校验由领域服务判定）。"""
+    if value in (None, ""):
+        if required:
+            raise ValidationError({name: "必填"})
+        return None
+    try:
+        from datetime import date as _date
+
+        return _date.fromisoformat(str(value).strip())
+    except ValueError:
+        raise ValidationError({name: "日期格式应为 YYYY-MM-DD"})
