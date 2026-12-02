@@ -129,7 +129,8 @@ def test_backend_recalculates_ignoring_client_totals(make_quote, client_for):
     _, rid = make_quote(render=False)
     line = c.get(f"/api/quote-revisions/{rid}/").json()["lines"][0]
     r = c.patch(f"/api/quote-revisions/{rid}/lines/{line['id']}/", {"line_gross": "1.00", "qty": "3"}, format="json")
-    assert r.json()["total_gross"] == "132210.00"
+    # R02-03：最终含税口径——39000 即含税单价，qty3 → 117000.00（不再按未税×1.13）
+    assert r.json()["total_gross"] == "117000.00"
 
 
 def test_negative_and_invalid_inputs_rejected(make_quote, client_for):
@@ -156,9 +157,10 @@ def test_totals_follow_line_edits_and_deletes(make_quote, client_for):
     c = client_for("assistant")
     _, rid = make_quote(lines=[(0, "1", "0"), (1, "1", "0")], render=False)
     rev = c.get(f"/api/quote-revisions/{rid}/").json()
-    assert rev["total_gross"] == "64636.00"
+    # R02-03：最终含税口径——39000 + 18200 = 57200.00（不再 ×1.13）
+    assert rev["total_gross"] == "57200.00"
     r = c.patch(f"/api/quote-revisions/{rid}/lines/{rev['lines'][1]['id']}/", {"qty": "2"}, format="json")
-    assert r.json()["total_gross"] == "85202.00"
+    assert r.json()["total_gross"] == "75400.00"
     r = c.delete(f"/api/quote-revisions/{rid}/lines/{rev['lines'][0]['id']}/")
-    assert r.json()["total_gross"] == "41132.00" and len(r.json()["lines"]) == 1
-    assert c.get(f"/api/quote-revisions/{rid}/").json()["total_gross"] == "41132.00"
+    assert r.json()["total_gross"] == "36400.00" and len(r.json()["lines"]) == 1
+    assert c.get(f"/api/quote-revisions/{rid}/").json()["total_gross"] == "36400.00"

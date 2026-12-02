@@ -390,7 +390,6 @@ export default function ProjectDetail() {
                 <span>主机类型</span><span>{p.machine_type || "—"}</span>
                 <span>区域 / 地点</span><span>{[p.region, p.location].filter(Boolean).join(" · ") || "—"}</span>
                 <span>投资方</span><span>{p.investor || "—"}</span>
-                {"expected_amount_note" in p && <><span>预计规模</span><span>{p.expected_amount_note || "—"}</span></>}
                 <span>销售负责人</span><span>{p.sales_owner_name || "—"}</span>
                 <span>创建时间</span><span>{dt(p.created_at)}</span>
               </div>

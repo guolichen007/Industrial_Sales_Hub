@@ -67,6 +67,23 @@ class Command(BaseCommand):
                     errors.append(f"附件哈希不一致 {a.id}")
             except FileNotFoundError:
                 errors.append(f"附件缺失 {a.id}")
+        # R02-09：合同文档 PDF（冻结版本）+ 签署附件纳入完整性校验（哈希/状态一致）
+        from apps.contracts.models import ContractDocument, ContractRevision
+
+        for cr in ContractRevision.objects.filter(status=ContractRevision.GENERATED):
+            if sha256_bytes(canonical_json(cr.snapshot)) != cr.snapshot_sha256:
+                errors.append(f"合同快照哈希不一致 {cr.id}")
+            try:
+                if sha256_bytes(read_private(cr.pdf_storage_key)) != cr.pdf_sha256:
+                    errors.append(f"合同 PDF 哈希不一致 {cr.id}")
+            except FileNotFoundError:
+                errors.append(f"合同 PDF 缺失 {cr.id}")
+        for cd in ContractDocument.objects.exclude(signing_attachment_key=""):
+            try:
+                if sha256_bytes(read_private(cd.signing_attachment_key)) != cd.signing_attachment_sha256:
+                    errors.append(f"合同签署附件哈希不一致 {cd.id}")
+            except FileNotFoundError:
+                errors.append(f"合同签署附件缺失 {cd.id}")
         if expect_manifest:
             from apps.accounts.management.commands.ish_backup import sha256_file, table_counts
 
@@ -94,7 +111,9 @@ class Command(BaseCommand):
                     errors.append(f"私有文件哈希不一致：{rel}")
         roles = sorted(set(User.objects.values_list("role", flat=True)))
         self.stdout.write(f"用户 {User.objects.count()}（角色：{roles}）")
-        self.stdout.write(f"已生成报价版本 {revs.count()}，案例册 {CaseRelease.objects.count()}，附件 {Attachment.objects.count()}，项目参与关系 {ProjectParty.objects.count()}")
+        from apps.contracts.models import ContractDocument, ContractRevision
+
+        self.stdout.write(f"已生成报价版本 {revs.count()}，合同文档 {ContractDocument.objects.count()}（冻结版本 {ContractRevision.objects.filter(status=ContractRevision.GENERATED).count()}），案例册 {CaseRelease.objects.count()}，附件 {Attachment.objects.count()}，项目参与关系 {ProjectParty.objects.count()}")
         if errors:
             raise CommandError("完整性校验失败：\n" + "\n".join(errors[:50]))
         self.stdout.write(self.style.SUCCESS("完整性校验通过"))

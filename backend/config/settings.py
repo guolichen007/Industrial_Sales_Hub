@@ -32,7 +32,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-APP_VERSION = "2.1.0-rc3"
+# R02-P4：最终候选版本标识（单一来源：healthz/public-info/系统状态均读取此处；不打 Git Tag）
+APP_VERSION = "2.2.0-rc1+ish-r02"
 DEV_SECRET = "dev-only-insecure-key-change-me"
 
 

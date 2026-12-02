@@ -68,7 +68,8 @@ def test_d5_finance_cannot_read_performance_attachments(client_for, users):
 # ======================= D2：销售无报价信息 =======================
 def test_d2_sales_no_quote_count_no_scale_note(client_for, base, make_quote):
     make_quote()
-    Project.objects.filter(pk=base["p_sales"].id).update(expected_amount_note="约 300 万")
+# R02-04：预计规模已从 API 移除（旧字段封存只读，任何角色均不输出）
+    assert "expected_amount_note" not in client_for("assistant").get(f"/api/projects/{base['p_sales'].id}/").json()
     c = client_for("sales")
     lst = c.get("/api/projects/").content.decode()
     assert "quote_count" not in lst and "300 万" not in lst
@@ -76,8 +77,9 @@ def test_d2_sales_no_quote_count_no_scale_note(client_for, base, make_quote):
     assert "expected_amount_note" not in det
     # 盲写也无效
     c.patch(f"/api/projects/{base['p_sales'].id}/", {"expected_amount_note": "覆盖"}, format="json")
-    assert Project.objects.get(pk=base["p_sales"].id).expected_amount_note == "约 300 万"
-    assert client_for("assistant").get(f"/api/projects/{base['p_sales'].id}/").json()["expected_amount_note"] == "约 300 万"
+# R02-04：预计规模已从 API 移除（旧字段封存只读，任何角色均不输出）
+    assert "expected_amount_note" not in client_for("assistant").get(f"/api/projects/{base['p_sales'].id}/").json()
+
 
 
 def test_d2_sales_performance_has_no_order_ref(client_for, base, users):
@@ -601,7 +603,8 @@ def test_admin_audit_hides_business_summaries(client_for, make_quote):
     biz = [r for r in rows if r["resource"] in ("quote", "quote_revision", "project")]
     assert biz and all("业务操作" in r["summary"] for r in biz)
     lead = client_for("leader").get("/api/audit-events/").json()["results"]
-    assert any("QT-" in r["summary"] for r in lead)
+    # R02-03：报价编号改为 PREFIX-YYYY-NNNNN（主体独立序列）；负责人审计摘要可见编号
+    assert any("-2026-" in r["summary"] for r in lead)
 
 
 def test_legal_entity_bank_info_hidden_from_sales_finance(client_for, base):

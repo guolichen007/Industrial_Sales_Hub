@@ -78,12 +78,17 @@ def _assert_amount_layout(pdf, snap):
         assert [cell[2] for cell in cells] == amounts, (model, amounts, cells)
         assert 0 < cells[0][0] < cells[0][1] <= cells[1][0] < cells[1][1] < float(page.get("width")), (model, cells)
 
+    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     label = "总价" if snap["template_key"] == "A" else "合计"
     totals = snap["totals"]
     expected = []
     if snap.get("show_tax_breakdown"):
         expected += [("未税合计", totals["set_net"]), ("税额", totals["set_tax"])]
-        label += "（含税）"
+        if not gross_final:
+                label += "（含税）"
+    if gross_final:
+        # R02-03：新报价一律最终含税口径，合计标签明确“含税”
+        label = "含税" + label
     expected.append((label, totals["set_gross"]))
     host_qty = int(snap.get("host_qty") or 1)
     if host_qty > 1:
@@ -98,7 +103,10 @@ def _assert_amount_layout(pdf, snap):
 
 # ------------------------------------------------------------------ 单元：适配函数确定性 + 阻断
 def test_template_version_bumped_for_layout_change():
-    assert TEMPLATE_VERSION == "2026.11-r4"
+    # R02-03 换版契约：2026.11-r4 → 2026.12-r5（最终含税口径）；旧 r4 快照原样读取，不重渲染。
+    # 本断言保留“版式/口径变更必须显式升级模板版本”的门禁语义。
+    assert TEMPLATE_VERSION == "2026.12-r5"
+
 
 
 def test_fit_font_size_is_deterministic_and_blocks_when_impossible():

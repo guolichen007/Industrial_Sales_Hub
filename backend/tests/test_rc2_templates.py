@@ -213,11 +213,12 @@ def test_template_a_bilingual_spec_layout(client_for, base):
     t = _flat(c.get(f"/api/quote-revisions/{rid}/pdf/").content)
     for s in ["报价单", "QUOTATION", "项目名称/ProjectName", "发往/To", "收件人/Attn", "发件人/Sender", "交货条款/DeliveryTerms", "修订版号/RevisionNo.", "Rev1.0",
               "报价编号/QuotationNo.", "铜价(人民币/吨)/Cu(CNY/Ton)", "110500", "产品品牌/ProductBrand", "演示牌", "货币/Currency", "质保期/WP", "12个月",
-              "付款方式/PaymentTerms", "报价有效期/OfferValidityDays", "报价日期/DateOfOffer", "项号", "Item", "规格型号", "Specification", "描述说明", "Description", "UnitPrice", "TotalPrice",
+              "付款方式/PaymentTerms", "报价有效期/OfferValidityDays", "报价日期/DateOfOffer", "项号", "Item", "规格型号", "Specification", "描述说明", "Description", "含税单价", "含税总价",  # R02-03：含税表头（r5，中文列名抽取稳定）
               "3x50mm²", "动力电缆C级阻燃", "Termsandconditions:", "DemoCableEquipment(Example)Co.,Ltd.", "Address:Building0"]:
         assert s in t, s
-    # 金额：610×385.16=234,947.60（未税），740×136.55=101,047.00；含税总价 = (234947.60+101047.00)×1.13 逐行计税
-    assert "234,947.60" in t and "101,047.00" in t and "总价（含税）" in t
+    # R02-03：最终含税口径——单价即含税价；610×385.16=234,947.60，740×136.55=101,047.00；
+    # 合计区标签“含税总价：”，并保留未税合计/税额拆分
+    assert "234,947.60" in t and "101,047.00" in t and "含税总价" in t and "未税合计" in t and "税额" in t
 
 
 @pytest.mark.django_db

@@ -76,6 +76,24 @@
 | GET | `attachments/{id}/download/` | 同上 | — | |
 | PATCH/DELETE | `attachments/{id}/` | — | 类别/销售可见：LE AS；删除：上传人或 LE | RC2 |
 | GET | `import-batches/template/{kind}/` | LE AS | — | products / accounts / performances |
+
+## R02 新增（P1–P3；权限以 roles.py 唯一来源为准）
+
+| 方法 | 路径 | 读 | 写 | 说明 |
+|---|---|---|---|---|
+| GET/POST/PATCH | `business-options/` | BUSINESS | LE AS | 统一业务字典（INDUSTRY/MACHINE_TYPE/SUPPLY_TYPE）；名称规范化唯一；无硬删除 |
+| GET | `quotations/options/` | LE AS（FI 随报价口径） | — | R02-05 关联报价搜索：仅冻结（GENERATED、非试用、未取消）版本；project/legal_entity/customer/q 过滤；results 信封 |
+| GET/POST | `contract-documents/` | LE AS | LE AS | R02-09 合同文档：CT-主体-年-流水；草稿→正式生成（冻结）→人工登记签署→确认订单；`revisions/` 修订新版本、`record-signing/`、`create-order/`（幂等 request_id）、`cancel/`（仅负责人）、`pdf/`（哈希校验下载）、`signing-attachment/` |
+| GET/PATCH/POST | `contract-revisions/{id}/` | LE AS | LE AS | 草稿乐观锁编辑（expected_version）；`lines/` 明细增查；`preview/` 水印预览；`render/` 正式生成（必要条款+合同模板批准，冻结快照+PDF 哈希） |
+| GET/PATCH/DELETE | `contract-lines/` | LE AS | LE AS | 仅 DRAFT 版本可改；金额后端 Decimal 权威计算 |
+| GET/POST | `order-confirmations/` 补充 | 同左 | 同左 | R02-05：`internal_code`（OC-主体-年-流水，只读）、`supply_lines`（结构化供货行，确认时复制报价冻结版本）、`quote_revision` 固定绑定不漂移、外部号可空（无号必填依据说明）、`contract_document/contract_revision` 合同文档绑定；相似无号订单返回 `similar_order` |
+| GET | `orders/{id}/finance/` | LE FI | — | R02-08 单合同财务汇总+明细（应收/实收/未收/开票/质保；无基数=待补充） |
+| POST | `orders/{id}/payments/` `…/invoices/` `…/retentions/` | — | LE FI | 回款/开票/质保金计划（幂等 request_id）；质保到账引计划；超收需例外说明；未来日期 400 |
+| POST | `finance/payments/{id}/reverse/` `finance/invoices/{id}/reverse/` | — | LE FI | 冲销/冲红：void+反向凭证（不物理删除、不双算、不可再冲） |
+| GET | `finance/orders/` `finance/retention-due/` | LE FI | — | 财务工作台列表+合计；质保到期分桶（overdue/7d/30d/all） |
+| GET/POST/PATCH/DELETE | `performance-items/` | BUSINESS | LE AS（FI 随商务口径） | R02-06 实际交付明细；多批合计≤确认供货量（受控理由可调整） |
+| POST | `performances/customer-export/{preview,pdf,xlsx}/` | LE AS SA | — | R02-06 客户业绩六字段导出：仅已确认+双名称授权+交付日期齐备行；PDF 横向 A4 重复表头；Excel 冻结表头/日期列类型/公式注入防护；SA 仅本人范围 |
+
 | POST | `import-batches/preview/` `import-batches/{id}/commit/` | — | LE AS | |
 | GET | `audit-events/` | AD LE | — | 只读 |
 | GET | `/healthz` | 匿名 | — | 版本、模式、维护状态 |

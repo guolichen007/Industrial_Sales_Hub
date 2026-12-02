@@ -58,6 +58,7 @@ def _make(client_for, base, entity, lines, render=True, **rev):
     if rev:
         c.patch(f"/api/quote-revisions/{rid}/", rev, format="json")
     for ln in lines:
+        ln = {k: v for k, v in ln.items() if k != "discount_rate"}  # R02-03：旧折扣参数被明确拒绝
         rr = c.post(f"/api/quote-revisions/{rid}/lines/", ln, format="json")
         assert rr.status_code == 201, rr.content
     if render:
@@ -100,8 +101,10 @@ def test_special_characters_render_and_are_extractable(client_for, base):
     ent = LegalEntity.objects.get(code="A")
     rid = _make(client_for, base, ent, STRESS_LINES, ref_copper_price="1# 电解铜 78,500 元/吨", ref_exchange_rate="USD/CNY 7.12", ref_valid_until="2026-12-31")
     t = re.sub(r"\s+", "", _text(client_for("assistant").get(f"/api/quote-revisions/{rid}/pdf/").content))
-    for s in ["µm", "℃", "N·m", "mm²", "3×35", "2×150", "78,500", "USD/CNY7.12", "优惠：5%", "0～200µm"]:
+    for s in ["µm", "℃", "N·m", "mm²", "3×35", "2×150", "78,500", "USD/CNY7.12", "0～200µm"]:
         assert s in t, s
+    # R02-03：折扣是内部工具，对外 PDF 不显示“优惠：X%”（原价/折扣率不外显）
+    assert "优惠：5%" not in t
 
 
 def test_gross_basis_and_no_tax_column_template(client_for, base, users):
