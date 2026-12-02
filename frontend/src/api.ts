@@ -97,6 +97,45 @@ export const post = <T = any>(p: string, body: unknown = {}) => api<T>(p, { meth
 export const patch = <T = any>(p: string, body: unknown) => api<T>(p, { method: "PATCH", body });
 export const del = <T = any>(p: string) => api<T>(p, { method: "DELETE" });
 
+/** 下载后端生成的文件（PDF/Excel）：POST 带 CSRF；文件名优先取 Content-Disposition filename*。 */
+export async function downloadFile(path: string, body?: unknown, fallbackName = "download") {
+  const method = body !== undefined ? "POST" : "GET";
+  const headers: Record<string, string> = { Accept: "application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
+  if (method !== "GET") {
+    await ensureCsrf();
+    headers["X-CSRFToken"] = cookie("csrftoken");
+    headers["Content-Type"] = "application/json";
+  }
+  let res: Response;
+  try {
+    res = await fetch("/api" + path, { method, headers, credentials: "same-origin", body: body !== undefined ? JSON.stringify(body) : undefined });
+  } catch {
+    setOnline(false);
+    throw new ApiError(0, "offline", "无法连接服务器：请检查局域网连接，或联系管理员确认系统服务已启动。");
+  }
+  setOnline(true);
+  if (!res.ok) {
+    let msg = `下载失败（${res.status}）`;
+    try {
+      const d = await res.json();
+      msg = d.message || msg;
+    } catch { /* 非 JSON 错误体 */ }
+    throw new ApiError(res.status, "download", msg);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = /filename\*=UTF-8''([^;]+)/.exec(cd);
+  const name = m ? decodeURIComponent(m[1]) : fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
 export function qs(params: Record<string, string | number | undefined | null | boolean>) {
   const u = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {

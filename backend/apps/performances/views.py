@@ -15,7 +15,7 @@ from apps.common.roles import SALES, HasCap, can, role_of
 from apps.projects.scope import performances_for
 from apps.organizations.models import LegalEntity
 
-from .models import CasePhoto, CaseRelease, Performance
+from .models import CasePhoto, CaseRelease, Performance, PerformanceItem
 from .pdf import render_case_pdf
 from .public import public_case
 
@@ -34,7 +34,7 @@ class PerformanceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Performance
-        fields = ["id", "project", "project_name", "order_confirmation", "order_ref", "source", "source_label", "status", "status_label", "title", "year", "region", "industry", "product_summary", "machine_type", "host_maker", "owner_org", "investor", "sales_owner", "sales_owner_name", "internal_amount", "public_summary", "publishable", "public_name_authorized", "remark",
+        fields = ["id", "project", "project_name", "order_confirmation", "order_ref", "source", "source_label", "status", "status_label", "title", "year", "region", "industry", "product_summary", "machine_type", "host_maker", "owner_org", "investor", "sales_owner", "sales_owner_name", "internal_amount", "public_summary", "publishable", "public_name_authorized", "customer_name", "public_customer_name_authorized", "public_project_name_authorized", "remark",
                   "created_by_name", "created_at", "updated_by_name", "updated_at", "confirmed_by_name", "confirmed_at"]
         read_only_fields = ["order_confirmation", "source", "status", "confirmed_at"]
 
@@ -191,16 +191,16 @@ class PerformanceViewSet(viewsets.ModelViewSet):
         return resp
 
     def _guard_fields(self, s):
-        """RC3-G0 字段级授权：无金额权限者不得写入金额/内部备注；无公开审批权者不得修改对外展示与业主名称授权。"""
+        """RC3-G0 字段级授权：无金额权限者不得写入金额/内部备注；无公开审批权者不得修改对外展示与名称授权。"""
         u = self.request.user
         if not can(u, "performance.see_amount"):
             for f in ("internal_amount", "remark"):
                 if f in self.request.data:
                     raise PermissionDenied(f"当前角色不能写入“{f}”（金额/内部备注仅负责人与商务）")
         if not can(u, "performance.publish"):
-            for f in ("publishable", "public_name_authorized"):
+            for f in ("publishable", "public_name_authorized", "public_customer_name_authorized", "public_project_name_authorized"):
                 if f in self.request.data:
-                    raise PermissionDenied("对外展示与业主名称授权属于公开审批，由负责人/商务设置")
+                    raise PermissionDenied("对外展示与名称公开授权属于公开审批，由负责人/商务设置")
 
     def perform_create(self, s):
         self._guard_fields(s)
@@ -474,3 +474,260 @@ class CasePhotoImageView(APIView):
 def _photo_row(ph):
     return {"id": ph.id, "performance": ph.performance_id, "caption": ph.caption, "width": ph.width, "height": ph.height, "authorized": ph.authorized,
             "authorized_by_name": ph.authorized_by.name if ph.authorized_by else "", "authorized_at": ph.authorized_at, "authorization_note": ph.authorization_note, "uploaded_at": ph.uploaded_at}
+
+
+# ============================================================ R02-06/07 交付明细 + 客户业绩六字段导出
+class PerformanceItemSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.CharField(source="created_by.name", read_only=True, default="")
+
+    class Meta:
+        model = PerformanceItem
+        fields = ["id", "performance", "source_order_line", "supply_type", "name", "model", "spec", "qty", "unit",
+                  "actual_delivery_date", "batch_note", "adjust_reason", "created_by_name", "created_at", "updated_at"]
+        read_only_fields = ["performance", "source_order_line", "supply_type", "name", "model", "spec", "unit", "created_at", "updated_at"]
+
+    def validate(self, data):
+        if data.get("qty") is not None and data["qty"] <= 0:
+            raise serializers.ValidationError({"qty": "实际交付数量必须大于 0"})
+        return data
+
+
+def _scoped_performance(user, pid):
+    perf = performances_for(user).filter(pk=pid).first()
+    if not perf:
+        raise PermissionDenied("业绩不存在或超出可见范围")
+    return perf
+
+
+class PerformanceItemViewSet(viewsets.ModelViewSet):
+    """实际交付明细：履约完成时补真实日期/数量；同源供货行多批合计不超过确认供货量（合法调整需受控理由）。"""
+    permission_classes = [HasCap.of("performance.write", read_cap="performance.read")]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def get_queryset(self):
+        return PerformanceItem.objects.select_related("performance", "performance__project", "source_order_line").filter(performance__in=performances_for(self.request.user))
+
+    def list(self, request):
+        if (pid := int_param(request.query_params.get("performance"), "performance")) is not None:
+            return Response(PerformanceItemSerializer(self.get_queryset().filter(performance_id=pid), many=True).data)
+        return Response(PerformanceItemSerializer(self.get_queryset(), many=True).data)
+
+    def _check_qty_rule(self, item, adjust_reason):
+        """多批合计不能超过确认供货量；LEADER/ASSISTANT 可凭受控理由调整。"""
+        if not item.source_order_line_id:
+            return
+        from django.db.models import Sum
+
+        others = PerformanceItem.objects.filter(source_order_line_id=item.source_order_line_id).exclude(pk=item.pk).aggregate(s=Sum("qty"))["s"] or 0
+        limit = item.source_order_line.qty
+        if others + item.qty > limit:
+            if not adjust_reason and not (item.adjust_reason or "").strip():
+                raise BusinessError(f"该供货行已交付 {others} {item.source_order_line.unit}，本次交付后合计超过确认供货量 {limit}。", code="qty_exceeded", http_status=409)
+            if not can(self.request.user, "performance.see_amount"):
+                raise PermissionDenied("超确认供货量的调整需由负责人/商务凭受控理由完成")
+            item.adjust_reason = adjust_reason or item.adjust_reason
+
+    def create(self, request, *a, **kw):
+        from apps.common.params import decimal_param
+
+        perf = _scoped_performance(request.user, int_param(request.data.get("performance"), "performance", required=True))
+        if perf.status != "CONFIRMED":
+            raise BusinessError("仅已确认业绩可登记实际交付明细", code="not_confirmed", http_status=409)
+        if request.data.get("source_order_line"):
+            source = OrderSupplyLineProxy(request.data["source_order_line"], perf)
+        else:
+            source = None
+        s = PerformanceItemSerializer(data={k: v for k, v in request.data.items() if k in ("supply_type", "name", "model", "spec", "qty", "unit", "actual_delivery_date", "batch_note", "adjust_reason")})
+        s.is_valid(raise_exception=True)
+        supply_type = s.validated_data.get("supply_type") or ""
+        item = PerformanceItem(performance=perf, source_order_line=source.source if source else None, supply_type=supply_type,
+                               name=s.validated_data.get("name") or "", model=s.validated_data.get("model") or "", spec=s.validated_data.get("spec") or "",
+                               qty=s.validated_data.get("qty"), unit=s.validated_data.get("unit") or "台",
+                               actual_delivery_date=s.validated_data.get("actual_delivery_date"),
+                               batch_note=s.validated_data.get("batch_note") or "", adjust_reason=s.validated_data.get("adjust_reason") or "",
+                               created_by=request.user)
+        self._check_qty_rule(item, s.validated_data.get("adjust_reason") or "")
+        item.save()
+        audit(request, "create", "performance_item", item.id, f"登记交付明细（{perf.title}）{item.qty} {item.unit}")
+        return Response(PerformanceItemSerializer(item).data, status=201)
+
+    def partial_update(self, request, pk=None):
+        item = PerformanceItem.objects.select_for_update().select_related("performance").get(pk=pk)
+        if not performances_for(request.user).filter(pk=item.performance_id).exists():
+            raise PermissionDenied()
+        if item.performance.status != "CONFIRMED":
+            raise BusinessError("仅已确认业绩的交付明细可修改", code="not_confirmed", http_status=409)
+        from apps.common.params import decimal_param
+
+        if "qty" in request.data:
+            item.qty = decimal_param(request.data.get("qty"), "qty", 14, 3, required=True)
+        if "actual_delivery_date" in request.data:
+            v = request.data.get("actual_delivery_date")
+            try:
+                item.actual_delivery_date = v and _parse_date(v)
+            except ValueError:
+                raise BusinessError("交付日期格式应为 YYYY-MM-DD", code="bad_date", http_status=400)
+        for k, maxlen in (("supply_type", 60), ("name", 120), ("model", 80), ("spec", 200), ("unit", 10), ("batch_note", 200)):
+            if k in request.data:
+                setattr(item, k, str_param(request.data.get(k), k, maxlen) or "")
+        if "adjust_reason" in request.data:
+            if not can(request.user, "performance.see_amount"):
+                raise PermissionDenied("数量调整理由仅负责人/商务可填写")
+            item.adjust_reason = str_param(request.data.get("adjust_reason"), "adjust_reason", 300) or ""
+        if item.qty <= 0:
+            raise BusinessError("实际交付数量必须大于 0", code="bad_qty", http_status=400)
+        if item.actual_delivery_date:
+            self._check_qty_rule(item, item.adjust_reason)
+        item.save()
+        audit(request, "update", "performance_item", item.id, f"修改交付明细 {item.performance.title}")
+        return Response(PerformanceItemSerializer(item).data)
+
+    def destroy(self, request, pk=None):
+        if not can(request.user, "performance.see_amount"):
+            raise PermissionDenied("删除交付明细仅负责人/商务可执行")
+        item = self.get_object()
+        item.delete()
+        audit(request, "delete", "performance_item", pk, f"删除交付明细（{item.performance.title}）")
+        return Response(status=204)
+
+
+def _parse_date(v):
+    from datetime import date
+
+    return date.fromisoformat(str(v))
+
+
+class OrderSupplyLineProxy:
+    """创建交付行时校验来源供货行属于同一业绩的订单。"""
+
+    def __init__(self, line_id, perf):
+        from apps.contracts.models import OrderSupplyLine
+
+        ln = OrderSupplyLine.objects.filter(pk=line_id, order_id=perf.order_confirmation_id).first()
+        if not ln:
+            raise BusinessError("来源供货行不存在或不属于该业绩的订单", code="bad_source_line", http_status=400)
+        self.source = ln
+
+
+def _export_rows(request, body):
+    """六字段合格行 + 排除统计。权限：范围内、已确认、双名称授权、实际交付日期齐备。"""
+    ids = None
+    if body.get("performance_ids") is not None:
+        ids = int_list(body.get("performance_ids") or [], "performance_ids")[:500]
+        if not ids:
+            raise BusinessError("请至少选择一条业绩", code="empty_selection", http_status=400)
+    qs = performances_for(request.user).filter(status="CONFIRMED", public_customer_name_authorized=True, public_project_name_authorized=True)
+    if ids:
+        qs = qs.filter(pk__in=ids)
+        if qs.count() != len(set(ids)):
+            raise BusinessError("所选业绩包含越权或未授权记录，请刷新后重选", code="unauthorized_row", http_status=403)
+    p = body
+    if v := p.get("customer"):
+        qs = qs.filter(customer_name__icontains=str_param(v, "customer", 150))
+    if (v := int_param(p.get("project"), "project")) is not None:
+        qs = qs.filter(project_id=v)
+    if v := p.get("machine_type"):
+        qs = qs.filter(machine_type__icontains=str_param(v, "machine_type", 60))
+    if v := p.get("supply_type"):
+        qs = qs.filter(items__supply_type__icontains=str_param(v, "supply_type", 60)).distinct()
+    if v := p.get("date_from"):
+        try:
+            qs = qs.filter(items__actual_delivery_date__gte=_parse_date(v)).distinct()
+        except ValueError:
+            raise BusinessError("date_from 格式应为 YYYY-MM-DD", code="bad_date", http_status=400)
+    if v := p.get("date_to"):
+        try:
+            qs = qs.filter(items__actual_delivery_date__lte=_parse_date(v)).distinct()
+        except ValueError:
+            raise BusinessError("date_to 格式应为 YYYY-MM-DD", code="bad_date", http_status=400)
+    rows, excluded = [], {"incomplete": 0, "unauthorized": 0}
+    for perf in qs.select_related("project").prefetch_related("items").order_by("-year", "-id"):
+        items = [it for it in perf.items.all() if it.actual_delivery_date]
+        if not items:
+            excluded["incomplete"] += 1
+            continue
+        for it in items:
+            rows.append({
+                "customer_name": perf.customer_name or "待补齐",
+                "project_name": perf.project.name if perf.project_id else "待补齐",
+                "machine_type": perf.machine_type or "—",
+                "supply_type": it.supply_type or it.name or "—",
+                "qty": str(it.qty.normalize()),
+                "unit": it.unit,
+                "delivery_date": it.actual_delivery_date.isoformat(),
+            })
+    if len(rows) > 2000:
+        raise BusinessError(f"导出行数 {len(rows)} 超过单次上限 2000，请缩小筛选范围", code="too_many", http_status=400)
+    return rows, excluded
+
+
+class CustomerExportView(APIView):
+    """客户业绩表导出（PDF/Excel，固定六字段，无金额/报价号/合同号/联系人等内部信息）。"""
+    permission_classes = [HasCap.of("performance.customer_export")]
+
+    def post(self, request, kind):
+        from apps.common.pdfkit import sha256_bytes
+
+        body = request.data if isinstance(request.data, dict) else {}
+        rows, excluded = _export_rows(request, body)
+        if kind != "preview" and not rows:
+            raise BusinessError("没有可导出的合格行（记录需：已确认 + 客户/项目名称授权 + 实际交付日期齐备）", code="empty_export", http_status=400)
+        entity_name = ""
+        if (eid := int_param(body.get("legal_entity"), "legal_entity")) is not None:
+            if not can(request.user, "performance.see_amount"):
+                raise PermissionDenied("署名公司仅负责人/商务可选")
+            e = LegalEntity.objects.filter(pk=eid).first()
+            if not e:
+                raise BusinessError("署名公司不存在", code="not_found", http_status=400)
+            entity_name = e.short_name
+        now = timezone.localtime().strftime("%Y-%m-%d %H:%M")
+        scope_note = f"共 {len(rows)} 行；未授权或待补齐记录不包含在内。"
+        if kind == "preview":
+            return Response({"rows": rows[:50], "total": len(rows), "excluded": excluded, "scope_note": scope_note})
+        if kind == "pdf":
+            from .pdf import render_customer_performance_pdf
+
+            data = render_customer_performance_pdf(rows, entity_name, now, scope_note)
+            digest = sha256_bytes(data)
+            audit(request, "customer_export_pdf", "performance", "", f"导出客户业绩表 PDF {len(rows)} 行", {"rows": len(rows), "pdf_sha256": digest})
+            from urllib.parse import quote as urlquote
+
+            resp = HttpResponse(data, content_type="application/pdf")
+            fname = f"客户业绩表-{timezone.localdate().isoformat()}.pdf"
+            resp["Content-Disposition"] = f"attachment; filename=\"customer-performances.pdf\"; filename*=UTF-8''{urlquote(fname)}"
+            resp["X-Content-SHA256"] = digest
+            return resp
+        if kind == "xlsx":
+            import io
+            from datetime import date as _date
+
+            from openpyxl import Workbook
+
+            from .pdf import CUSTOMER_EXPORT_COLS, _safe_cell
+
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "客户业绩表"
+            ws.append(CUSTOMER_EXPORT_COLS)
+            for r in rows:
+                ws.append([_safe_cell(r["customer_name"]), _safe_cell(r["project_name"]), _safe_cell(r["machine_type"]),
+                           _safe_cell(r["supply_type"]), _safe_cell(f"{r['qty']} {r['unit']}"), _date.fromisoformat(r["delivery_date"])])
+            ws.freeze_panes = "A2"
+            from copy import copy as _copy
+
+            for cell in ws[1]:
+                f = _copy(cell.font)
+                f.bold = True
+                cell.font = f
+            buf = io.BytesIO()
+            wb.save(buf)
+            digest = sha256_bytes(buf.getvalue())
+            audit(request, "customer_export_xlsx", "performance", "", f"导出客户业绩表 Excel {len(rows)} 行", {"rows": len(rows), "xlsx_sha256": digest})
+            from urllib.parse import quote as urlquote
+
+            resp = HttpResponse(buf.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            fname = f"客户业绩表-{timezone.localdate().isoformat()}.xlsx"
+            resp["Content-Disposition"] = f"attachment; filename=\"customer-performances.xlsx\"; filename*=UTF-8''{urlquote(fname)}"
+            resp["X-Content-SHA256"] = digest
+            return resp
+        raise BusinessError("未知导出类型", code="not_found", http_status=404)

@@ -4,23 +4,29 @@ import { get, post, qs, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
 import { EXECUTION_PHASES, msLabel } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, TrackStatusCell, useForm, useLoad, useToast } from "../ui";
+import SearchSelect from "../SearchSelect";
 
-export function OrderForm({ project, quotes, onClose, onSaved }: { project: any; quotes: any[]; onClose: () => void; onSaved: () => void }) {
+export function OrderForm({ project, onClose, onSaved }: { project: any; quotes?: any[]; onClose: () => void; onSaved: () => void }) {
   const { can, me } = useAuth();
   const { notify, fail } = useToast();
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
+  const [supplyTypes] = useLoad(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
   const [key] = useState(() => `ord-${project.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
-  const f = useForm({ basis: "CONTRACT", quote: "", legal_entity: "", order_ref: "", signed_on: todayBusinessDate(), contract_amount: "", product_summary: "", reason: "" });
+  const f = useForm<any>({ basis: "CONTRACT", quote: "", quote_revision: "", legal_entity: "", order_ref: "", signed_on: todayBusinessDate(), contract_amount: "", product_summary: "", reason: "" });
+  const [lines, setLines] = useState<any[]>([{ supply_type: "", name: "", qty: "1", unit: "台" }]);
   const [busy, setBusy] = useState(false);
   const leaderOnly = f.v.basis === "LEADER" || me!.flags.performance_confirm_mode === "AND";
   const canConfirmNow = !leaderOnly || can("performance.approve");
+  const noRef = f.v.basis !== "LEADER" && !f.v.order_ref.trim();
+  const setLine = (i: number, k: string, v: string) => setLines((ls) => ls.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
   const save = async (confirmNow: boolean) => {
     setBusy(true);
     try {
+      const cleanLines = lines.filter((l) => (l.name || l.supply_type) && Number(l.qty) > 0).map((l) => ({ supply_type: l.supply_type, name: l.name, qty: String(l.qty), unit: l.unit }));
       await post("/order-confirmations/", {
-        project: project.id, basis: f.v.basis, quote: f.v.quote || null, legal_entity: f.v.legal_entity || undefined, order_ref: f.v.order_ref,
+        project: project.id, basis: f.v.basis, quote: f.v.quote || null, quote_revision: f.v.quote_revision || null, legal_entity: f.v.legal_entity || undefined, order_ref: f.v.order_ref,
         signed_on: f.v.signed_on || null, ...(can("order.amount") ? { contract_amount: f.v.contract_amount || null } : {}), product_summary: f.v.product_summary, reason: f.v.reason,
-        idempotency_key: key, confirm_now: confirmNow,
+        supply_lines: cleanLines, idempotency_key: key, confirm_now: confirmNow,
       });
       notify(confirmNow ? "已确认：业绩已生成，项目进入合同执行" : "已登记，待确认");
       onSaved();
@@ -32,35 +38,58 @@ export function OrderForm({ project, quotes, onClose, onSaved }: { project: any;
     }
   };
   return (
-    <Modal title={`登记合同 / 订单确认 · ${project.name}`} onClose={onClose}
+    <Modal wide title={`登记合同 / 订单确认 · ${project.name}`} onClose={onClose}
       foot={<>
         <button className="btn" onClick={onClose}>取消</button>
         <button className="btn" disabled={busy} onClick={() => save(false)}>仅登记</button>
         <button className="btn primary" disabled={busy || !canConfirmNow} onClick={() => save(true)} title={canConfirmNow ? "" : "需由部门负责人确认"}>登记并确认业绩</button>
       </>}>
       <div className="notice" style={{ marginBottom: 14 }}>
-        业绩确认规则（待甲方最终确认，当前为「{me!.flags.performance_confirm_mode === "AND" ? "合同/订单 且 负责人确认" : "合同/订单 或 负责人确认"}」）。同一出具主体下合同/订单号不能重复；重复提交不会生成两条业绩。
+        业绩确认规则（{me!.flags.performance_confirm_mode === "AND" ? "合同/订单 且 负责人确认" : "合同/订单 或 负责人确认"}）。外部合同/订单号可空（无号时须在说明中写明依据）；同一出具主体下有效编号不能重复；重复提交不会生成两条业绩。
       </div>
       <div className="fieldset">
         <Field label="确认依据 *">
           <select className="select" {...f.bind("basis")}><option value="CONTRACT">合同</option><option value="ORDER">订单</option><option value="LEADER">负责人确认（无合同/订单号）</option></select>
         </Field>
-        {quotes.length > 0 && (
-          <Field label="关联报价（可选）" hint="绑定该报价最新的已冻结版本；自动带出出具主体和客户">
-            <select className="select" {...f.bind("quote")}><option value="">（无报价/线下直接签约）</option>{quotes.filter((q) => (q.frozen_revisions || []).length).map((q) => <option key={q.id} value={q.id}>{q.code}-V{q.frozen_revisions[q.frozen_revisions.length - 1].version} → {q.recipient_name}</option>)}</select>
-          </Field>
-        )}
+        <Field label="关联报价（可选，固定版本）" hint="搜索本项目已冻结正式报价版本；选择后自动带出出具主体与客户">
+          <SearchSelect endpoint="/quotations/options/" params={{ project: String(project.id) }}
+            value={f.v.quote_revision}
+            onChange={(id, opt) => f.setV((x: any) => ({ ...x, quote_revision: id, quote: opt?.quote || "", legal_entity: opt?.legal_entity || "" }))}
+            rowLabel={(o: any) => `${o.code} · ${o.customer_name} · ${o.quote_date}`}
+            placeholder="搜索报价编号/客户（服务端搜索）" />
+        </Field>
         {!f.v.quote && (
           <Field label="出具主体 *" err={f.errs.legal_entity}>
             <select className="select" {...f.bind("legal_entity")}><option value="">请选择</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
           </Field>
         )}
-        {f.v.basis !== "LEADER" && <Field label="合同/订单号 *" err={f.errs.order_ref}><input className="input" {...f.bind("order_ref")} /></Field>}
+        {f.v.basis !== "LEADER" && <Field label="合同/订单号（可空）" err={f.errs.order_ref} hint={noRef ? "留空需在说明中写明依据（纸质合同/邮件订单/负责人确认）" : undefined}><input className="input" {...f.bind("order_ref")} /></Field>}
         <Field label="签订日期"><input className="input" type="date" {...f.bind("signed_on")} /></Field>
         {can("order.amount") ? <Field label="合同金额（含税）" err={f.errs.contract_amount}><input className="input" {...f.bind("contract_amount")} inputMode="decimal" /></Field>
           : <Field label="合同金额"><div className="hint" style={{ paddingTop: 8 }}>由负责人或商务录入（财务本期不维护金额）</div></Field>}
-        <Field label="供货产品" full><input className="input" {...f.bind("product_summary")} placeholder="例如：集中润滑系统 2 套、安全制动器 4 台" /></Field>
-        <Field label={f.v.basis === "LEADER" ? "确认理由 *" : "说明"} full err={f.errs.reason}><textarea className="input textarea" {...f.bind("reason")} /></Field>
+        <Field label="结构化供货明细（产品类型为统一字典）" full>
+          <datalist id="supply-type-list">{(supplyTypes || []).filter((o: any) => o.active).map((o: any) => <option key={o.id} value={o.name} />)}</datalist>
+          <div className="tablewrap" style={{ maxHeight: 200 }}>
+            <table className="data">
+              <thead><tr><th>产品类型</th><th>名称/型号</th><th>数量</th><th>单位</th><th /></tr></thead>
+              <tbody>
+                {lines.map((l, i) => (
+                  <tr key={i}>
+                    <td><input className="input" list="supply-type-list" value={l.supply_type} onChange={(e) => setLine(i, "supply_type", e.target.value)} /></td>
+                    <td><input className="input" placeholder="名称 / 型号" value={l.name} onChange={(e) => setLine(i, "name", e.target.value)} /></td>
+                    <td><input className="input" style={{ width: 80 }} inputMode="decimal" value={l.qty} onChange={(e) => setLine(i, "qty", e.target.value)} /></td>
+                    <td><input className="input" style={{ width: 70 }} value={l.unit} onChange={(e) => setLine(i, "unit", e.target.value)} /></td>
+                    <td><button className="btn mini warn" disabled={lines.length <= 1} onClick={() => setLines((ls) => ls.filter((_, j) => j !== i))}>删</button></td>
+                  </tr>
+                ))}
+                <tr><td colSpan={5}><button className="btn mini" onClick={() => setLines((ls) => [...ls, { supply_type: "", name: "", qty: "1", unit: "台" }])}>+ 添加供货行</button>
+                  <span className="micro" style={{ marginLeft: 10 }}>从报价确认时未填则自动复制该报价版本明细</span></td></tr>
+              </tbody>
+            </table>
+          </div>
+        </Field>
+        <Field label="供货产品（摘要，可选）" full><input className="input" {...f.bind("product_summary")} placeholder="留空时由结构化供货行自动生成" /></Field>
+        <Field label={f.v.basis === "LEADER" ? "确认理由 *" : noRef ? "依据说明 *（无外部编号必填）" : "说明"} full err={f.errs.reason}><textarea className="input textarea" {...f.bind("reason")} /></Field>
       </div>
     </Modal>
   );
@@ -123,11 +152,11 @@ export default function Execution() {
           <div className="sectionhead"><h2>合同 / 订单确认记录</h2><small>业绩归集的唯一受控入口 · 状态机 待确认 → 已确认 → 已撤销</small></div>
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>项目</th><th>依据</th><th>编号</th><th>出具主体</th><th>客户</th>{can("order.amount") && <th>报价版本</th>}{can("order.amount") && <th className="right">合同金额</th>}<th>状态</th><th>确认</th><th /></tr></thead>
+              <thead><tr><th>项目</th><th>依据</th><th>编号</th><th>内部编号</th><th>出具主体</th><th>客户</th>{can("order.amount") && <th>报价版本</th>}{can("order.amount") && <th className="right">合同金额</th>}<th>状态</th><th>确认</th><th /></tr></thead>
               <tbody>
                 {(orders || []).map((o) => (
                   <tr key={o.id}>
-                    <td><Link to={`/projects/${o.project}`}>{o.project_name}</Link></td><td>{o.basis_label}</td><td>{o.order_ref || "—"}</td><td>{o.legal_entity_name}</td><td>{o.customer_name || "—"}</td>
+                    <td><Link to={`/projects/${o.project}`}>{o.project_name}</Link></td><td>{o.basis_label}</td><td>{o.order_ref || "无外部编号"}</td><td className="micro">{o.internal_code || "—"}{o.contract_code && <div>合同 {o.contract_code}</div>}</td><td>{o.legal_entity_name}</td><td>{o.customer_name || "—"}</td>
                     {can("order.amount") && <td className="micro">{o.quote_code || "—"}</td>}
                     {can("order.amount") && <td className="right num">{o.contract_amount ? Number(o.contract_amount).toLocaleString("zh-CN", { minimumFractionDigits: 2 }) : "—"}</td>}
                     <td><Chip s={o.status_label} /></td><td className="micro">{o.confirmed_by_name}{o.revoke_reason && <div>撤销：{o.revoke_reason}</div>}</td>

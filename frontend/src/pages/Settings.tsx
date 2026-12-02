@@ -185,10 +185,32 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
     }
   };
   const so = e.signoff;
+  const contractSigned = !!e.contract_template_signed;
+  const [cNote, setCNote] = useState("");
+  const signContract = async () => {
+    try {
+      await post(`/legal-entities/${e.id}/signoff-contract/`, { note: cNote });
+      notify("已批准合同模板：该主体可正式生成合同文档");
+      setCNote("");
+      onChanged();
+    } catch (x) {
+      fail(x);
+    }
+  };
   return (
     <div style={{ marginTop: 8 }}>
       {so ? <div className="micro">✔ 已签收：{so.template_key}/{so.template_version} · {so.signed_by} · {dt(so.signed_at, true)}<br />依据：{so.note}</div>
         : <div className="micro" style={{ color: "#a96336" }}>模板 {e.template_key}/{e.template_version} 未签收：只能生成带“试用”水印的试用报价（不能标记已发送、不能作为合同依据）。</div>}
+      <div className="micro" style={{ marginTop: 4 }}>
+        {contractSigned ? <>✔ 合同模板（工业品通用合同 2026.12-r1）已批准：可正式生成合同文档。</>
+          : <span style={{ color: "#a96336" }}>合同模板（工业品通用合同 2026.12-r1）未批准：不能正式生成合同（可保存草稿与预览）。</span>}
+      </div>
+      {can("template.signoff") && !contractSigned && (
+        <div className="inline-form" style={{ marginTop: 4 }}>
+          <input className="input" placeholder="批准依据：已与公司法务/授权负责人核对条款（测试用虚构）" value={cNote} onChange={(x) => setCNote(x.target.value)} style={{ minWidth: 260 }} />
+          <button className="btn mini primary" disabled={cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
+        </div>
+      )}
       {can("template.signoff") && !so && (
         <div className="inline-form" style={{ marginTop: 6 }}>
           <input className="input" placeholder="签收依据：核对了哪些真实样张、财务黄金用例结果" value={note} onChange={(x) => setNote(x.target.value)} style={{ minWidth: 260 }} />

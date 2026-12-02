@@ -26,10 +26,11 @@ class CategorySerializer(serializers.ModelSerializer):
 
 class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
+    supply_type_name = serializers.CharField(source="supply_type.name", read_only=True, default="")
 
     class Meta:
         model = Product
-        fields = ["id", "sku", "model", "name", "category", "category_name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "technical_desc", "params", "active", "updated_at"]
+        fields = ["id", "sku", "model", "name", "category", "category_name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "supply_type", "supply_type_name", "technical_desc", "params", "active", "updated_at"]
 
     def validate_params(self, v):
         if not isinstance(v, list):

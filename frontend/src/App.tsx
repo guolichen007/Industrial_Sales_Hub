@@ -11,6 +11,7 @@ import Products from "./pages/Products";
 import Quotes from "./pages/Quotes";
 import QuoteEditor from "./pages/QuoteEditor";
 import Execution from "./pages/Execution";
+import Contracts from "./pages/Contracts";
 import Performance from "./pages/Performance";
 import Cases from "./pages/Cases";
 import Settings from "./pages/Settings";
@@ -23,6 +24,7 @@ const BUSINESS_NAV: NavItem[] = [
   { to: "/quotes", label: "报价中心", glyph: "▣", cap: "quote.access" },
   { to: "/projects", label: "项目台账", glyph: "▦", cap: "project.edit_any" },
   { to: "/execution", label: "交付与回款进度", glyph: "◷", cap: "delivery.write" },
+  { to: "/contracts", label: "合同管理", glyph: "▨", cap: "contract.doc" },
   { to: "/performance", label: "业绩台账", glyph: "▥", cap: "performance.write" },
   { to: "/customers", label: "客户资料库", glyph: "♧", cap: "project.edit_any" },
   { to: "/products", label: "产品型号库", glyph: "▤", cap: "product.write" },
@@ -175,6 +177,7 @@ export default function App() {
             <Route path="/quotes" element={<Guard cap="quote.access"><Quotes /></Guard>} />
             <Route path="/quotes/:id" element={<Guard cap="quote.access"><QuoteEditor /></Guard>} />
             <Route path="/execution" element={<Guard cap="project.read"><Execution /></Guard>} />
+            <Route path="/contracts" element={<Guard cap="contract.doc"><Contracts /></Guard>} />
             <Route path="/performance" element={<Guard cap="performance.read"><Performance /></Guard>} />
             <Route path="/cases" element={<Guard cap="case.read"><Cases /></Guard>} />
             <Route path="/settings" element={<Settings />} />

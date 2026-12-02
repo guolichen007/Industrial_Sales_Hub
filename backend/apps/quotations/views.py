@@ -208,6 +208,46 @@ class QuoteViewSet(viewsets.ModelViewSet):
         audit(self.request, "create", "quote", q.id, f"新建报价 {q.code}（{q.legal_entity.short_name} → {q.recipient.name}）")
 
     # ---------- R02-02 报价内快速新增主数据（专用入口：字段白名单 + 领域校验复用 + 幂等/唯一约束兜底） ----------
+    @action(detail=False, methods=["get"], url_path="options")
+    def quotation_options(self, request):
+        """R02-05：关联报价搜索（合同/订单确认选择冻结正式版本）。
+        仅返回可作依据的已冻结版本：GENERATED、非试用、报价未取消；不默认漂移到最新。
+        过滤：project / legal_entity / customer(接收客户) / q（编号或客户名）。"""
+        from .models import QuoteRevision
+
+        qs = QuoteRevision.objects.select_related("quote", "quote__legal_entity", "quote__recipient", "quote__project").filter(
+            status=QuoteRevision.GENERATED, is_trial=False).exclude(quote__status="CANCELLED")
+        p = request.query_params
+        if (v := int_param(p.get("project"), "project")) is not None:
+            qs = qs.filter(quote__project_id=v)
+        if (v := int_param(p.get("legal_entity"), "legal_entity")) is not None:
+            qs = qs.filter(quote__legal_entity_id=v)
+        if (v := int_param(p.get("customer"), "customer")) is not None:
+            qs = qs.filter(quote__recipient_id=v)
+        if q := p.get("q"):
+            q = str_param(q, "q", 100)
+            qs = qs.filter(Q(quote__code__icontains=q) | Q(quote__recipient__name__icontains=q) | Q(quote__project__name__icontains=q))
+        rows = []
+        for r in qs.order_by("-quote_id", "-version")[:100]:
+            rows.append({
+                "id": r.id,
+                "quote": r.quote_id,
+                "quote_code": r.quote.code,
+                "version": r.version,
+                "code": f"{r.quote.code}-V{r.version}",
+                "legal_entity": r.quote.legal_entity_id,
+                "legal_entity_name": r.quote.legal_entity.short_name,
+                "customer": r.quote.recipient_id,
+                "customer_name": r.quote.recipient.name,
+                "project": r.quote.project_id,
+                "project_name": r.quote.project.name if r.quote.project_id else "",
+                "quote_date": r.quote_date,
+                "quote_status": r.quote.status,
+                "total_gross": r.total_gross,
+            })
+        # 与 SearchSelect/既有 options 端点一致的有限分页信封（服务端排序稳定，最多 100 条）
+        return Response({"results": rows, "page": 1, "page_size": 20, "has_more": False})
+
     @action(detail=False, methods=["post"], url_path="quick-create-project")
     def quick_create_project(self, request):
         if not can(request.user, "project.create"):

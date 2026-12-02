@@ -37,6 +37,8 @@ class Product(models.Model):
     tax_rate = models.DecimalField("税率", max_digits=5, decimal_places=4, default=Decimal("0.13"))
     base_price = models.DecimalField("参考未税单价", max_digits=14, decimal_places=2, default=Decimal("0"))
     technical_desc = models.TextField("技术说明", blank=True)
+    # R02-07：供货产品类型映射（统一 BusinessOption SUPPLY_TYPE 字典；可选，不破坏原参数类别）
+    supply_type = models.ForeignKey("organizations.BusinessOption", null=True, blank=True, on_delete=models.SET_NULL, related_name="products")
     # [{"key": "pressure", "label": "工作压力", "value": "25", "unit": "MPa"}]
     params = models.JSONField("参数", default=list, blank=True)
     active = models.BooleanField("启用", default=True)

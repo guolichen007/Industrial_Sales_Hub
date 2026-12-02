@@ -3,12 +3,12 @@ import { get, money, patch, post, qs } from "../api";
 import { Chip, Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 import { ImportModal } from "./Settings";
 
-function ProductForm({ initial, cats, onClose, onSaved }: { initial?: any; cats: any[]; onClose: () => void; onSaved: () => void }) {
+function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial?: any; cats: any[]; supplyTypes: any[]; onClose: () => void; onSaved: () => void }) {
   const { notify, fail } = useToast();
   const f = useForm({
     sku: initial?.sku || "", model: initial?.model || "", name: initial?.name || "", category: initial?.category || cats[0]?.id || "",
     brand: initial?.brand || "", drawing_no: initial?.drawing_no || "", unit: initial?.unit || "台", tax_rate: initial?.tax_rate || "0.13",
-    base_price: initial?.base_price || "0", technical_desc: initial?.technical_desc || "",
+    base_price: initial?.base_price || "0", supply_type: initial?.supply_type || "", technical_desc: initial?.technical_desc || "",
   });
   const [params, setParams] = useState<any[]>(initial?.params || []);
   const applyDict = () => {
@@ -41,6 +41,7 @@ function ProductForm({ initial, cats, onClose, onSaved }: { initial?: any; cats:
         <Field label="单位"><input className="input" {...f.bind("unit")} /></Field>
         <Field label="税率" hint="0.13 表示 13%" err={f.errs.tax_rate}><input className="input" {...f.bind("tax_rate")} /></Field>
         <Field label="参考未税单价" err={f.errs.base_price}><input className="input" {...f.bind("base_price")} inputMode="decimal" /></Field>
+        <Field label="供货产品类型（R02 统一字典）" hint="报价转合同/订单时自动带入供货行类型"><select className="select" {...f.bind("supply_type")}><option value="">（未映射）</option>{supplyTypes.filter((o: any) => o.active).map((o: any) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></Field>
         <Field label="技术说明" full><textarea className="input textarea" {...f.bind("technical_desc")} /></Field>
         <Field label="技术参数" full hint="报价时可逐项选择是否在报价单中显示">
           <div>
@@ -69,6 +70,7 @@ export default function Products() {
   const [cat, setCat] = useState("");
   const [active, setActive] = useState("1");
   const [cats, reloadCats] = useLoad(() => get<any[]>("/product-categories/"), []);
+  const [supplyTypes] = useLoad(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
   const [list, reload, loading, err] = useLoad(() => get<any[]>("/products/" + qs({ q, category: cat, active })), [q, cat, active]);
   const [modal, setModal] = useState<any>(null);
   const toggle = async (p: any) => {
@@ -125,7 +127,7 @@ export default function Products() {
         )}
       </div>
       {modal === "import" && <ImportModal kind="products" onClose={() => setModal(null)} onDone={reload} />}
-      {modal && modal !== "import" && cats && <ProductForm initial={modal === "new" ? undefined : modal} cats={cats} onClose={() => setModal(null)} onSaved={() => (setModal(null), reload())} />}
+      {modal && modal !== "import" && cats && <ProductForm initial={modal === "new" ? undefined : modal} cats={cats} supplyTypes={supplyTypes || []} onClose={() => setModal(null)} onSaved={() => (setModal(null), reload())} />}
     </>
   );
 }

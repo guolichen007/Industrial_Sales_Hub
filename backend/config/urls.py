@@ -6,7 +6,7 @@ from rest_framework.routers import DefaultRouter
 from apps.accounts import views as acc
 from apps.audit.views import AuditViewSet
 from apps.common.dashboard import DashboardView
-from apps.contracts.views import OrderViewSet
+from apps.contracts.views import ContractDocumentViewSet, ContractLineViewSet, ContractRevisionViewSet, OrderViewSet
 from apps.files import views as files
 from apps.imports import views as imports
 from apps.organizations import views as org
@@ -32,7 +32,12 @@ router.register("business-options", org.BusinessOptionViewSet, basename="busines
 router.register("quotations", quo.QuoteViewSet, basename="quotation")
 router.register("quote-revisions", quo.RevisionViewSet, basename="quote-revision")
 router.register("order-confirmations", OrderViewSet, basename="order")
+# R02-09：合同文档/版本/明细行（模板签收经 legal-entities/{id}/signoff-contract/）
+router.register("contract-documents", ContractDocumentViewSet, basename="contract-document")
+router.register("contract-revisions", ContractRevisionViewSet, basename="contract-revision")
+router.register("contract-lines", ContractLineViewSet, basename="contract-line")
 router.register("performances", perf.PerformanceViewSet, basename="performance")
+router.register("performance-items", perf.PerformanceItemViewSet, basename="performance-item")
 router.register("case-releases", perf.CaseReleaseViewSet, basename="case-release")
 router.register("audit-events", AuditViewSet, basename="audit")
 
@@ -72,6 +77,10 @@ api = [
     path("user-options/", acc.UserOptionsView.as_view()),
     path("dashboard/", DashboardView.as_view()),
     path("case-preview/", perf.CasePreviewView.as_view()),
+    # R02-06：客户业绩六字段导出（preview/pdf/xlsx；权限与授权在视图内复核）
+    path("performances/customer-export/preview/", perf.CustomerExportView.as_view(), {"kind": "preview"}),
+    path("performances/customer-export/pdf/", perf.CustomerExportView.as_view(), {"kind": "pdf"}),
+    path("performances/customer-export/xlsx/", perf.CustomerExportView.as_view(), {"kind": "xlsx"}),
     path("quote-lines/history/", quo.PriceHistoryView.as_view()),
     path("attachments/", files.AttachmentListView.as_view()),
     path("attachments/<int:pk>/download/", files.AttachmentDownloadView.as_view()),

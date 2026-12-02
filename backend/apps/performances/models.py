@@ -23,6 +23,10 @@ class Performance(models.Model):
     investor = models.CharField("投资方", max_length=120, blank=True)
     sales_owner = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     internal_amount = models.DecimalField("内部金额", max_digits=16, decimal_places=2, null=True, blank=True)
+    # R02-06：客户业绩表（对外六字段）。客户=本次实际合同/接收客户；项目名来自项目或手工补录真实值。
+    customer_name = models.CharField("实际客户名称", max_length=150, blank=True)
+    public_customer_name_authorized = models.BooleanField("客户名称已获授权公开", default=False)
+    public_project_name_authorized = models.BooleanField("项目名称已获授权公开", default=False)
     public_summary = models.TextField("公开简介", blank=True)
     publishable = models.BooleanField("允许对外展示", default=False)
     public_name_authorized = models.BooleanField("业主名称已获授权公开", default=False)
@@ -37,6 +41,31 @@ class Performance(models.Model):
 
     class Meta:
         ordering = ["-year", "-id"]
+
+
+class PerformanceItem(models.Model):
+    """R02-06/07：业绩实际交付明细行（对外业绩六字段的可靠来源）。
+    客户、项目、类型/单位/日期随实际记录快照，不因字典改名改变已生成外部文件。
+    同一来源供货行可分多批交付；合计不能超过确认供货量（合法调整需受控理由）。"""
+
+    performance = models.ForeignKey(Performance, on_delete=models.CASCADE, related_name="items")
+    source_order_line = models.ForeignKey("contracts.OrderSupplyLine", null=True, blank=True, on_delete=models.SET_NULL, related_name="performance_items")
+    supply_option = models.ForeignKey("organizations.BusinessOption", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    supply_type = models.CharField("供货产品类型", max_length=60, blank=True)
+    name = models.CharField("产品名称", max_length=120, blank=True)
+    model = models.CharField("型号", max_length=80, blank=True)
+    spec = models.CharField("规格/说明", max_length=200, blank=True)
+    qty = models.DecimalField("实际交付数量", max_digits=14, decimal_places=3)
+    unit = models.CharField("单位", max_length=10, default="台")
+    actual_delivery_date = models.DateField("实际交付日期", null=True, blank=True)  # 履约完成时录入；不是签订/计划/系统当前日期
+    batch_note = models.CharField("批次说明", max_length=200, blank=True)
+    adjust_reason = models.CharField("数量调整理由", max_length=300, blank=True)  # 超确认供货量等合法调整的受控理由
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["actual_delivery_date", "id"]
 
 
 class CasePhoto(models.Model):

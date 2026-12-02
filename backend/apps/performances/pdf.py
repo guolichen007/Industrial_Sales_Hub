@@ -147,3 +147,59 @@ def render_internal_performance_pdf(rows, filters_text: str, generator: str, gen
 
     doc.build(story, canvasmaker=Watermark)
     return buf.getvalue()
+
+
+CUSTOMER_EXPORT_COLS = ["客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付时间"]
+
+
+def _safe_cell(v):
+    """对外文本安全：防公式注入前缀 + 去除控制字符。"""
+    s = str(v if v is not None else "")
+    s = "".join(ch for ch in s if ch >= " " or ch in "\r\n\t")
+    if s[:1] in ("=", "+", "-", "@"):
+        s = "'" + s
+    return s
+
+
+def render_customer_performance_pdf(rows, entity_name: str, generated_at: str, scope_note: str = "") -> bytes:
+    """R02-06 客户业绩表（横向 A4，固定六列，重复表头，分页；页脚仅出具公司与页码，无内部身份/金额）。"""
+    from reportlab.lib.pagesizes import A4, landscape
+
+    register_fonts()
+    from apps.common.pdfkit import FONT, FONT_BOLD
+
+    W, H = landscape(A4)
+    M = 14 * mm
+
+    def st(name, size, leading, color=colors.HexColor("#1b1f24"), bold=False, align=0):
+        return ParagraphStyle(name, fontName=FONT_BOLD if bold else FONT, fontSize=size, leading=leading, textColor=color, alignment=align, wordWrap="CJK")
+
+    story = []
+    story.append(Paragraph("工业产品供货业绩表", st("t", 18, 24, bold=True, align=1)))
+    if entity_name:
+        story.append(Paragraph(f"{entity_name}", st("e", 11, 16, color=colors.HexColor("#5b6470"), align=1)))
+    story.append(Spacer(1, 4 * mm))
+    head = [Paragraph(mx(h, True), st("h", 9.5, 13)) for h in CUSTOMER_EXPORT_COLS]
+    data = [head]
+    for r in rows:
+        data.append([Paragraph(mx(_safe_cell(x)), st("c", 9, 13)) for x in
+                     [r["customer_name"], r["project_name"], r["machine_type"], r["supply_type"], f"{r['qty']} {r['unit']}", r["delivery_date"]]])
+    widths = [40 * mm, 46 * mm, 30 * mm, 30 * mm, 30 * mm, 34 * mm]
+    t = Table(data, colWidths=widths, repeatRows=1)
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#10263b")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#c9d1d9")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+    ]))
+    story.append(t)
+    story.append(Spacer(1, 4 * mm))
+    if scope_note:
+        story.append(Paragraph(f"说明：{scope_note}", st("n", 8.5, 12, color=colors.HexColor("#5b6470"))))
+    buf = io.BytesIO()
+    footer = f"{entity_name or '供货业绩'} · 对外业绩资料 · {generated_at}"
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=M, rightMargin=M, topMargin=12 * mm, bottomMargin=15 * mm,
+                            title="客户业绩表", author=entity_name or "")
+    doc.build(story, canvasmaker=make_numbered_canvas(footer, FONT))
+    return buf.getvalue()

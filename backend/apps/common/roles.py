@@ -35,6 +35,7 @@ CAP = {
     "account.delete": {LEADER},
     "account.category": {LEADER, ASSISTANT},  # RC2：客户自定义类别字典
     "performance.export": {LEADER, ASSISTANT, FINANCE, SALES},  # RC2：按各自可见范围与字段白名单导出内部 Excel
+    "performance.customer_export": {LEADER, ASSISTANT, SALES},  # R02-06：客户业绩六字段导出（LEADER/ASSISTANT 授权行；SALES 仅本人范围内已授权行；FINANCE 不扩权）
     # ---- 项目 ----
     "project.read": BUSINESS,  # 管理员（技术角色）默认不浏览业务项目
     "project.create": {LEADER, ASSISTANT, SALES},
@@ -57,6 +58,9 @@ CAP = {
     "order.confirm": {LEADER, ASSISTANT, FINANCE},
     "order.amount": {LEADER, ASSISTANT},
     "order.revoke": {LEADER},
+    # R02-09：合同文档（草稿/生成/下载/签署登记：负责人与商务助理；取消/重要撤销仅负责人；财务无全文访问）
+    "contract.doc": {LEADER, ASSISTANT},
+    "contract.doc_manage": {LEADER},
     # ---- 业绩与案例 ----
     "performance.read": BUSINESS,
     "performance.see_all": {LEADER, ASSISTANT, FINANCE},
