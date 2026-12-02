@@ -3,7 +3,7 @@
 用法：E2E_BASE=http://<主机局域网IP>:8000 E2E_ADMIN=<管理员> E2E_ADMIN_PW=<密码> python e2e/e2e_v21_lan.py <输出目录>
 流程：管理员创建 5 个业务账号 → 负责人维护出具主体 → 销售登记无客户项目并关联参与方 → 商务为两家公司/客户报价、V2 →
       财务确认合同（无金额）→ 财务更新节点 → 第二个浏览器上下文中销售在刷新/轮询后看到节点 → 负责人补录金额/业绩/案例 →
-      销售生成公开案例 PDF；RC3：两工作区、询价登记、中标转交锁定销售、两条状态线、操作记录、内部业绩 PDF；同时验证每个角色的菜单、越权 API、金额泄露、移动端、无 JS 错误；记录 API 时延 P95。
+      销售生成公开案例 PDF；R02：两工作区（无询价登记）、中标转交锁定销售、两条状态线、操作记录、内部业绩 PDF；同时验证每个角色的菜单、越权 API、金额泄露、移动端、无 JS 错误；记录 API 时延 P95。
 """
 import json
 import os
@@ -210,32 +210,23 @@ with sync_playwright() as pw:
     r = ps.request.get(f"{BASE}/api/quote-revisions/{v1['id']}/pdf/")
     check("销售直接下载报价 PDF 被拒", r.status == 403, r.status)
 
-    # ---------- RC3-G0/G1/G2：两工作区、询价登记、中标转交锁定销售、两条状态线 ----------
+    # ---------- R02-01（替代 RC3-G0 询价步骤）：询价登记已移除、报价中心为商务首入口；中标转交锁定销售、两条状态线 ----------
     check("RC3 销售看到“销售工作区”", "销售工作区" in ps.inner_text("aside"), ps.inner_text("aside")[:120])
-    check("RC3 商务看到“商务工作区”且含询价登记", "商务工作区" in pas.inner_text("aside") and "询价登记" in nav_labels(pas))
+    check("R02 商务工作区无询价登记、有报价中心", "商务工作区" in pas.inner_text("aside") and "询价登记" not in nav_labels(pas) and "报价中心" in nav_labels(pas), nav_labels(pas))
     cfi = new()
     pfi = login(cfi, "finance", PW)
-    check("RC3 财务在商务工作区：有询价登记与报价中心（D-2）", "询价登记" in nav_labels(pfi) and "报价中心" in nav_labels(pfi), nav_labels(pfi))
-    s, inq = api(pfi, "POST", "/inquiries/", {"project": pid, "inquirer": acc["华东港口产业集团"], "received_on": time.strftime("%Y-%m-%d"), "requirement": "斗轮机集中润滑改造",
-                                                "items": [{"model": "LUB-320", "name": "集中润滑系统", "qty": "2", "unit": "套"}]})
-    check("RC3 财务登记询价（XJ- 编号，记录登记人）", s == 201 and inq["code"].startswith("XJ-") and inq["created_by_name"] == "财务·陈静", (s, inq))
-    s, d = api(pfi, "PATCH", f"/inquiries/{inq['id']}/", {"items": [{"model": "x", "unit_price": "100"}]})
-    check("RC3 询价明细不能填价格（400）", s == 400, s)
+    check("R02 财务在商务工作区：无询价登记、有报价中心（D-2）", "询价登记" not in nav_labels(pfi) and "报价中心" in nav_labels(pfi), nav_labels(pfi))
+    s, d = api(pfi, "POST", "/inquiries/", {"project": pid, "received_on": time.strftime("%Y-%m-%d")})
+    check("R02-01 旧 /inquiries 创建入口 404", s == 404, s)
+    s, d = api(pfi, "GET", "/inquiries/")
+    check("R02-01 旧 /inquiries 列表 404（任何角色）", s == 404, s)
+    s, d = api(pas, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"], "inquiry": 1})
+    check("R02-01 报价提交 inquiry 参数被明确拒绝（400）", s == 400, (s, d))
+    s, qi = api(pfi, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"], "request_id": "e2e-fin-quote-1"})
+    check("R02 财务直接新建报价（无询价、带幂等标识）", s == 201 and "inquiry" not in qi, (s, qi))
     pfi.goto(BASE + "/inquiries")
-    pfi.wait_for_selector(f"text={inq['code']}")
-    check("RC3 询价登记页显示登记人与时间", "财务·陈静" in pfi.inner_text("table"))
-    s, qi = api(pas, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"], "inquiry": inq["id"]})
-    pfi.reload()
-    pfi.wait_for_selector(f"text={inq['code']}")
-    row = pfi.locator(f"tr:has-text('{inq['code']}')").inner_text()
-    check("RC3-V02 关联报价草稿后询价显示“报价中”（不是已报价）", s == 201 and "报价中" in row and "已报价" not in row, (s, row))
-    check("RC3 D-7 询价行有“登记单 PDF”按钮", pfi.locator(f"tr:has-text('{inq['code']}') >> text=登记单 PDF").count() == 1)
-    ri = pfi.request.get(f"{BASE}/api/inquiries/{inq['id']}/pdf/")
-    check("RC3 D-7 财务下载询价登记单 PDF（不含价格）", ri.status == 200 and ri.body().startswith(b"%PDF") and len(ri.headers.get("x-content-sha256", "")) == 64, ri.status)
-    rs = ps.request.get(f"{BASE}/api/inquiries/{inq['id']}/pdf/")
-    check("RC3 D-7 销售下载询价登记单 403", rs.status == 403, rs.status)
-    s, _ = api(ps, "GET", "/inquiries/")
-    check("RC3 销售访问询价 403", s == 403, s)
+    pfi.wait_for_selector("text=报价中心", timeout=15000)
+    check("R02-01 旧 /inquiries 页面跳转报价中心", "报价中心" in pfi.inner_text("body"))
     # 中标确认（早于合同）：商务在项目页点击按钮 → 销售写入锁定
     pas.goto(f"{BASE}/projects/{pid}")
     pas.wait_for_selector(".detailbanner")
@@ -309,13 +300,14 @@ with sync_playwright() as pw:
     row = [x for x in rows if x["id"] == p76["id"]]
     check("RC3 R76 列表 API tracking=1 返回安全摘要（无内部说明/金额）", s_tr == 200 and row and row[0]["status"]["delivery"]["label"] == "生产中" and "private_note" not in json.dumps(rows), s_tr)
     d_in = p76s.evaluate("() => new Date().toISOString()")
-    pas.goto(BASE + "/inquiries")
-    pas.click("text=+ 登记询价")
+    pas.goto(BASE + "/quotes")
+    pas.click("button:has-text('+ 新建报价')")
     pas.wait_for_selector(".modal")
-    rec = pas.locator(".modal input[type=date]").first.input_value()
+    check("R02 新建报价弹窗含服务端搜索框（SearchSelect）", pas.locator(".modal .searchselect input").count() >= 1)
+    s, qi2 = api(pas, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"]})
     import datetime as _dt
     want = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=8)).date().isoformat()
-    check("RC3 R76-P1-02 询价收到日期默认为北京时间今天", rec == want, (rec, want, d_in))
+    check("R02 R76-P1-02 报价日期默认为北京时间今天", s == 201 and qi2["latest"]["quote_date"] == want, (qi2.get("latest"), want))
     pas.keyboard.press("Escape")
     pas.goto(BASE + "/")
 
