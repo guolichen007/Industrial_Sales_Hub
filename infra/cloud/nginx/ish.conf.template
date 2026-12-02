@@ -1,0 +1,71 @@
+# ISH CLOUD 实例 ${ISH_INSTANCE}：精确域名 + 未知 Host 拒绝 + 可信代理头 + 仅 HTTPS 提供页面。
+# 由 ish-cloud-setup.sh 渲染到 /etc/ish/${ISH_INSTANCE}/nginx.conf 并挂载进 nginx 容器：
+#   envsubst '${ISH_INSTANCE} ${ISH_DOMAIN} ${ISH_LISTEN_ADDR}'（只替换 ${ISH_*}，Nginx 自身的 $host 等保持原样）。
+# 公网模式（OWNER 批准 2026-12-01）：
+#   - 80 公网：仅 /.well-known/acme-challenge/ 提供 webroot（HTTP-01），其余 301 → https；不提供任何页面/接口/登录
+#   - 443 公网：正式证书；QA 业务仅对白名单来源开放（include ish-allow.conf，独立验收入口），其余 403
+#   - 未知 Host：80 直接断开，443 拒绝 TLS 握手（不出示证书、不暴露站点）
+# 证书挂载在容器内 /etc/nginx/certs/（由证书签发/续期流程写入）；日志输出 stdout/stderr（docker json-file 限额）。
+
+# 未知 Host / 直接用 IP 访问：80 直接断开，443 拒绝 TLS 握手
+server {
+    listen ${ISH_LISTEN_ADDR}:80 default_server;
+    server_name _;
+    return 444;
+}
+server {
+    listen ${ISH_LISTEN_ADDR}:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+# 精确域名的 HTTP：ACME webroot + 其余跳转 HTTPS
+server {
+    listen ${ISH_LISTEN_ADDR}:80;
+    server_name ${ISH_DOMAIN};
+    server_tokens off;
+
+    # ACME HTTP-01（certbot webroot；宿主机 /srv/ish/${ISH_INSTANCE}/webroot 挂载为 /var/www/letsencrypt）
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+    location / { return 301 https://${ISH_DOMAIN}$request_uri; }
+}
+
+server {
+    listen ${ISH_LISTEN_ADDR}:443 ssl http2;
+    server_name ${ISH_DOMAIN};
+    server_tokens off;
+
+    # QA 保护：严格来源限制（独立验收入口），只放行白名单（本机回环/内部网络/验收入口公网 IP）
+    include /etc/nginx/ish-allow.conf;
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:ish:5m;
+    ssl_session_timeout 1h;
+    ssl_session_tickets off;
+
+    client_max_body_size 25m;
+    access_log /dev/stdout;
+    error_log  /dev/stderr warn;
+
+    # 同源单一入口（与冻结基线 infra/nginx/site.conf 一致）：SPA 静态、/api、/healthz 均由 api 容器提供
+    location / {
+        proxy_pass http://api:8000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        # 由 Nginx 覆盖写入（不追加客户端自带的值）：应用只信任来自内部网段的这三项
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host "";
+        proxy_read_timeout 120s;
+        proxy_send_timeout 120s;
+    }
+}

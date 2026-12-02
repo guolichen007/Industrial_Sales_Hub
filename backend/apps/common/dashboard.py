@@ -55,7 +55,7 @@ class DashboardView(APIView):
                 if r.status != "GENERATED":
                     continue
                 until = r.quote_date + timedelta(days=r.valid_days)
-                item = {"quote_id": r.quote_id, "code": r.code, "project_name": r.quote.project.name, "valid_until": until, "trial": r.is_trial}
+                item = {"quote_id": r.quote_id, "code": r.code, "project_name": r.quote.project.name if r.quote.project_id else "", "valid_until": until, "trial": r.is_trial}
                 if today <= until <= today + timedelta(days=7):
                     soon.append(item)
                 elif until < today and r.quote.status == "SENT":

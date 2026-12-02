@@ -1,5 +1,7 @@
 from django.db.models import Q
 from rest_framework import serializers, viewsets
+from rest_framework.decorators import action
+from rest_framework.response import Response
 
 from apps.audit.service import audit
 from apps.common.params import int_param, str_param
@@ -91,6 +93,21 @@ class ProductViewSet(viewsets.ModelViewSet):
         if p.get("active") in ("0", "1"):
             qs = qs.filter(active=p["active"] == "1")
         return qs
+
+    @action(detail=False, methods=["get"], url_path="options")
+    def options(self, request):
+        """R02-02：产品型号搜索（报价内选择）。仅启用产品；无价格读权角色拿不到参考价。"""
+        from apps.common.options import option_page
+
+        show_price = can(request.user, "product.see_price")
+
+        def row(p):
+            d = {"id": p.id, "sku": p.sku, "model": p.model, "name": p.name, "brand": p.brand, "unit": p.unit}
+            if show_price:
+                d["base_price"] = str(p.base_price)
+            return d
+
+        return Response(option_page(request, Product.objects.select_related("category").filter(active=True), ["sku", "model", "name", "brand"], ["sku"], row))
 
     def perform_create(self, s):
         o = s.save(created_by=self.request.user)

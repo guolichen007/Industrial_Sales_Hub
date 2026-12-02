@@ -1,0 +1,103 @@
+# ISH-CLOUD-R01 单机云部署（Docker Compose）：nginx(127.0.0.1:443/80 发布) → api(gunicorn 2 workers，仅内部网络) → db（仅内部网络）。
+# 用 docker compose -p ish-qa -f infra/cloud/compose.cloud.yml 调用；控制入口 ish-cloud-ctl qa <命令>。
+# 与冻结基线 infra/compose.yml 的差异（C01–C07）：
+#   C01 ISH_MODE=CLOUD + 后端严格校验（精确域名/CSRF https/受信代理）
+#   C02 初始化账户（postgres 超级用户，密码仅存宿主 root 0600 的 db-admin.env）与应用账户 ish_qa_app（NOSUPERUSER/CREATEDB）分离；
+#       initdb SQL 只首次初始化执行，改密码不会重建已有库
+#   C03 备份/恢复复用 manage.py ish_backup / ish_restore / ish_verify_backup（format 2），备份落宿主 /srv/ish/qa/backups
+#   C04 依赖 requirements.lock --require-hashes；pg 客户端 16 与 db 镜像同版本
+#   C05 PDF 使用仓库内置字体（不装系统字体）
+#   C06 精确域名站点 + 未知 Host 拒绝 + X-Forwarded-*/X-Real-IP 覆盖写入，应用只信任内部网段 172.28.0.0/24
+#   C07 命名持久卷 + /backups 绑定 + 日志限额（json-file max-size）+ 迁移/维护入口经 ish-cloud-ctl
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    env_file:
+      - /etc/ish/qa/db-admin.env          # POSTGRES_PASSWORD（初始化账户口令；宿主 root 0600，不进 app.env、不进 Git）
+    environment:
+      POSTGRES_USER: postgres
+    command:
+      - postgres
+      - -c
+      - shared_buffers=192MB
+      - -c
+      - max_connections=60
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=96MB
+      - -c
+      - effective_cache_size=512MB
+      - -c
+      - autovacuum_max_workers=2
+      - -c
+      - max_wal_size=1GB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - password_encryption=scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - /srv/ish/qa/db-init:/docker-entrypoint-initdb.d:ro   # 01-app-role.sql（部署时生成：应用角色+数据库，仅首次生效）
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      retries: 5
+      timeout: 5s
+    mem_limit: 500m
+    pids_limit: 128
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  api:
+    image: ish-qa/api:current
+    build:
+      context: ../..
+      dockerfile: infra/cloud/Dockerfile.backend
+    restart: unless-stopped
+    env_file:
+      - /etc/ish/qa/app.env                # ISH_MODE=CLOUD、DATABASE_URL(postgres://ish_qa_app:...@db:5432/ish_qa)、精确域名等
+    environment:
+      DATA_DIR: /data
+      ISH_BACKUP_DIR: /backups
+      ISH_TRUSTED_PROXY_IPS: 172.28.0.0/24  # 只有内部网络中的 nginx 是受信代理
+    volumes:
+      - appdata:/data
+      - /srv/ish/qa/backups:/backups
+    depends_on:
+      db: { condition: service_healthy }
+    networks: [internal]
+    mem_limit: 850m
+    pids_limit: 128
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      # 公网模式（OWNER 批准 2026-12-01）：80 仅服务 ACME webroot + 跳转；443 正式证书 + ish-allow.conf 严格来源限制保护 QA
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /etc/ish/qa/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/ish/qa/ish-allow.conf:/etc/nginx/ish-allow.conf:ro
+      - /etc/ish/qa/tls/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
+      - /etc/ish/qa/tls/privkey.pem:/etc/nginx/certs/privkey.pem:ro
+      - /srv/ish/qa/webroot:/var/www/letsencrypt:ro
+    depends_on: [api]
+    networks: [internal]
+    mem_limit: 64m
+    pids_limit: 64
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+
+volumes:
+  pgdata:
+  appdata:
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24

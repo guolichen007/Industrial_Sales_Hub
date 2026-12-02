@@ -32,11 +32,18 @@ class LegalEntitySerializer(serializers.ModelSerializer):
 
 
 class LegalEntityPublicSerializer(serializers.ModelSerializer):
-    """无报价/配置权限的角色只看到公司名称与模板标识（用于订单登记、案例署名下拉）。"""
+    """无报价/配置权限的角色只看到公司名称与模板标识（用于订单登记、案例署名下拉）。
+    R02-02：增加 template_ready 布尔（模板是否已签收），修复 R01 压测中财务列表无 signoff 字段的交互缺口——
+    不暴露签收人/时间等管理字段。"""
+
+    template_ready = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
-        fields = ["id", "code", "name", "short_name", "template_key", "active"]
+        fields = ["id", "code", "name", "short_name", "template_key", "active", "template_ready"]
+
+    def get_template_ready(self, obj):
+        return obj.current_signoff() is not None
 
 
 class LegalEntityViewSet(viewsets.ModelViewSet):
@@ -225,6 +232,14 @@ class AccountViewSet(viewsets.ModelViewSet):
             qs = qs.filter(categories=cat)
         return qs.prefetch_related("categories")
 
+    @action(detail=False, methods=["get"], url_path="options")
+    def options(self, request):
+        """R02-02：客户搜索（报价内选择/新增）。权限过滤（account.read）先于搜索。"""
+        from apps.common.options import option_page
+
+        qs = self.get_queryset()
+        return Response(option_page(request, qs, ["name", "region"], ["name"], lambda a: {"id": a.id, "name": a.name}))
+
     def destroy(self, request, *a, **kw):
         if not can(request.user, "account.delete"):
             from rest_framework.exceptions import PermissionDenied
@@ -288,6 +303,18 @@ class ContactViewSet(viewsets.ModelViewSet):
         if (a := int_param(self.request.query_params.get("account"), "account")) is not None:
             qs = qs.filter(account_id=a)
         return qs
+
+    @action(detail=False, methods=["get"], url_path="options")
+    def options(self, request):
+        """R02-02：联系人搜索（报价内选择）。归属过滤先于搜索：account 参数缺失时返回空。"""
+        from apps.common.options import option_page
+
+        qs = super().get_queryset()
+        if (v := int_param(request.query_params.get("account"), "account")) is not None:
+            qs = qs.filter(account_id=v)
+        else:
+            qs = qs.none()
+        return Response(option_page(request, qs, ["name", "position", "department"], ["name"], lambda c: {"id": c.id, "name": c.name, "position": c.position, "account": c.account_id}))
 
     def perform_create(self, s):
         c = s.save()

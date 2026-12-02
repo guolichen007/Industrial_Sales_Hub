@@ -1,0 +1,16 @@
+[Unit]
+Description=Industrial Sales Hub 一致性备份（实例 %i，format 2，复用 manage.py ish_backup，经 docker compose exec）
+After=docker.service
+Requires=docker.service
+OnFailure=ish-alert@backup-%i.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ish-cloud-ctl %i backup-now
+# 运维锁忙（另一个运维任务进行中）最多等 30 分钟；仍忙返回 75 视为“延期”（与 Windows 计划任务一致），不算失败
+SuccessExitStatus=75
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+SyslogIdentifier=ish-backup-%i

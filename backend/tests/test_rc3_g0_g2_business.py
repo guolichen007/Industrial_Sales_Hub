@@ -29,8 +29,9 @@ def MATRIX(base):
         ("M01 项目列表", "get", "/api/projects/", None, {**A, "leader": 200, "assistant": 200, "sales": 200, "finance": 200}),
         ("M02 新建项目", "post", "/api/projects/", {"name": "矩阵项目"}, {**A, "leader": 201, "assistant": 201, "sales": 201, "finance": 201}),
         ("M03 改他人项目资料", "patch", f"/api/projects/{other}/", {"location": "x"}, {**A, "leader": 200, "assistant": 200, "sales": 403, "finance": 200}),
-        ("M04 询价列表", "get", "/api/inquiries/", None, {**A, "leader": 200, "assistant": 200, "sales": 403, "finance": 200}),
-        ("M05 登记询价", "post", "/api/inquiries/", {"project": p, "inquirer": acc, "received_on": "2026-11-20", "requirement": "x"}, {**A, "leader": 201, "assistant": 201, "sales": 403, "finance": 201}),
+        # R02-01：询价登记废止——旧入口对所有角色 404（替代原 200/201/403 期望）
+        ("M04 询价列表", "get", "/api/inquiries/", None, {"admin": 404, "leader": 404, "assistant": 404, "sales": 404, "finance": 404}),
+        ("M05 登记询价", "post", "/api/inquiries/", {"project": p, "inquirer": acc, "received_on": "2026-11-20", "requirement": "x"}, {"admin": 404, "leader": 404, "assistant": 404, "sales": 404, "finance": 404}),
         ("M06 报价列表（含价格）", "get", "/api/quotations/", None, {**A, "leader": 200, "assistant": 200, "sales": 403, "finance": 200}),
         ("M07 新建报价", "post", "/api/quotations/", {"project": p, "recipient": acc, "legal_entity": ent}, {**A, "leader": 201, "assistant": 201, "sales": 403, "finance": 201}),
         ("M08 历史价格", "get", "/api/quote-lines/history/", None, {**A, "leader": 200, "assistant": 200, "sales": 403, "finance": 200}),
@@ -62,7 +63,7 @@ def test_rc2_scope_switch_restores_d5(client_for, base, settings):
     settings.FINANCE_SCOPE = "RC2"
     f = client_for("finance")
     assert f.post("/api/projects/", {"name": "x"}, format="json").status_code == 403
-    assert f.get("/api/inquiries/").status_code == 403
+    assert f.get("/api/inquiries/").status_code == 404  # R02-01：询价入口已移除（任何口径下）
     assert f.post("/api/performances/", {"title": "x", "year": 2025}, format="json").status_code == 403
     assert "project.create" not in f.get("/api/auth/me/").json()["caps"]
 
@@ -104,22 +105,15 @@ def test_matrix_doc_in_sync(base):
 
 
 # ------------------------------------------------------------ T06/T07 财务业务操作
-def test_T06_finance_inquiry_flow_and_no_price(client_for, base):
+def test_T06_finance_inquiry_flow_and_no_price(client_for, base, settings):
+    """R02-01 替代：询价登记废止。财务直接新建报价（无询价依赖）；提交 inquiry 参数被明确拒绝。"""
+    settings.FINANCE_SCOPE, settings.FINANCE_QUOTE = "BUSINESS", True
     f = client_for("finance")
-    r = f.post("/api/inquiries/", {"project": base["p_sales"].id, "inquirer": base["accs"][0].id, "received_on": "2026-11-18", "due_on": "2026-11-25",
-                                   "requirement": "斗轮机润滑", "items": [{"model": "LUB-320", "name": "润滑系统", "qty": "2", "unit": "套"}]}, format="json")
-    assert r.status_code == 201 and r.json()["code"].startswith("XJ-") and r.json()["created_by_name"] == "finance"
-    iid = r.json()["id"]
-    bad = f.patch(f"/api/inquiries/{iid}/", {"items": [{"model": "x", "unit_price": "100"}]}, format="json")
-    assert bad.status_code == 400  # 询价不记录价格
-    # 商务以该询价新建报价，询价变为“报价中”（V-02：仅草稿不等于已报价，已报价以报价标记发送为准）；财务只能看到报价编号，看不到价格
-    q = client_for("assistant").post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": iid}, format="json")
-    assert q.status_code == 201
-    d = f.get(f"/api/inquiries/{iid}/").json()
-    assert d["status"] == "QUOTING" and d["quote_codes"] == [q.json()["code"]]
-    assert "total" not in str(d) and "price" not in str(d)
-    wrong = client_for("assistant").post("/api/quotations/", {"project": base["p_other"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": iid}, format="json")
-    assert wrong.status_code == 400
+    assert f.post("/api/inquiries/", {"project": base["p_sales"].id, "received_on": "2026-11-18"}, format="json").status_code == 404
+    q = f.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json")
+    assert q.status_code == 201 and "inquiry" not in q.json()
+    bad = client_for("assistant").post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": 1}, format="json")
+    assert bad.status_code == 400
 
 
 def test_T07_finance_performance_fields(client_for, base, users):
@@ -294,56 +288,55 @@ def test_V01_revert_reason_stays_in_track_event(client_for, base, track, writer)
     assert any(r["title"].startswith("撤销状态记录") for r in rows)
 
 
-# ------------------------------------------------------------ V-02 询价状态：报价中 ≠ 已报价
-def _inq(c, base):
-    r = c.post("/api/inquiries/", {"project": base["p_sales"].id, "inquirer": base["accs"][0].id, "received_on": "2026-11-18", "requirement": "x"}, format="json")
-    assert r.status_code == 201
-    return r.json()["id"]
+# ------------------------------------------------------------ R02-01 遗留兼容：历史询价状态维护（新报价不再关联询价）
+def _legacy_inq(base, status="OPEN"):
+    from apps.quotations.models import Inquiry
+
+    n = Inquiry.objects.count() + 1
+    return Inquiry.objects.create(code=f"XJ-2026-{n:04d}", project=base["p_sales"], received_on="2026-11-18", status=status)
 
 
-def _inq_status(c, iid):
-    return c.get(f"/api/inquiries/{iid}/").json()["status"]
+def _attach(qid, inq):
+    from apps.quotations.models import Quote
+
+    q = Quote.objects.get(pk=qid)
+    q.inquiry = inq
+    q.save(update_fields=["inquiry", "updated_at"])
+    return q
 
 
-def test_V02_inquiry_quoted_only_after_quote_sent(client_for, base):
-    """RC3 独立审计 V-02：仅创建报价草稿/生成 PDF 不代表已回复客户。已报价 = 关联报价已标记发送（或其后接受/失标）。"""
-    a, f = client_for("assistant"), client_for("finance")
-    iid = _inq(f, base)
-    assert _inq_status(f, iid) == "OPEN"
-    q = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": iid}, format="json").json()
-    assert _inq_status(f, iid) == "QUOTING"  # 仅草稿：报价中
-    assert f.get(f"/api/inquiries/{iid}/").json()["status_label"] == "报价中"
+def test_R02_01_legacy_inquiry_status_sync_after_quote_sent(client_for, base):
+    """替代 V-02：新报价与询价解耦；历史遗留关联（ORM 层）的状态维护语义保持（报价中 ≠ 已报价）。"""
+    a = client_for("assistant")
+    inq = _legacy_inq(base)
+    q = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json").json()
+    _attach(q["id"], inq)
+    assert inq.status == "OPEN"
     rid = q["latest"]["id"]
     a.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1"}, format="json")
     assert a.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
-    assert _inq_status(f, iid) == "QUOTING"  # 已生成正式 PDF 但未发送：仍是报价中
+    inq.refresh_from_db()
+    assert inq.status == "OPEN"  # 已生成 PDF 但未发送：遗留询价不因生成而变化
     assert a.post(f"/api/quotations/{q['id']}/status/", {"status": "SENT"}, format="json").status_code == 200
-    assert _inq_status(f, iid) == "QUOTED"
+    inq.refresh_from_db()
+    assert inq.status == "QUOTED"  # 标记已发送：遗留询价状态由 services.sync_inquiry_status 维护
     assert a.post(f"/api/quotations/{q['id']}/status/", {"status": "LOST"}, format="json").status_code == 200
-    assert _inq_status(f, iid) == "QUOTED"  # 发送后失标：仍算已回复客户
-    assert [x["id"] for x in f.get("/api/inquiries/?status=QUOTED").json()] == [iid]
+    inq.refresh_from_db()
+    assert inq.status == "QUOTED"  # 发送后失标：仍算已回复客户
 
 
-def test_V02_cancel_relink_and_manual_close(client_for, base):
-    a, f = client_for("assistant"), client_for("finance")
-    i1, i2 = _inq(f, base), _inq(f, base)
-    q = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": i1}, format="json").json()
-    assert (_inq_status(f, i1), _inq_status(f, i2)) == ("QUOTING", "OPEN")
-    assert a.patch(f"/api/quotations/{q['id']}/", {"inquiry": i2}, format="json").status_code == 200  # 改关联询价：两边都重算
-    assert (_inq_status(f, i1), _inq_status(f, i2)) == ("OPEN", "QUOTING")
+def test_R02_01_inquiry_param_rejected_and_no_relink(client_for, base):
+    """替代 V-02 改关联/关闭用例：API 不接受 inquiry 参数；历史重关联仅限受控数据维护路径。"""
+    a = client_for("assistant")
+    q = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json").json()
+    assert a.patch(f"/api/quotations/{q['id']}/", {"inquiry": 1}, format="json").status_code == 400
+    assert a.patch(f"/api/quotations/{q['id']}/", {"title": "改标题"}, format="json").status_code == 200  # 其他修改不受影响
     assert a.post(f"/api/quotations/{q['id']}/status/", {"status": "CANCELLED"}, format="json").status_code == 200
-    assert _inq_status(f, i2) == "OPEN"  # 唯一报价作废：回到待报价
-    # 人工只能“关闭/重新打开”，不能手工标记报价中/已报价
-    assert f.patch(f"/api/inquiries/{i1}/", {"status": "QUOTED"}, format="json").status_code == 400
-    assert f.patch(f"/api/inquiries/{i1}/", {"status": "CLOSED"}, format="json").status_code == 200
-    a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": i1}, format="json")
-    assert _inq_status(f, i1) == "CLOSED"  # 已关闭的询价不被报价自动改回
-    assert f.patch(f"/api/inquiries/{i1}/", {"status": "OPEN"}, format="json").status_code == 200
-    assert _inq_status(f, i1) == "QUOTING"  # 重新打开后按关联报价重算
 
 
 def test_V02_migration_recomputes_rc3_era_inquiries(client_for, base):
-    """5c83523 时期“仅建草稿即已报价”的询价在迁移后变为报价中；发送后失标的报价按审计补记 sent_at 并保持已报价。"""
+    """替代 V-02 迁移用例：历史 RC3 早期数据（“仅建草稿即已报价”）经 0005 迁移后修正；
+    新报价经 API 创建（无 inquiry），遗留关联由 ORM 构造（与迁移目标数据形态一致）。"""
     import importlib
 
     from django.apps import apps as global_apps
@@ -351,17 +344,19 @@ def test_V02_migration_recomputes_rc3_era_inquiries(client_for, base):
     from apps.audit.models import AuditEvent
     from apps.quotations.models import Inquiry, Quote
 
-    a, f = client_for("assistant"), client_for("finance")
-    i_draft, i_lost = _inq(f, base), _inq(f, base)
-    a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": i_draft}, format="json")
-    ql = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id, "inquiry": i_lost}, format="json").json()
+    a = client_for("assistant")
+    i_draft, i_lost = _legacy_inq(base), _legacy_inq(base)
+    q_draft = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json").json()
+    ql = a.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json").json()
+    _attach(q_draft["id"], i_draft)
+    _attach(ql["id"], i_lost)
     # 模拟 RC3 早期数据：询价被直接标为已报价、无 sent_at；一份报价在审计中有“→ 已发送”后又失标
-    Inquiry.objects.filter(pk__in=[i_draft, i_lost]).update(status="QUOTED")
+    Inquiry.objects.filter(pk__in=[i_draft.pk, i_lost.pk]).update(status="QUOTED")
     Quote.objects.filter(pk=ql["id"]).update(status="LOST", sent_at=None)
     AuditEvent.objects.create(action="status", resource="quote", resource_id=str(ql["id"]), summary=f"报价 {ql['code']}：已生成 → 已发送（报价状态不等于业绩）")
     importlib.import_module("apps.quotations.migrations.0005_rc3_v02_inquiry_quoting").backfill(global_apps, None)
-    assert Inquiry.objects.get(pk=i_draft).status == "QUOTING"
-    assert Inquiry.objects.get(pk=i_lost).status == "QUOTED" and Quote.objects.get(pk=ql["id"]).sent_at is not None
+    assert Inquiry.objects.get(pk=i_draft.pk).status == "QUOTING"
+    assert Inquiry.objects.get(pk=i_lost.pk).status == "QUOTED" and Quote.objects.get(pk=ql["id"]).sent_at is not None
 
 
 def test_migrations_do_not_import_runtime_app_code():

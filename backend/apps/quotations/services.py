@@ -32,7 +32,7 @@ def compute_totals(lines, host_qty=1):
 
 
 def inquiry_status_for(quotes):
-    """询价的自动状态（纯函数，迁移复用）：有关联报价已发送过 → 已报价；有未作废报价（草稿/已生成/未发送失标）→ 报价中；否则待报价。"""
+    """R02-01 遗留兼容：询价登记已废止，本函数仅为历史已关联询价的报价做状态维护（迁移 0005 复用）。"""
     live = [q for q in quotes if q.status != "CANCELLED"]
     if any(q.sent_at or q.status in ("SENT", "ACCEPTED") for q in live):
         return "QUOTED"
@@ -160,7 +160,8 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
         "recipient": {"id": q.recipient_id, "name": q.recipient.name},
         "recipient_contact": {"name": c.name, "position": c.position, "mobile": c.mobile, "phone": c.phone, "email": c.email} if c else None,
         "sender": {"name": u.name if u else "", "phone": (u.phone if u else ""), "mobile": (u.phone if u else ""), "email": (u.email if u else "")},
-        "project": {"id": q.project_id, "code": q.project.code, "name": q.project.name},
+        # R02-02：项目可空——快照保持兼容 shape（模板打印空白，不出现 None/“未关联项目”对外文本）
+        "project": {"id": q.project_id, "code": q.project.code if q.project_id else "", "name": q.project.name if q.project_id else ""},
         "title": q.title,
         "quote_date": rev.quote_date.isoformat(),
         "valid_days": rev.valid_days,

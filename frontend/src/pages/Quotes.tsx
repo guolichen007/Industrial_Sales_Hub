@@ -23,14 +23,14 @@ function NewQuote({ projectId, onClose }: { projectId?: number; onClose: () => v
   const recAcc = (accounts || []).find((a) => a.id === recipient);
   const create = async () => {
     try {
-      const q = await post("/quotations/", { project, legal_entity: entity, recipient, recipient_contact: contact || null, title });
+      const q = await post("/quotations/", { project: project || null, legal_entity: entity, recipient, recipient_contact: contact || null, title });
       nav(`/quotes/${q.id}`);
     } catch (e) {
       fail(e);
     }
   };
   return (
-    <Modal title="新建报价 · 第 1 步：出具公司与接收客户" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!project || !entity || !recipient} onClick={create}>创建并编辑明细 →</button></>}>
+    <Modal title="新建报价 · 第 1 步：出具公司与接收客户" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!entity || !recipient} onClick={create}>创建并编辑明细 →</button></>}>
       <div className="steps"><span className="step current">① 主体与客户</span><span className="step">② 产品与参数</span><span className="step">③ 价格与条款</span><span className="step">④ 预览与生成</span></div>
       <Field label="出具公司（决定模板）*">
         <div className="grid cols3">
@@ -42,9 +42,9 @@ function NewQuote({ projectId, onClose }: { projectId?: number; onClose: () => v
         </div>
       </Field>
       <div className="fieldset" style={{ marginTop: 14 }}>
-        <Field label="所属项目 *" full>
+        <Field label="所属项目（选填，可无项目报价）" full>
           <select className="select" value={project} onChange={(e) => (setProject(Number(e.target.value) || ""), setRecipient(""))}>
-            <option value="">请选择项目</option>
+            <option value="">（无项目 · 独立报价）</option>
             {(projects || []).map((p) => <option key={p.id} value={p.id}>{p.code} · {p.name}</option>)}
           </select>
         </Field>
@@ -119,8 +119,9 @@ export default function Quotes() {
   const [entity, setEntity] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
+  const [unlinked, setUnlinked] = useState(false);
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
-  const [list, , loading, err] = useLoad(() => get<any[]>("/quotations/" + qs({ q, status, legal_entity: entity, date_from: from, date_to: to })), [q, status, entity, from, to]);
+  const [list, , loading, err] = useLoad(() => get<any[]>("/quotations/" + qs({ q, status, legal_entity: entity, date_from: from, date_to: to, unlinked: unlinked ? "1" : "" })), [q, status, entity, from, to, unlinked]);
   const [view, setView] = useState<"list" | "history">("list");
   return (
     <>
@@ -138,6 +139,7 @@ export default function Quotes() {
         <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(QUOTE_STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
         <input className="input" style={{ width: 150 }} type="date" value={from} onChange={(e) => setFrom(e.target.value)} title="创建日期起" />
         <input className="input" style={{ width: 150 }} type="date" value={to} onChange={(e) => setTo(e.target.value)} title="创建日期止" />
+        <label className="chk"><input type="checkbox" checked={unlinked} onChange={(e) => setUnlinked(e.target.checked)} />仅看未关联项目</label>
       </div>
       <div className="card">
         {loading && !list ? <Loading err={err} /> : (
@@ -148,7 +150,7 @@ export default function Quotes() {
                 {(list || []).map((x) => (
                   <tr key={x.id}>
                     <td><Link className="link" to={`/quotes/${x.id}`}>{x.code}</Link>{x.title && <div className="micro">{x.title}</div>}</td>
-                    <td><Link to={`/projects/${x.project}`}>{x.project_name}</Link><div className="micro">{x.project_code}</div></td>
+                    <td>{x.project ? <Link to={`/projects/${x.project}`}>{x.project_name}</Link> : <span className="chip gray" title="独立报价，未关联项目">未关联项目</span>}{x.project && <div className="micro">{x.project_code}</div>}</td>
                     <td>{x.recipient_name}</td><td>{x.legal_entity_name}</td>
                     <td>{x.revisions.map((r: any) => <span key={r.id} className={"chip " + (r.status === "GENERATED" ? (r.is_trial ? "amber" : "") : "gray")} style={{ marginRight: 3 }} title={r.is_trial ? "试用报价（模板未签收）" : ""}>V{r.version}{r.is_trial ? "试" : ""}</span>)}</td>
                     <td className="right num">{money(x.latest?.total_gross)}</td>

@@ -1,3 +1,4 @@
+# 云端部署入口已迁移至 infra/cloud/（ISH-CLOUD-R01，见 infra/cloud/README.md）；本文件为历史模板，保留不动。
 # 单台云服务器部署：nginx(443) → api(gunicorn) → postgres（仅内网）
 # 用法：cd infra && cp ../.env.example ../.env && 编辑 ../.env && docker compose --env-file ../.env up -d --build
 services:

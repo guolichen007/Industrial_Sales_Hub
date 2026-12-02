@@ -1,0 +1,9 @@
+[Unit]
+Description=Industrial Sales Hub 巡检（实例 %i：健康、备份新鲜度、磁盘、内存、维护标记）
+After=docker.service
+Requires=docker.service
+OnFailure=ish-alert@watch-%i.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ish-cloud-ctl %i doctor --quiet

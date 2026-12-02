@@ -1,0 +1,6 @@
+[Unit]
+Description=Industrial Sales Hub 运维告警（%i）
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ish-alert %i

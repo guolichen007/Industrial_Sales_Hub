@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { NavLink, Route, Routes, useLocation } from "react-router-dom";
+import { Navigate, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { useAuth } from "./auth";
 import { ApiError, get, onConn, pingServer } from "./api";
 import { Loading } from "./ui";
@@ -14,13 +14,12 @@ import Execution from "./pages/Execution";
 import Performance from "./pages/Performance";
 import Cases from "./pages/Cases";
 import Settings from "./pages/Settings";
-import Inquiries from "./pages/Inquiries";
 
 type NavItem = { to: string; label: string; glyph: string; cap?: string };
 // RC3-G0：首层只有两个业务工作区（商务 / 销售）；同一页面按角色能力出现在对应工作区，技术设置放在页尾
 const BUSINESS_NAV: NavItem[] = [
   { to: "/", label: "工作台", glyph: "◈" },
-  { to: "/inquiries", label: "询价登记", glyph: "✉", cap: "inquiry.read" },
+  // R02-01：询价登记已移除。报价中心为业务首入口。
   { to: "/quotes", label: "报价中心", glyph: "▣", cap: "quote.access" },
   { to: "/projects", label: "项目台账", glyph: "▦", cap: "project.edit_any" },
   { to: "/execution", label: "交付与回款进度", glyph: "◷", cap: "delivery.write" },
@@ -172,7 +171,7 @@ export default function App() {
             <Route path="/projects/:id" element={<Guard cap="project.read"><ProjectDetail /></Guard>} />
             <Route path="/customers" element={<Guard cap="project.read"><Customers /></Guard>} />
             <Route path="/products" element={<Guard cap="product.write"><Products /></Guard>} />
-            <Route path="/inquiries" element={<Guard cap="inquiry.read"><Inquiries /></Guard>} />
+            <Route path="/inquiries" element={<Navigate to="/quotes" replace />} />
             <Route path="/quotes" element={<Guard cap="quote.access"><Quotes /></Guard>} />
             <Route path="/quotes/:id" element={<Guard cap="quote.access"><QuoteEditor /></Guard>} />
             <Route path="/execution" element={<Guard cap="project.read"><Execution /></Guard>} />

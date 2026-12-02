@@ -49,6 +49,9 @@ CAP = {
     "project.handoff_revert": {LEADER},  # 撤销中标（误操作或失标）仅负责人，必须填原因
     # ---- 报价（销售/管理员任何口径均无；财务见 FINANCE_QUOTE_CAPS） ----
     "quote.access": {LEADER, ASSISTANT},
+    # R02-02：报价内快速新增主数据（专用入口，复用领域校验；FINANCE 经 FINANCE_QUOTE 获得，
+    # 仅限必要字段——不获得客户删除/批量导入/产品停用/项目指派等全局主数据管理权）
+    "quote.master_create": {LEADER, ASSISTANT},
     # ---- 合同/订单（D5：财务可确认，不可见/写金额） ----
     "order.access": {LEADER, ASSISTANT, FINANCE},
     "order.confirm": {LEADER, ASSISTANT, FINANCE},
@@ -67,9 +70,9 @@ CAP = {
     "import.run": {LEADER, ASSISTANT},
     # ---- 已关闭能力（D5）：独立财务台账。保留键以便代码明确拒绝 ----
     "project_finance.access": set(),
-    # ---- RC3：询价登记（客户来询，不含价格）与业务能力拆分 ----
-    "inquiry.read": {LEADER, ASSISTANT},
-    "inquiry.write": {LEADER, ASSISTANT},
+    # ---- R02-01：询价登记已废止（保留键 = 显式拒绝，effective_caps 不含任何角色；旧数据只读封存）----
+    "inquiry.read": set(),
+    "inquiry.write": set(),
     "performance.publish": {LEADER, ASSISTANT},  # 修改“允许对外展示/业主名称授权”（公开审批相关），财务不可
     "delivery.write": {LEADER, ASSISTANT},  # 生产/交付状态线
     "payment.write": {LEADER, FINANCE},  # 资金状态线（仅状态枚举，不含金额）
@@ -84,8 +87,8 @@ CAP = {
 #                    产品库单价（报价选型需要）。**只**授予 FINANCE_QUOTE_CAPS 两项；合同金额（order.amount）与业绩内部金额
 #                    （performance.see_amount）不随之授予，任何开关都不会给财务这两项。设 0 可关闭财务报价。
 #   任何口径下：销售无报价/价格/合同金额；财务不能审批业绩、不能签收模板、不能修改公开授权、不能看“预计规模”自由文本、不能撤销中标。
-FINANCE_BUSINESS_CAPS = {"project.create", "project.edit", "project.edit_any", "inquiry.read", "inquiry.write", "performance.write", "delivery.write", "milestone.init"}
-FINANCE_QUOTE_CAPS = {"quote.access", "product.see_price"}
+FINANCE_BUSINESS_CAPS = {"project.create", "project.edit", "project.edit_any", "performance.write", "delivery.write", "milestone.init"}  # R02-01：移除 inquiry.read/write
+FINANCE_QUOTE_CAPS = {"quote.access", "product.see_price", "quote.master_create"}
 
 
 def effective_roles(cap):

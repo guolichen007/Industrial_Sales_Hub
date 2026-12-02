@@ -46,7 +46,8 @@ class OrderSerializer(serializers.ModelSerializer):
         if rev and not q:
             q = data["quote"] = rev.quote
         if q:
-            if q.project_id != data["project"].id:
+            # R02-02：报价可无项目。已关联项目的报价不得被跨项目套用；无项目报价发起订单时必须选择真实项目（order.project 必填）
+            if q.project_id is not None and q.project_id != data["project"].id:
                 raise serializers.ValidationError({"quote": "报价不属于该项目"})
             if q.status == "CANCELLED":
                 raise serializers.ValidationError({"quote": "报价已取消"})

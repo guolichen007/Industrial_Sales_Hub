@@ -1,0 +1,55 @@
+# ISH-CLOUD-R01 后端镜像：前端构建（node）+ 后端运行（python:3.12-slim，非 root）。
+# 与冻结基线 infra/Dockerfile.backend 的差异：
+#   - 依赖经 infra/cloud/requirements.lock --require-hashes 全量锁定（C04）；
+#   - pg_dump/pg_restore/psql 从同版本 postgres:16（debian）镜像抽取，保证与数据库容器主版本一致（C04）；
+#   - 不安装系统字体：报价 PDF 使用仓库内置字体（backend/fonts，SHA256SUMS 固定），与 Windows 冻结基线输出一致（C05）；
+#   - 补装 tzdata（USE_TZ + Asia/Shanghai）；移除 postgresql-client/fonts 包（更小攻击面）。
+
+# ---- 前端构建 ----
+FROM node:22-alpine AS fe
+# 地域网络逃生口：默认官方 registry；国内服务器构建时 --build-arg NPM_REGISTRY=https://registry.npmmirror.com
+ARG NPM_REGISTRY=https://registry.npmjs.org
+WORKDIR /fe
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm config set registry "$NPM_REGISTRY" && npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
+
+# ---- PG 16 客户端（与 db 容器同一镜像抽取，glibc 兼容；连同全部动态依赖一起抽取） ----
+FROM postgres:16 AS pg
+# postgres:16 为 usrmerge 布局（/lib/ 前缀）；排除 glibc 基础库与 openssl（基础镜像自带，ABI 同 bookworm）
+RUN { ldd /usr/lib/postgresql/16/bin/pg_dump /usr/lib/postgresql/16/bin/pg_restore /usr/lib/postgresql/16/bin/psql \
+    | awk '/=> \/lib\// {print $3}' | sort -u \
+    | grep -vE '/(libc\.so|libm\.so|libpthread|libdl\.so|libgcc_s|libstdc\+\+|libssl\.so|libcrypto\.so|ld-linux)' || true; } > /pgdeps.list \
+ && mkdir -p /pgdeps && while read -r f; do cp -L "$f" /pgdeps/; done < /pgdeps.list && ls -la /pgdeps
+
+# ---- 后端运行 ----
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 \
+    DATA_DIR=/data FRONTEND_DIST=/app/frontend/dist \
+    ISH_PG_BIN=/usr/local/bin
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=pg /usr/lib/postgresql/16/bin/pg_dump /usr/local/bin/pg_dump
+COPY --from=pg /usr/lib/postgresql/16/bin/pg_restore /usr/local/bin/pg_restore
+COPY --from=pg /usr/lib/postgresql/16/bin/psql /usr/local/bin/psql
+# pg 客户端二进制及其动态依赖（libpq 及 libgssapi/libldap 等，同版本镜像内复制，保证 ABI 一致；glibc/openssl 用基础镜像自带）
+COPY --from=pg /pgdeps/ /usr/lib/x86_64-linux-gnu/
+RUN ldconfig
+WORKDIR /app/backend
+COPY infra/cloud/requirements.lock ./requirements.lock
+# 逃生口：--build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/（哈希仍由 --require-hashes 强制校验）
+ARG PIP_INDEX_URL=
+RUN if [ -n "$PIP_INDEX_URL" ]; then pip install --no-cache-dir --require-hashes -i "$PIP_INDEX_URL" -r requirements.lock; \
+    else pip install --no-cache-dir --require-hashes -r requirements.lock; fi
+COPY backend/ ./
+# seed_entities 首次初始化主体（与 Windows 基线同一模板）
+COPY deploy/windows/config-templates/ /app/config-templates/
+# 回归测试支持（冻结基线文档/脚本一致性用例需要源码树；只读，不进入运行路径）
+COPY docs/ /app/docs/
+COPY deploy/ /app/deploy/
+COPY --from=fe /fe/dist /app/frontend/dist
+RUN useradd -r -u 10001 app && mkdir -p /data /backups && chown -R app /data /backups
+USER app
+EXPOSE 8000
+CMD ["sh", "-c", "python manage.py migrate --noinput && gunicorn config.wsgi:application -b 0.0.0.0:8000 --workers 2 --worker-class gthread --threads 4 --timeout 120 --graceful-timeout 30 --keep-alive 5 --max-requests 2000 --max-requests-jitter 200 --access-logfile - --error-logfile -"]

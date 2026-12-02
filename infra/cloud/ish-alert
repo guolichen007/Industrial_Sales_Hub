@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# ISH 运维告警（由 systemd OnFailure 调用：ish-alert@<watch|backup-实例>）
+# 1) 追加到 /var/log/ish-alerts.log（脱敏：不含环境变量/凭证正文）
+# 2) 写入最新告警状态 /var/lib/ish/alerts/<名称>.json（isk-cloud-ctl doctor 会读取并在恢复后清除）
+# 3) 若 /etc/ish/alert.env 配置了 MAIL_CMD 模板（可选的 smtp/mailx），发送一封告警；失败不改变退出码语义
+set -u
+NAME=${1:?告警名称}
+LOG=/var/log/ish-alerts.log
+STATE=/var/lib/ish/alerts
+mkdir -p "$STATE"
+TS=$(date '+%F %T')
+printf '%s  ALERT  %s\n' "$TS" "$NAME" >> "$LOG" 2>/dev/null || true
+python3 - "$STATE" "$NAME" "$TS" <<'PY' || true
+import json, sys
+from pathlib import Path
+state_dir, name, ts = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+(state_dir / (name + ".json")).write_text(json.dumps({"name": name, "at": ts, "cleared": False}, ensure_ascii=False), encoding="utf-8")
+PY
+if [[ -r /etc/ish/alert.env ]]; then
+  set -a; . /etc/ish/alert.env; set +a
+  if [[ -n "${MAIL_CMD:-}" && -n "${MAIL_TO:-}" ]]; then
+    bash -c "${MAIL_CMD//\{to\}/$MAIL_TO} 'ISH 告警：'"$NAME"'' >> "$LOG" 2>&1 || true
+  fi
+fi
+exit 0

@@ -77,7 +77,7 @@ def _owner_access(user, owner_type, owner_id, write=False):
         # 业绩证明文件可能含金额：读写都需金额权限（RC3：财务可补录业绩字段，但不接触证明文件）
         return can(user, "performance.write") and can(user, "performance.see_amount")
     if owner_type == "quote":
-        # 报价附件（技术方案、客户询价单等）：只与报价权限一致（D2：销售/财务/管理员一律无）
+        # 报价附件（技术方案等）：只与报价权限一致（D2：销售/财务/管理员一律无）
         return can(user, "quote.access")
     return False
 

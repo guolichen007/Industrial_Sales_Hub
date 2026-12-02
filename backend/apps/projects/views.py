@@ -268,6 +268,14 @@ class ProjectViewSet(viewsets.ModelViewSet):
     def get_serializer_class(self):
         return ProjectListSerializer if self.action == "list" else ProjectSerializer
 
+    @action(detail=False, methods=["get"], url_path="options")
+    def options(self, request):
+        """R02-02：项目搜索（报价内选择/新增）。可见范围过滤先于搜索。"""
+        from apps.common.options import option_page
+
+        qs = visible_projects(self.request.user)
+        return Response(option_page(request, qs, ["code", "name", "region", "machine_type"], ["code", "name"], lambda p: {"id": p.id, "code": p.code, "name": p.name}))
+
     def _locked(self, pk_value=None):
         """写操作：加行锁重新读取项目，并校验可编辑范围（D7）与中标转交锁定（RC3-G1，统一断言）。"""
         obj = self.get_object()

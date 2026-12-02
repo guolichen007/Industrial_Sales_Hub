@@ -1,0 +1,10 @@
+[Unit]
+Description=Industrial Sales Hub 巡检定时（实例 %i，每 30 分钟）
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+Unit=ish-watch@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# ISH_CTL_VERSION=5
+# ISH-CLOUD 实例控制（root，Docker Compose）。用法：ish-cloud-ctl <实例> <命令> [参数]
+# 自更新防降级：deploy 时仅当发行包内 ctl 的 ISH_CTL_VERSION 高于已安装版本才安装（旧包不会覆盖新 ctl）。
+#   status [--verbose]                    状态总览
+#   doctor [--quiet]                      巡检（容器健康/备份新鲜度/磁盘/内存/维护标记/告警）；异常退出码 1
+#   manage <manage.py 参数...>            在 api 容器内运行 manage.py
+#   backup                                执行一致性备份（等待完成）并打印备份目录
+#   backup-now                            立即备份（不等待，供定时器调用）
+#   backup-verify <备份目录>              仅校验（SHA256SUMS + manifest format 2）
+#   backup-drill <备份目录> [--keep]      恢复演练：临时库 + 临时目录 + 完整性校验后自动删除（隔离撤销）
+#   restore <备份目录>                    正式恢复（停止 api → ish_restore --confirm-production → 启动）
+#   restore-status / restore-rollback <ID> / restore-cleanup <ID>
+#   deploy <发行版tar.gz> <sha256> [--first]  部署/升级（SHA256 校验、镜像构建、迁移、健康检查）
+#   rollback-release                      发行版回退（重新打标上一发行版镜像；数据不回退）
+#   logs [服务] [行数]                    docker compose logs
+#   alert-clear <名称>                    清除告警状态（人工确认恢复后）
+set -euo pipefail
+
+INST=${1:?实例名}; CMD=${2:?命令}; shift 2 || true
+ROOT="/srv/ish/$INST"; ETC="/etc/ish/$INST"; ENV_FILE="$ETC/app.env"
+DOMAIN=$(grep '^DJANGO_ALLOWED_HOSTS=' "$ENV_FILE" | cut -d= -f2)
+CACERT="$ROOT/tls-public/qa-ca.pem"
+VDATA="/var/lib/docker/volumes/ish-${INST}_appdata/_data"
+COMPOSE_DIR="$ROOT/current/infra/cloud"
+DC=(docker compose -p "ish-$INST" -f "$COMPOSE_DIR/compose.cloud.yml")
+[[ -r "$ENV_FILE" ]] || { echo "环境文件不存在：先运行 ish-cloud-setup.sh" >&2; exit 1; }
+[[ $EUID -eq 0 ]] || { echo "必须以 root 运行" >&2; exit 1; }
+
+healthz() { curl -fsS -m 10 --resolve "$DOMAIN:443:127.0.0.1" --cacert "$CACERT" "https://$DOMAIN/healthz"; }
+wait_healthz() { for _ in $(seq 1 60); do healthz >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+exec_api() { "${DC[@]}" exec -T api python manage.py "$@"; }
+run_api()  { "${DC[@]}" run --rm --no-deps -T api python manage.py "$@"; }
+
+case "$CMD" in
+status)
+  echo "实例: $INST  域名: $DOMAIN"
+  echo "发行版: $(cat "$ROOT/current/VERSION" 2>/dev/null || echo '（未部署）')"
+  "${DC[@]}" ps --format 'table {{.Name}}\t{{.Status}}\t{{.Image}}' 2>/dev/null || echo "compose: 未运行"
+  systemctl list-timers 'ish-*' --no-pager --no-legend 2>/dev/null | head -5 || true
+  healthz 2>/dev/null || echo "healthz: 不可达"
+  ;;
+
+doctor)
+  QUIET=0; [[ "${1:-}" == "--quiet" ]] && QUIET=1
+  PROB=()
+  H=$(healthz 2>/dev/null) || PROB+=("healthz 不可达")
+  if [[ -n "${H:-}" ]]; then
+    echo "$H" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok" and not d.get("maintenance")' 2>/dev/null \
+      || PROB+=("healthz 异常：$H")
+  fi
+  "${DC[@]}" ps --format '{{.Name}} {{.Status}}' 2>/dev/null | grep -q " Up (healthy)" || true
+  for svc in db api nginx; do
+    "${DC[@]}" ps --format '{{.Service}} {{.Status}}' 2>/dev/null | grep -q "^$svc Up" || PROB+=("容器未运行：$svc")
+  done
+  # 备份新鲜度（读 appdata 卷内的状态文件；备份目录容器内 /backups ↔ 宿主 $ROOT/backups）
+  BS="$VDATA/backup_status.json"
+  if [[ -f "$BS" ]]; then
+    python3 - "$BS" "$ROOT/backups" <<'PY' || PROB+=("备份状态异常/过期")
+import json, sys, time
+from pathlib import Path
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if not d.get("ok"): raise SystemExit(1)
+host = Path(sys.argv[2]) / Path(d["path"]).name
+assert host.is_dir(), "备份目录缺失"
+age_h = (time.time() - host.stat().st_mtime) / 3600
+assert age_h <= 26, f"最新备份 {age_h:.1f}h 前"
+PY
+  else
+    PROB+=("尚无成功备份")
+  fi
+  for mp in "$ROOT" /; do
+    pct=$(df -P "$mp" | awk 'NR==2{print $5}' | tr -d '%')
+    free_g=$(df -P -BG "$mp" | awk 'NR==2{print $4}' | tr -d 'G')
+    [[ "$pct" -lt 90 && "$free_g" -gt 2 ]] || PROB+=("磁盘紧张：$mp 已用 $pct%（剩 ${free_g}GB）")
+  done
+  avail_m=$(free -m | awk 'NR==2{print $7}')
+  [[ "$avail_m" -gt 256 ]] || PROB+=("可用内存偏低：${avail_m}MB")
+  swapon --show | grep -q . || PROB+=("无 Swap")
+  # TLS 证书到期检查（14 天内到期或已过期即报，经 ish-watch OnFailure 走告警；续期由 certbot timer + deploy-hook 负责）
+  CERT="$ETC/tls/fullchain.pem"
+  if [[ -f "$CERT" ]]; then
+    openssl x509 -in "$CERT" -noout -checkend 1209600 >/dev/null 2>&1 \
+      || PROB+=("TLS 证书 14 天内到期或已过期：$(openssl x509 -in "$CERT" -noout -enddate 2>/dev/null | cut -d= -f2)")
+  else
+    PROB+=("TLS 证书文件缺失：$CERT")
+  fi
+  [[ -e "$VDATA/MAINTENANCE" ]] && PROB+=("维护标记存在（$(cat "$VDATA/MAINTENANCE" 2>/dev/null | head -c 120)）")
+  if [[ -f "$VDATA/ops.owner.json" ]]; then
+    T=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1],encoding="utf-8"));print(d.get("task","") if d.get("token") else "")' "$VDATA/ops.owner.json" 2>/dev/null || true)
+    [[ -n "$T" ]] && PROB+=("运维任务进行中：$T")
+  fi
+  ALERTS=$(ls /var/lib/ish/alerts/*.json 2>/dev/null || true)
+  [[ -z "$ALERTS" ]] || PROB+=("待确认告警：$(basename -a $ALERTS | tr '\n' ' ')")
+  if [[ ${#PROB[@]} -eq 0 ]]; then
+    [[ $QUIET -eq 1 ]] || { echo "doctor OK"; healthz; }
+    exit 0
+  fi
+  printf '%s\n' "${PROB[@]}" >&2
+  exit 1
+  ;;
+
+manage) exec_api "$@" ;;
+
+test)
+  # 容器内回归入口（可重复执行）：幂等安装测试依赖（与冻结基线版本一致）后运行 pytest。
+  # 用法：ish-cloud-ctl qa test [--junitxml=/app/backend/pytest-results.xml] [pytest 参数...]
+  "${DC[@]}" exec -u root -T api pip install -q pytest==9.2.0 pytest-django==4.14.0 \
+    -i "${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}" >/dev/null
+  "${DC[@]}" exec -T api pytest "$@"
+  ;;
+
+backup-now)
+  exec_api ish_backup --dest /backups --keep-days 30 --pg-bin /usr/local/bin --lock-wait 1800
+  python3 -c 'import json,sys;d=json.load(open(sys.argv[1],encoding="utf-8"));print("backup ok:",d["path"])' "$VDATA/backup_status.json"
+  ;;
+
+backup)
+  systemctl start "ish-backup@$INST"
+  for i in $(seq 1 240); do
+    [[ "$(systemctl is-active "ish-backup@$INST")" == "active" ]] && sleep 1 || break
+  done
+  RC=$(systemctl show -p ExecMainStatus --value "ish-backup@$INST")
+  if [[ "$RC" == "0" ]]; then
+    python3 -c 'import json,sys;d=json.load(open(sys.argv[1],encoding="utf-8"));print("backup ok:",d["path"])' "$VDATA/backup_status.json"
+  elif [[ "$RC" == "75" ]]; then
+    echo "备份未执行：另一个运维任务正在进行（退出码 75）。journalctl -u ish-backup@$INST 查看原因" >&2
+    exit 75
+  else
+    echo "备份失败（退出码 $RC）：journalctl -u ish-backup@$INST" >&2
+    exit 1
+  fi
+  ;;
+
+backup-verify) exec_api ish_verify_backup "${1:?备份目录}" ;;
+
+backup-drill)
+  B="${1:?备份目录}"; KEEP=""; [[ "${2:-}" == "--keep" ]] && KEEP="--keep"
+  NAME="ish_drill_$(date +%s | tail -c 7)"
+  exec_api ish_verify_backup "$B" --restore-to-db "$NAME" --restore-data-dir "/tmp/drill-$NAME" --pg-bin /usr/local/bin $KEEP
+  echo "演练通过（临时库已撤销：$NAME）"
+  ;;
+
+restore)
+  B="${1:?备份目录}"
+  "${DC[@]}" stop api
+  if run_api ish_restore "$B" --confirm-production --pg-bin /usr/local/bin --lock-wait 0; then
+    "${DC[@]}" start api
+    wait_healthz || { echo "恢复完成但健康检查未通过" >&2; exit 1; }
+    echo "恢复完成并已启动"
+  else
+    echo "恢复未完成：见 data/ops/restore-*.json；api 保持停止" >&2
+    exit 1
+  fi
+  ;;
+
+restore-status) exec_api ish_restore --status ;;
+restore-rollback)
+  # 撤销恢复：先停应用（正式库需无连接），回退后启动并等待健康检查通过（gunicorn 启动有秒级延迟，与 deploy 同口径等待）
+  "${DC[@]}" stop api
+  run_api ish_restore --rollback "${1:?恢复ID}"
+  "${DC[@]}" start api
+  wait_healthz || { echo "回退完成但健康检查未通过" >&2; exit 1; }
+  echo "已回退到恢复前状态"
+  ;;
+restore-cleanup) exec_api ish_restore --cleanup "${1:?恢复ID}" ;;
+
+deploy)
+  TAR="${1:?发行版tar.gz}"; SHA="${2:?sha256}"; FIRST=0; NOBUILD=0
+  for a in "${3:-}" "${4:-}"; do
+    [[ "$a" == "--first" ]] && FIRST=1
+    [[ "$a" == "--no-build" ]] && NOBUILD=1
+  done
+  echo "$SHA  $TAR" | sha256sum -c - >/dev/null || { echo "SHA256 校验失败" >&2; exit 1; }
+  ID="ish-$(date +%Y%m%d-%H%M%S)-${SHA:0:10}"
+  DST="$ROOT/releases/$ID"
+  TMP="$ROOT/releases/.tmp-$ID"
+  mkdir -p "$TMP"
+  tar -xzf "$TAR" -C "$TMP"
+  [[ -f "$TMP/VERSION" && -f "$TMP/infra/cloud/compose.cloud.yml" && -f "$TMP/infra/cloud/requirements.lock" && -f "$TMP/backend/manage.py" ]] \
+    || { echo "发行版结构不完整" >&2; rm -rf "$TMP"; exit 1; }
+  mv "$TMP" "$DST"
+  # ctl/告警脚本随发行版更新，但**禁止降级**：发行包内版本号高于已安装版本才安装并重执行（旧包不会覆盖新 ctl）。
+  ctl_ver() { grep -oP '^# ISH_CTL_VERSION=\K[0-9]+' "$1" 2>/dev/null || echo 0; }
+  CURV=$(ctl_ver /usr/local/sbin/ish-cloud-ctl); NEWV=$(ctl_ver "$DST/infra/cloud/ish-cloud-ctl")
+  if [[ "$NEWV" -gt "$CURV" ]]; then
+    install -m 755 -o root -g root "$DST/infra/cloud/ish-cloud-ctl" /usr/local/sbin/ish-cloud-ctl
+    cmp -s "$DST/infra/cloud/ish-alert" /usr/local/sbin/ish-alert || install -m 755 -o root -g root "$DST/infra/cloud/ish-alert" /usr/local/sbin/ish-alert
+    exec /usr/local/sbin/ish-cloud-ctl "$INST" deploy "$TAR" "$SHA" $([[ $FIRST -eq 1 ]] && echo --first) $([[ $NOBUILD -eq 1 ]] && echo --no-build)
+  fi
+  echo "ctl 版本：已装=$CURV 包内=$NEWV（无需更新或禁止降级）"
+  if [[ $NOBUILD -eq 1 && -n "$(docker images -q "ish-$INST/api:$ID" 2>/dev/null)" ]]; then
+    echo "== 复用已构建镜像 ish-$INST/api:$ID"
+  else
+    echo "== 构建镜像 ish-$INST/api:$ID（node 前端构建 + pip --require-hashes；单任务构建；地域镜像逃生口）"
+    docker build -t "ish-$INST/api:$ID" -f "$DST/infra/cloud/Dockerfile.backend" \
+      --build-arg "NPM_REGISTRY=${NPM_REGISTRY:-https://registry.npmmirror.com}" \
+      --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}" "$DST"
+  fi
+  echo "镜像就绪（VERSION=$(cat "$DST/VERSION")）"
+
+  if [[ ! -e "$ROOT/current" || $FIRST -eq 1 ]]; then
+    echo "== 首次部署：切换发行版 → 启动 → 迁移/主体/QA 管理员"
+    docker tag "ish-$INST/api:$ID" "ish-$INST/api:current"
+    ln -sfn "$DST" "$ROOT/current.new" && mv -Tf "$ROOT/current.new" "$ROOT/current"
+    "${DC[@]}" up -d db
+    for i in $(seq 1 60); do
+      [[ "$(docker inspect -f '{{.State.Health.Status}}' "ish-${INST}-db-1" 2>/dev/null)" == "healthy" ]] && break
+      sleep 2
+    done
+    "${DC[@]}" up -d
+    sleep 3
+    exec_api seed_entities /app/config-templates/entities.json || true
+    PW_FILE="$ETC/qa-admin.pw"
+    [[ -f "$PW_FILE" ]] || { openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16 > "$PW_FILE"; chmod 600 "$PW_FILE"; }
+    "${DC[@]}" exec -T -e "ISH_INIT_ADMIN_PASSWORD=$(cat "$PW_FILE")" api python manage.py init_admin --username qa_admin || true
+    systemctl enable --now "ish-backup@$INST.timer" "ish-watch@$INST.timer"
+    for i in $(seq 1 60); do healthz >/dev/null 2>&1 && break; sleep 2; done
+    healthz || { echo "应用健康检查未通过" >&2; exit 1; }
+    echo "首次部署完成。QA 管理员密码保存在 $PW_FILE（root 600，验收时由负责人在本机终端设置环境变量，不回显）。"
+    exit 0
+  fi
+
+  echo "== 升级部署：备份 → 演练 → 迁移（新镜像）→ 切换 → 健康检查"
+  "${DC[@]}" stop api
+  # 运维锁 + 维护标记（与 Python opslock 协议一致；token 写入 appdata 卷内 owner.json，子进程经 ISH_OPS_TOKEN 继承）
+  # ops.lock 属主必须保持容器用户（uid 10001）：root 打开会使其属主变为 root，容器内 manage.py 将无法加锁而空等
+  touch "$VDATA/ops.lock" 2>/dev/null || true
+  chown 10001:10001 "$VDATA/ops.lock" 2>/dev/null || true
+  exec 9>>"$VDATA/ops.lock"
+  flock -n 9 || { echo "另一个运维任务正在进行（退出码 75）" >&2; exit 75; }
+  TOK=$(python3 -c 'import secrets;print(secrets.token_hex(16))')
+  python3 - "$VDATA/ops.owner.json" "$TOK" "deploy $ID" <<'PY'
+import json, os, socket, sys
+from datetime import datetime
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps({
+  "task": sys.argv[3], "token": sys.argv[2], "pid": os.getpid(), "host": socket.gethostname(),
+  "started_at": datetime.now().isoformat(timespec="seconds"), "children": []}, ensure_ascii=False))
+PY
+  printf '{"token":"%s","task":"deploy %s","pid":%s,"at":"%s"}\n' "$TOK" "$ID" $$ "$(date '+%F %T')" > "$VDATA/MAINTENANCE"
+  TOKEN_OPTS=(-e "ISH_OPS_TOKEN=$TOK")
+  cleanup_lock() { rm -f "$VDATA/MAINTENANCE" "$VDATA/ops.owner.json"; exec 9>&-; }
+  fail() { echo "部署失败：$*" >&2; echo "api 保持停止、维护标记保持。恢复：ish-cloud-ctl $INST restore <升级前备份>（或人工处理）" >&2; exit 1; }
+  echo "-- 一致性备份（旧发行版镜像）"
+  if ! "${DC[@]}" run --rm --no-deps -T "${TOKEN_OPTS[@]}" api python manage.py ish_backup --dest /backups --keep-days 30 --pg-bin /usr/local/bin --label "pre-upgrade-$ID" --no-prune --lock-wait 0; then
+    fail "备份失败"
+  fi
+  PRE=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1],encoding="utf-8"))["path"])' "$VDATA/backup_status.json")
+  echo "-- 备份演练：$PRE"
+  DRILL="ish_drill_$(date +%s | tail -c 7)"
+  if ! "${DC[@]}" run --rm --no-deps -T "${TOKEN_OPTS[@]}" api python manage.py ish_verify_backup "$PRE" --restore-to-db "$DRILL" --restore-data-dir "/tmp/drill-$DRILL" --pg-bin /usr/local/bin; then
+    fail "备份演练失败"
+  fi
+  echo "-- 数据库迁移 + 完整性校验（新镜像）"
+  if ! docker run --rm --network "ish-${INST}_internal" --env-file "$ENV_FILE" \
+       -e DATA_DIR=/data -e ISH_BACKUP_DIR=/backups "${TOKEN_OPTS[@]}" \
+       -v "ish-${INST}_appdata:/data" -v "$ROOT/backups:/backups" \
+       "ish-$INST/api:$ID" python manage.py ish_upgrade --pre-backup "$PRE" --pg-bin /usr/local/bin --lock-wait 0; then
+    fail "迁移/校验失败"
+  fi
+  cleanup_lock
+  echo "-- 切换发行版并启动"
+  # 升级前备份/演练已用旧镜像（current 未变）；迁移校验通过后才把新镜像打为 current
+  docker tag "ish-$INST/api:$ID" "ish-$INST/api:current"
+  ln -sfn "$DST" "$ROOT/current.new" && mv -Tf "$ROOT/current.new" "$ROOT/current"
+  "${DC[@]}" up -d
+  for i in $(seq 1 60); do healthz >/dev/null 2>&1 && break; sleep 2; done
+  healthz || fail "健康检查未通过（可回退：ish-cloud-ctl $INST rollback-release）"
+  echo "升级完成：$ID（升级前备份 $PRE；确认无误后清理旧发行版目录）"
+  ;;
+
+rollback-release)
+  PREV=$(ls -dt "$ROOT"/releases/ish-*/ 2>/dev/null | sed -n 2p)
+  [[ -n "$PREV" ]] || { echo "没有可回退的上一发行版" >&2; exit 1; }
+  PREV_ID=$(basename "$PREV")
+  echo "回退发行版：$(readlink -f "$ROOT/current") → $PREV（数据不回退；如需数据回退请用 restore 恢复升级前备份）"
+  "${DC[@]}" stop api
+  docker tag "ish-$INST/api:$PREV_ID" "ish-$INST/api:current"
+  ln -sfn "$PREV" "$ROOT/current.new" && mv -Tf "$ROOT/current.new" "$ROOT/current"
+  "${DC[@]}" up -d
+  healthz || { echo "回退后健康检查未通过" >&2; exit 1; }
+  echo "已回退到 $PREV_ID"
+  ;;
+
+logs) "${DC[@]}" logs --tail "${2:-100}" "${1:-api}" 2>&1 | tail -n "${2:-100}" ;;
+
+alert-clear) rm -f "/var/lib/ish/alerts/${1:?告警名称}.json" && echo "已清除告警状态" ;;
+
+*) echo "未知命令 $CMD" >&2; exit 2 ;;
+esac

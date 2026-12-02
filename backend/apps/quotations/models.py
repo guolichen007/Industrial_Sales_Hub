@@ -17,7 +17,8 @@ class Quote(models.Model):
     """报价单（业务容器）。价格、参数、条款全部在版本中，且生成后冻结。"""
 
     code = models.CharField("报价编号", max_length=30, unique=True)
-    project = models.ForeignKey("projects.Project", on_delete=models.PROTECT, related_name="quotes")
+    # R02-02：报价可无项目（独立报价）。合同/订单/业绩仍要求真实项目。
+    project = models.ForeignKey("projects.Project", null=True, blank=True, on_delete=models.PROTECT, related_name="quotes")
     recipient = models.ForeignKey("organizations.Account", on_delete=models.PROTECT, related_name="received_quotes")
     recipient_contact = models.ForeignKey("organizations.Contact", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     legal_entity = models.ForeignKey("organizations.LegalEntity", on_delete=models.PROTECT, related_name="quotes")

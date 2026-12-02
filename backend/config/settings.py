@@ -4,7 +4,10 @@
   DEMO   本机演示（默认）。允许 DEBUG、SQLite、演示数据；ALLOWED_HOSTS 仅回环地址，局域网无法访问。
   LAN    正式局域网部署。禁止 DEBUG / 开发密钥 / 演示数据；必须 PostgreSQL；
          ISH_HTTPS=1 时启用 Secure Cookie 与 HSTS；ISH_HTTPS=0 为“隔离内网 HTTP 试用”（明示风险）。
-  CLOUD  保留的云部署配置（Nginx + HTTPS），本期不验收。
+  CLOUD  云部署（ISH-CLOUD-R01，Nginx + HTTPS + gunicorn，应用只监听回环）。
+         比 LAN 更严格：ALLOWED_HOSTS 必须是精确域名（禁止 * 与 .前缀通配）、
+         CSRF 可信来源必须为 https://<ALLOWED_HOSTS 中的域名>、仅信任回环反向代理的转发头、
+         多 worker 下默认不写轮转文件日志（ISH_FILE_LOG=1 可开启）、HSTS 1 年。
 
 配置来源：先读取 ISH_CONFIG_FILE 指向的 KEY=VALUE 文件（Windows 安装后为 config\app.env），
 已存在的环境变量优先。
@@ -12,11 +15,13 @@
 常用变量：
   DJANGO_SECRET_KEY        会话签名密钥（LAN/CLOUD 必填，≥50 字符）
   DJANGO_DEBUG             仅 DEMO 可为 1
-  DJANGO_ALLOWED_HOSTS     LAN 必填：主机局域网 IP、计算机名、内网域名（逗号分隔）
-  DATABASE_URL             postgres://user:pass@127.0.0.1:port/db（LAN 必填）
+  DJANGO_ALLOWED_HOSTS     LAN 必填：主机局域网 IP、计算机名、内网域名（逗号分隔）；CLOUD：精确域名
+  DATABASE_URL             postgres://user:pass@127.0.0.1:port/db（LAN/CLOUD 必填）
   DATA_DIR                 私有数据目录（PDF、附件、备份状态）
   ISH_HTTPS                LAN：1=经可信反向代理提供 HTTPS；0=HTTP 隔离试用
   ISH_TRUST_PROXY_HEADER   1=信任反向代理 X-Forwarded-Proto（仅当应用只监听回环、前面有代理时）
+  ISH_TRUSTED_PROXY_IPS    受信反向代理地址（逗号分隔）。CLOUD 默认 127.0.0.1,::1；LAN/DEMO 默认空=不信任
+  ISH_FILE_LOG             LAN 默认 1（轮转文件日志）；CLOUD 默认 0（多 worker，日志交 journald）
   ISH_PROJECT_VISIBILITY   ALL（默认，D7：销售可查看全团队项目公共进度）/ OWN
   PERFORMANCE_CONFIRM_MODE OR（D3 已确认）/ AND
   PDF_FONT_PATH / PDF_LATIN_FONT_PATH  报价 PDF 字体（默认使用仓库内置可分发字体）
@@ -87,6 +92,22 @@ else:
         raise ConfigError("DJANGO_ALLOWED_HOSTS 不允许使用 *")
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
 
+# ---- CLOUD 严格校验（ISH-CLOUD-R01；LAN 行为不变）----
+if MODE == "CLOUD":
+    for h in ALLOWED_HOSTS:
+        if h.startswith("."):
+            raise ConfigError("CLOUD 模式 DJANGO_ALLOWED_HOSTS 必须是精确域名（禁止 .前缀通配）")
+    for o in CSRF_TRUSTED_ORIGINS:
+        if not o.startswith("https://") or "*" in o:
+            raise ConfigError("CLOUD 模式 DJANGO_CSRF_TRUSTED_ORIGINS 必须为精确 https:// 来源")
+        if not any(o == "https://" + h or o.startswith("https://" + h + ":") for h in ALLOWED_HOSTS):
+            raise ConfigError(f"CLOUD 模式 CSRF 可信来源必须属于 DJANGO_ALLOWED_HOSTS：{o}")
+    for p in env_list("ISH_TRUSTED_PROXY_IPS", "127.0.0.1,::1"):
+        if p in {"*"} or p.endswith("/0"):
+            raise ConfigError(f"CLOUD 模式 ISH_TRUSTED_PROXY_IPS 不允许全量网段或通配：{p}")
+
+TRUSTED_PROXY_IPS = env_list("ISH_TRUSTED_PROXY_IPS", "127.0.0.1,::1" if MODE == "CLOUD" else "")
+
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -106,6 +127,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    "apps.common.middleware.TrustedProxyMiddleware",  # 必须最先：后续中间件/审计读取的 REMOTE_ADDR 已按受信代理修正
     "apps.common.middleware.RequestIdMiddleware",
     "apps.common.middleware.MaintenanceMiddleware",
     "apps.common.maintenance.WriteTransactionMiddleware",
@@ -254,7 +276,9 @@ ADVISORY_LOCK_KEY = 0x15A1E5  # 备份维护窗口使用的 PostgreSQL advisory 
 
 LOG_DIR = Path(os.environ.get("ISH_LOG_DIR", DATA_DIR / "logs"))
 _handlers = {"console": {"class": "logging.StreamHandler", "formatter": "plain"}}
-if MODE != "DEMO":
+# CLOUD 多 worker 默认不写轮转文件日志（RotatingFileHandler 多进程不安全、可能丢行），日志交 journald 限额；
+# LAN 单进程默认保留文件日志；CLOUD 需要文件时显式 ISH_FILE_LOG=1。
+if MODE != "DEMO" and env_bool("ISH_FILE_LOG", MODE == "LAN"):
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     _handlers["file"] = {
         "class": "logging.handlers.RotatingFileHandler",

@@ -4,6 +4,7 @@ from django.db.models import Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import serializers, viewsets
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -12,7 +13,7 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.money import rmb_upper
 from apps.common.params import int_param, str_param
-from apps.common.roles import HasCap, can
+from apps.common.roles import HasCap, can, role_of
 from apps.products.models import Product
 
 from . import services
@@ -101,8 +102,9 @@ class RevisionSerializer(serializers.ModelSerializer):
 
 
 class QuoteSerializer(serializers.ModelSerializer):
-    project_name = serializers.CharField(source="project.name", read_only=True)
-    project_code = serializers.CharField(source="project.code", read_only=True)
+    # R02-02：项目可空——改用 MethodField 显式返回空串，避免空外键序列化异常
+    project_name = serializers.SerializerMethodField()
+    project_code = serializers.SerializerMethodField()
     recipient_name = serializers.CharField(source="recipient.name", read_only=True)
     legal_entity_name = serializers.CharField(source="legal_entity.short_name", read_only=True)
     owner_name = serializers.CharField(source="owner.name", read_only=True, default="")
@@ -112,8 +114,15 @@ class QuoteSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Quote
-        fields = ["id", "code", "project", "project_name", "project_code", "recipient", "recipient_name", "recipient_contact", "legal_entity", "legal_entity_name", "title", "inquiry", "status", "status_label", "owner_name", "created_at", "updated_at", "latest", "revisions"]
+        # R02-01：不再暴露/接受 inquiry 字段（历史值仅库内封存；提交 inquiry 参数在视图层显式拒绝）
+        fields = ["id", "code", "project", "project_name", "project_code", "recipient", "recipient_name", "recipient_contact", "legal_entity", "legal_entity_name", "title", "status", "status_label", "owner_name", "created_at", "updated_at", "latest", "revisions"]
         read_only_fields = ["code", "status"]
+
+    def get_project_name(self, obj):
+        return obj.project.name if obj.project_id else ""
+
+    def get_project_code(self, obj):
+        return obj.project.code if obj.project_id else ""
 
     def get_latest(self, obj):
         r = obj.revisions.order_by("-version").first()
@@ -130,10 +139,6 @@ class QuoteSerializer(serializers.ModelSerializer):
         rec = data.get("recipient") or (self.instance and self.instance.recipient)
         if rc and rec and rc.account_id != rec.id:
             raise serializers.ValidationError({"recipient_contact": "联系人不属于接收客户"})
-        inq = data.get("inquiry")
-        proj = data.get("project") or (self.instance and self.instance.project)
-        if inq and proj and inq.project_id != proj.id:
-            raise serializers.ValidationError({"inquiry": "询价不属于该项目"})
         ent = data.get("legal_entity")
         if ent and not ent.active:
             raise serializers.ValidationError({"legal_entity": "出具主体已停用"})
@@ -156,6 +161,9 @@ class QuoteViewSet(viewsets.ModelViewSet):
         for f in ("project", "recipient", "legal_entity"):
             if (v := int_param(p.get(f), f)) is not None:
                 qs = qs.filter(**{f: v})
+        # R02-02：列表“未关联项目”筛选（unlinked=1）
+        if p.get("unlinked") == "1":
+            qs = qs.filter(project__isnull=True)
         if (st := p.get("status")) and st in STATUS_FLOW:
             qs = qs.filter(status=st)
         for f, lookup in (("date_from", "created_at__date__gte"), ("date_to", "created_at__date__lte")):
@@ -166,19 +174,97 @@ class QuoteViewSet(viewsets.ModelViewSet):
                     raise serializers.ValidationError({f: "日期格式应为 YYYY-MM-DD"})
         return qs
 
+    def create(self, request, *a, **kw):
+        # R02-01：询价登记已废止。旧客户端提交 inquiry 参数时明确拒绝，不静默忽略。
+        if "inquiry" in (request.data or {}):
+            raise serializers.ValidationError({"inquiry": "询价登记已废止：请直接新建报价，无需关联询价。"})
+        return super().create(request, *a, **kw)
+
     def perform_create(self, s):
         from apps.common.retry import create_with_code
 
         def _create(code):
             q = s.save(code=code, owner=self.request.user)
             QuoteRevision.objects.create(quote=q, version=1, quote_date=timezone.localdate(), terms=q.legal_entity.default_terms, price_basis=q.legal_entity.price_basis, created_by=self.request.user)
-            services.sync_inquiry_status(q.inquiry)  # 仅草稿 → 报价中（V-02：不是“已报价”）
             return q
 
         q = create_with_code(services.next_quote_code, _create, serializer=s)
         audit(self.request, "create", "quote", q.id, f"新建报价 {q.code}（{q.legal_entity.short_name} → {q.recipient.name}）")
 
+    # ---------- R02-02 报价内快速新增主数据（专用入口：字段白名单 + 领域校验复用 + 幂等/唯一约束兜底） ----------
+    @action(detail=False, methods=["post"], url_path="quick-create-project")
+    def quick_create_project(self, request):
+        if not can(request.user, "project.create"):
+            raise PermissionDenied()
+        from apps.common.retry import create_with_code
+        from apps.projects.views import ProjectSerializer, next_project_code
+
+        data = {k: v for k, v in request.data.items() if k in ("name", "industry", "machine_type", "region")}
+        s = ProjectSerializer(data=data, context={"request": request})
+        s.is_valid(raise_exception=True)
+        p = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=request.user), serializer=s)
+        audit(request, "create", "project", p.id, f"报价内快速新增项目 {p.code}（{p.name}）")
+        return Response({"id": p.id, "code": p.code, "name": p.name}, status=201)
+
+    @action(detail=False, methods=["post"], url_path="quick-create-account")
+    def quick_create_account(self, request):
+        if not can(request.user, "quote.master_create"):
+            raise PermissionDenied()
+        from apps.organizations.models import Account, normalize_name
+        from apps.organizations.views import AccountSerializer
+
+        data = {k: v for k, v in request.data.items() if k in ("name", "kinds", "categories", "industry", "region", "address", "remark")}
+        s = AccountSerializer(data=data)
+        s.is_valid(raise_exception=True)
+        name = str(s.validated_data.get("name", "")).strip()
+        norm = normalize_name(name)
+        if Account.objects.filter(normalized_name=norm).exists():
+            dup = Account.objects.filter(normalized_name=norm).first()
+            raise BusinessError(f"已存在名称相近的客户「{dup.name}」（#{dup.id}），禁止重复新建；请在搜索框选择该客户。", code="duplicate_account", http_status=409)
+        a = s.save(created_by=request.user)
+        audit(request, "create", "account", a.id, f"报价内快速新增客户 {a.name}")
+        return Response({"id": a.id, "name": a.name}, status=201)
+
+    @action(detail=False, methods=["post"], url_path="quick-create-contact")
+    def quick_create_contact(self, request):
+        if not can(request.user, "quote.master_create"):
+            raise PermissionDenied()
+        from apps.organizations.models import Contact
+        from apps.organizations.views import ContactSerializer
+
+        data = {k: v for k, v in request.data.items() if k in ("account", "name", "department", "position", "mobile", "phone", "email", "remark")}
+        s = ContactSerializer(data=data)
+        s.is_valid(raise_exception=True)
+        c = s.save()
+        audit(request, "create", "contact", c.id, f"报价内快速新增联系人 {c.name}（{c.account.name}）")
+        return Response({"id": c.id, "name": c.name, "account": c.account_id}, status=201)
+
+    @action(detail=False, methods=["post"], url_path="quick-create-product")
+    def quick_create_product(self, request):
+        # 财务：仅限必要字段的新增（不获得产品停用/参数编辑/批量导入等主数据管理权）
+        if not can(request.user, "quote.access"):
+            raise PermissionDenied()
+        full = can(request.user, "product.write")
+        finance = role_of(request.user) == "FINANCE"
+        if not (full or finance):
+            raise PermissionDenied()
+        from apps.products.models import Product
+        from apps.products.views import ProductSerializer
+
+        keys = ("sku", "model", "name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "technical_desc", "params", "category") if full else ("sku", "model", "name", "brand", "unit", "tax_rate", "base_price", "category")
+        data = {k: v for k, v in request.data.items() if k in keys}
+        if Product.objects.filter(sku__iexact=str(data.get("sku", "")).strip()).exists():
+            raise BusinessError(f"型号编码 {data.get('sku')} 已存在", code="duplicate_sku", http_status=409)
+        s = ProductSerializer(data=data)
+        s.is_valid(raise_exception=True)
+        p = s.save(created_by=request.user)
+        audit(request, "create", "product", p.id, f"报价内快速新增产品 {p.sku}" + ("（财务受限口径）" if finance else ""))
+        return Response({"id": p.id, "sku": p.sku, "model": p.model, "name": p.name}, status=201)
+
     def update(self, request, *a, **kw):
+        # R02-01：询价登记已废止。历史报价的 inquiry 关联保留只读，不接受修改。
+        if "inquiry" in (request.data or {}):
+            raise serializers.ValidationError({"inquiry": "询价登记已废止：不能再关联或修改询价。"})
         partial = kw.pop("partial", False)
         self.get_object()
         q = Quote.objects.select_for_update().get(pk=kw.get("pk") or self.kwargs["pk"])
@@ -187,11 +273,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         frozen = QuoteRevision.objects.filter(quote=q).exclude(status=QuoteRevision.DRAFT).exists()
         if frozen and any(k in s.validated_data and s.validated_data[k] != getattr(q, k) for k in ("project", "recipient", "legal_entity")):
             raise BusinessError("报价已有冻结版本，不能更换项目/接收客户/出具公司；请新建报价。", code="revision_frozen")
-        old_inquiry = q.inquiry
         q = s.save()
-        if old_inquiry != q.inquiry:  # 改关联询价：原询价与新询价都重算
-            services.sync_inquiry_status(old_inquiry)
-            services.sync_inquiry_status(q.inquiry)
         if "legal_entity" in s.validated_data:
             QuoteRevision.objects.filter(quote=q, status=QuoteRevision.DRAFT).update(price_basis=q.legal_entity.price_basis)
         audit(request, "update", "quote", q.id, f"修改报价 {q.code}")
@@ -215,7 +297,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         if new == "SENT" and q.sent_at is None:
             q.sent_at = timezone.now()
         q.save(update_fields=["status", "sent_at", "updated_at"])
-        services.sync_inquiry_status(q.inquiry)
+        services.sync_inquiry_status(q.inquiry)  # R02-01：仅为历史遗留关联的询价做状态维护（新报价无询价）
         audit(request, "status", "quote", q.id, f"报价 {q.code}：{old} → {q.get_status_display()}（报价状态不等于业绩）")
         return Response(QuoteSerializer(q).data)
 
@@ -429,114 +511,12 @@ class PriceHistoryView(APIView):
         for ln in qs.order_by("-revision__quote_date", "-id")[:500]:
             r = ln.revision
             rows.append({"quote_id": r.quote_id, "code": r.code, "quote_date": r.quote_date, "quote_status": r.quote.get_status_display(), "recipient_name": r.quote.recipient.name,
-                         "legal_entity_name": r.quote.legal_entity.short_name, "project_name": r.quote.project.name, "model": ln.model, "name": ln.name, "unit": ln.unit,
+                         "legal_entity_name": r.quote.legal_entity.short_name, "project_name": r.quote.project.name if r.quote.project_id else "", "model": ln.model, "name": ln.name, "unit": ln.unit,
                          "qty": str(ln.qty), "multiplier": str(ln.multiplier), "unit_price": str(ln.unit_price), "price_basis": r.price_basis, "tax_rate": str(ln.tax_rate),
                          "discount_rate": str(ln.discount_rate), "line_net": str(ln.line_net), "line_gross": str(ln.line_gross)})
         return Response(rows)
 
 
-class InquirySerializer(serializers.ModelSerializer):
-    project_name = serializers.CharField(source="project.name", read_only=True)
-    inquirer_name = serializers.CharField(source="inquirer.name", read_only=True, default="")
-    created_by_name = serializers.CharField(source="created_by.name", read_only=True, default="")
-    updated_by_name = serializers.CharField(source="updated_by.name", read_only=True, default="")
-    status_label = serializers.CharField(source="get_status_display", read_only=True)
-    quote_codes = serializers.SerializerMethodField()
-
-    class Meta:
-        from .models import Inquiry
-
-        model = Inquiry
-        fields = ["id", "code", "project", "project_name", "inquirer", "inquirer_name", "inquirer_contact", "received_on", "due_on", "requirement", "items", "status", "status_label",
-                  "quote_codes", "created_by_name", "created_at", "updated_by_name", "updated_at"]
-        read_only_fields = ["code"]
-
-    def get_quote_codes(self, obj):
-        # 只返回编号（不含金额）；无报价权限的角色也只能看到“已有哪些报价”
-        return [q.code for q in obj.quotes.all()]
-
-    def validate_items(self, v):
-        if not isinstance(v, list) or len(v) > 200:
-            raise serializers.ValidationError("明细格式错误（最多 200 行）")
-        out = []
-        for i, it in enumerate(v):
-            if not isinstance(it, dict):
-                raise serializers.ValidationError(f"第 {i + 1} 行格式错误")
-            bad = {k for k in it if any(w in k.lower() for w in ("price", "amount", "金额", "单价"))}
-            if bad:
-                raise serializers.ValidationError("询价明细不记录价格/金额（价格在报价中心维护）")
-            out.append({k: str(it.get(k, ""))[:120] for k in ("model", "name", "qty", "unit", "note")})
-        return out
-
-    def validate_status(self, v):
-        if v not in ("OPEN", "CLOSED"):
-            raise serializers.ValidationError("“报价中/已报价”由关联报价自动计算；人工只能关闭或重新打开询价")
-        return v
-
-    def validate(self, data):
-        if data.get("due_on") and data.get("received_on") and data["due_on"] < data["received_on"]:
-            raise serializers.ValidationError({"due_on": "要求回复日期不能早于收到日期"})
-        return data
-
-
-class InquiryViewSet(viewsets.ModelViewSet):
-    """询价登记：负责人/商务（BUSINESS 口径下含财务）。销售、管理员一律 403。"""
-
-    serializer_class = InquirySerializer
-    permission_classes = [HasCap.of("inquiry.write", read_cap="inquiry.read")]
-    http_method_names = ["get", "post", "patch"]
-
-    def get_queryset(self):
-        from .models import Inquiry
-
-        qs = Inquiry.objects.select_related("project", "inquirer", "created_by", "updated_by").prefetch_related("quotes")
-        p = self.request.query_params
-        if (v := int_param(p.get("project"), "project")) is not None:
-            qs = qs.filter(project_id=v)
-        if (st := p.get("status")) in ("OPEN", "QUOTING", "QUOTED", "CLOSED"):
-            qs = qs.filter(status=st)
-        if q := p.get("q"):
-            q = str_param(q, "q", 100)
-            qs = qs.filter(Q(code__icontains=q) | Q(project__name__icontains=q) | Q(inquirer__name__icontains=q) | Q(requirement__icontains=q))
-        return qs
-
-    def perform_create(self, s):
-        from apps.common.retry import create_with_code
-
-        from .models import Inquiry
-
-        def next_code():
-            prefix = f"XJ-{timezone.localdate().year}-"
-            last = Inquiry.objects.filter(code__startswith=prefix).order_by("-code").values_list("code", flat=True).first()
-            return f"{prefix}{(int(last.rsplit('-', 1)[1]) + 1) if last else 1:04d}"
-
-        o = create_with_code(next_code, lambda code: s.save(code=code, created_by=self.request.user, updated_by=self.request.user), serializer=s)
-        audit(self.request, "create", "inquiry", o.id, f"登记询价 {o.code}（{o.project.name}）")
-
-    @action(detail=True, methods=["get"])
-    def pdf(self, request, pk=None):
-        """RC3 收口 C3（D-7）：内部《项目询价登记单》PDF（只读当前询价记录，不含价格；已关闭的历史询价也可下载）。
-        权限同询价读取（inquiry.read）；每次生成写审计（操作人、服务器时间、对象 ID、PDF SHA256）。"""
-        from urllib.parse import quote as urlquote
-
-        from django.http import HttpResponse
-
-        from apps.common.pdfkit import sha256_bytes
-
-        from .inquiry_pdf import inquiry_snapshot, render_inquiry_pdf
-
-        inq = self.get_object()
-        now = timezone.localtime().strftime("%Y-%m-%d %H:%M")
-        data = render_inquiry_pdf(inquiry_snapshot(inq), request.user.name, now)
-        digest = sha256_bytes(data)
-        audit(request, "export_pdf", "inquiry", inq.id, f"生成询价登记单 PDF {inq.code}", {"pdf_sha256": digest, "status": inq.status})
-        resp = HttpResponse(data, content_type="application/pdf")
-        disp = "inline" if request.query_params.get("inline") == "1" else "attachment"
-        resp["Content-Disposition"] = f"{disp}; filename=\"inquiry-{inq.code}.pdf\"; filename*=UTF-8''{urlquote(f'询价登记单-{inq.code}.pdf')}"
-        resp["X-Content-SHA256"] = digest
-        return resp
-
-    def perform_update(self, s):
-        o = s.save(updated_by=self.request.user)
-        services.sync_inquiry_status(o)  # 重新打开（OPEN）时按关联报价重算为待报价/报价中/已报价
-        audit(self.request, "update", "inquiry", o.id, f"修改询价 {o.code}", {"fields": sorted(s.validated_data)})
+# R02-01：InquirySerializer / InquiryViewSet 已移除（询价登记废止）。
+# 历史 Inquiry 表与迁移保留只读兼容；services.inquiry_status_for / sync_inquiry_status 保留仅用于
+# 历史已关联询价的报价在状态变更时的遗留状态维护（见 services.py 注释）。

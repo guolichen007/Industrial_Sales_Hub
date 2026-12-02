@@ -16,6 +16,7 @@ def test_no_wildcard_firewall_rule_removal_in_docs_and_scripts():
     assert not bad, bad
 
 
-def test_uat_inquiry_status_expectation_matches_v02():
-    t = (ROOT / "docs" / "RC3-Windows实机验收手册.md").read_text(encoding="utf-8")
-    assert "以该询价新建报价 | 询价变为“已报价”" not in t and "报价中" in t
+def test_r02_changelog_records_inquiry_removal():
+    """替代原 RC3 手册“询价状态”断言：R02-01 废止询价，变更记录必须明确登记（旧 RC3 手册保持历史不变）。"""
+    t = (ROOT / "docs" / "R02-变更记录.md").read_text(encoding="utf-8")
+    assert "R02-01" in t and "询价" in t and "废止" in t

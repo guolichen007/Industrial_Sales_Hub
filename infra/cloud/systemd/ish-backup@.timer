@@ -1,0 +1,12 @@
+[Unit]
+Description=Industrial Sales Hub 每日一致性备份（实例 %i）
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=10min
+# 关机错过时开机后补做
+Persistent=true
+Unit=ish-backup@%i.service
+
+[Install]
+WantedBy=timers.target
