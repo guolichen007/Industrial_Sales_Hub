@@ -1,3 +1,4 @@
+from decimal import Decimal
 from urllib.parse import quote as urlquote
 
 from django.db.models import Q
@@ -11,7 +12,7 @@ from rest_framework.views import APIView
 
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
-from apps.common.money import rmb_upper
+from apps.common.money import apply_discount, rmb_upper
 from apps.common.params import int_param, str_param
 from apps.common.roles import HasCap, can, role_of
 from apps.products.models import Product
@@ -66,9 +67,18 @@ class RevisionSerializer(serializers.ModelSerializer):
     class Meta:
         model = QuoteRevision
         fields = ["id", "quote", "version", "code", "status", "is_trial", "quote_date", "valid_days", "delivery_terms", "payment_terms", "warranty", "host_qty", "host_label", "terms", "remark", "show_upper_amount",
-                  "ref_copper_price", "ref_exchange_rate", "ref_valid_until", "ref_note", "price_basis", "lock_version",
+                  "ref_copper_price", "ref_exchange_rate", "ref_valid_until", "ref_note", "price_basis", "pricing_policy", "sender_name", "sender_phone", "sender_email", "lock_version",
                   "total_net", "total_tax", "total_gross", "total_upper", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_by_name", "generated_at", "created_at", "lines"]
-        read_only_fields = ["quote", "version", "status", "is_trial", "price_basis", "lock_version", "total_net", "total_tax", "total_gross", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_at"]
+        read_only_fields = ["quote", "version", "status", "is_trial", "price_basis", "pricing_policy", "lock_version", "total_net", "total_tax", "total_gross", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_at"]
+
+    def validate_sender_name(self, v):
+        return str(v).strip()[:50]
+
+    def validate_sender_phone(self, v):
+        return str(v).strip()[:60]
+
+    def validate_sender_email(self, v):
+        return str(v).strip()[:100]
 
     def get_lines(self, obj):
         return QuoteLineSerializer(QuoteLine.objects.filter(revision_id=obj.pk).order_by("sort", "id"), many=True).data
@@ -183,12 +193,18 @@ class QuoteViewSet(viewsets.ModelViewSet):
     def perform_create(self, s):
         from apps.common.retry import create_with_code
 
+        ent = s.validated_data["legal_entity"]
+
         def _create(code):
             q = s.save(code=code, owner=self.request.user)
-            QuoteRevision.objects.create(quote=q, version=1, quote_date=timezone.localdate(), terms=q.legal_entity.default_terms, price_basis=q.legal_entity.price_basis, created_by=self.request.user)
+            # R02-03：新报价 = 最终含税口径（GROSS_FINAL_V1）+ 主体默认发件人（本版本可覆盖）
+            QuoteRevision.objects.create(quote=q, version=1, quote_date=timezone.localdate(), terms=q.legal_entity.default_terms,
+                                         price_basis=q.legal_entity.price_basis, pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
+                                         sender_name=ent.default_sender_name, sender_phone=ent.default_sender_phone, sender_email=ent.default_sender_email,
+                                         created_by=self.request.user)
             return q
 
-        q = create_with_code(services.next_quote_code, _create, serializer=s)
+        q = create_with_code(lambda: services.next_quote_code_for(ent), _create, serializer=s)
         audit(self.request, "create", "quote", q.id, f"新建报价 {q.code}（{q.legal_entity.short_name} → {q.recipient.name}）")
 
     # ---------- R02-02 报价内快速新增主数据（专用入口：字段白名单 + 领域校验复用 + 幂等/唯一约束兜底） ----------
@@ -200,11 +216,15 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from apps.projects.views import ProjectSerializer, next_project_code
 
         data = {k: v for k, v in request.data.items() if k in ("name", "industry", "machine_type", "region")}
-        s = ProjectSerializer(data=data, context={"request": request})
-        s.is_valid(raise_exception=True)
-        p = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=request.user), serializer=s)
-        audit(request, "create", "project", p.id, f"报价内快速新增项目 {p.code}（{p.name}）")
-        return Response({"id": p.id, "code": p.code, "name": p.name}, status=201)
+
+        def _build():
+            s = ProjectSerializer(data=data, context={"request": request})
+            s.is_valid(raise_exception=True)
+            p = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=request.user), serializer=s)
+            audit(request, "create", "project", p.id, f"报价内快速新增项目 {p.code}（{p.name}）")
+            return {"id": p.id, "code": p.code, "name": p.name}
+
+        return _idempotent(request, "quick-create-project", data, _build)
 
     @action(detail=False, methods=["post"], url_path="quick-create-account")
     def quick_create_account(self, request):
@@ -214,30 +234,37 @@ class QuoteViewSet(viewsets.ModelViewSet):
         from apps.organizations.views import AccountSerializer
 
         data = {k: v for k, v in request.data.items() if k in ("name", "kinds", "categories", "industry", "region", "address", "remark")}
-        s = AccountSerializer(data=data)
-        s.is_valid(raise_exception=True)
-        name = str(s.validated_data.get("name", "")).strip()
-        norm = normalize_name(name)
-        if Account.objects.filter(normalized_name=norm).exists():
-            dup = Account.objects.filter(normalized_name=norm).first()
-            raise BusinessError(f"已存在名称相近的客户「{dup.name}」（#{dup.id}），禁止重复新建；请在搜索框选择该客户。", code="duplicate_account", http_status=409)
-        a = s.save(created_by=request.user)
-        audit(request, "create", "account", a.id, f"报价内快速新增客户 {a.name}")
-        return Response({"id": a.id, "name": a.name}, status=201)
+
+        def _build():
+            s = AccountSerializer(data=data)
+            s.is_valid(raise_exception=True)
+            name = str(s.validated_data.get("name", "")).strip()
+            norm = normalize_name(name)
+            if Account.objects.filter(normalized_name=norm).exists():
+                dup = Account.objects.filter(normalized_name=norm).first()
+                raise BusinessError(f"已存在名称相近的客户「{dup.name}」（#{dup.id}），禁止重复新建；请在搜索框选择该客户。", code="duplicate_account", http_status=409)
+            a = s.save(created_by=request.user)
+            audit(request, "create", "account", a.id, f"报价内快速新增客户 {a.name}")
+            return {"id": a.id, "name": a.name}
+
+        return _idempotent(request, "quick-create-account", data, _build)
 
     @action(detail=False, methods=["post"], url_path="quick-create-contact")
     def quick_create_contact(self, request):
         if not can(request.user, "quote.master_create"):
             raise PermissionDenied()
-        from apps.organizations.models import Contact
         from apps.organizations.views import ContactSerializer
 
         data = {k: v for k, v in request.data.items() if k in ("account", "name", "department", "position", "mobile", "phone", "email", "remark")}
-        s = ContactSerializer(data=data)
-        s.is_valid(raise_exception=True)
-        c = s.save()
-        audit(request, "create", "contact", c.id, f"报价内快速新增联系人 {c.name}（{c.account.name}）")
-        return Response({"id": c.id, "name": c.name, "account": c.account_id}, status=201)
+
+        def _build():
+            s = ContactSerializer(data=data)
+            s.is_valid(raise_exception=True)
+            c = s.save()
+            audit(request, "create", "contact", c.id, f"报价内快速新增联系人 {c.name}（{c.account.name}）")
+            return {"id": c.id, "name": c.name, "account": c.account_id}
+
+        return _idempotent(request, "quick-create-contact", data, _build)
 
     @action(detail=False, methods=["post"], url_path="quick-create-product")
     def quick_create_product(self, request):
@@ -253,13 +280,38 @@ class QuoteViewSet(viewsets.ModelViewSet):
 
         keys = ("sku", "model", "name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "technical_desc", "params", "category") if full else ("sku", "model", "name", "brand", "unit", "tax_rate", "base_price", "category")
         data = {k: v for k, v in request.data.items() if k in keys}
-        if Product.objects.filter(sku__iexact=str(data.get("sku", "")).strip()).exists():
-            raise BusinessError(f"型号编码 {data.get('sku')} 已存在", code="duplicate_sku", http_status=409)
-        s = ProductSerializer(data=data)
-        s.is_valid(raise_exception=True)
-        p = s.save(created_by=request.user)
-        audit(request, "create", "product", p.id, f"报价内快速新增产品 {p.sku}" + ("（财务受限口径）" if finance else ""))
-        return Response({"id": p.id, "sku": p.sku, "model": p.model, "name": p.name}, status=201)
+
+        def _build():
+            if Product.objects.filter(sku__iexact=str(data.get("sku", "")).strip()).exists():
+                raise BusinessError(f"型号编码 {data.get('sku')} 已存在", code="duplicate_sku", http_status=409)
+            s = ProductSerializer(data=data)
+            s.is_valid(raise_exception=True)
+            p = s.save(created_by=request.user)
+            audit(request, "create", "product", p.id, f"报价内快速新增产品 {p.sku}" + ("（财务受限口径）" if finance else ""))
+            return {"id": p.id, "sku": p.sku, "model": p.model, "name": p.name}
+
+        return _idempotent(request, "quick-create-product", data, _build)
+
+    @action(detail=True, methods=["post"], url_path="assign-project")
+    def assign_project(self, request, pk=None):
+        """R02-02：无项目报价补关联真实项目（专用受控动作）。不改变历史冻结快照/PDF；已有确认订单禁止改关联。"""
+        from apps.projects.models import Project
+
+        if not can(request.user, "quote.access") or not can(request.user, "project.create"):
+            raise PermissionDenied()
+        q = Quote.objects.select_for_update().get(pk=pk)
+        if q.project_id is not None:
+            raise BusinessError("该报价已关联项目；如需更换请取消草稿后重新创建。", code="already_linked", http_status=409)
+        if q.orders.filter(status="CONFIRMED").exists():
+            raise BusinessError("该报价已有确认的合同/订单，禁止补关联项目。", code="has_order", http_status=409)
+        pid = int_param(request.data.get("project"), "project", required=True)
+        proj = Project.objects.filter(pk=pid).first()
+        if proj is None:
+            raise BusinessError("项目不存在", code="not_found", http_status=404)
+        q.project = proj
+        q.save(update_fields=["project", "updated_at"])
+        audit(request, "assign_project", "quote", q.id, f"报价 {q.code} 补关联项目 {proj.code}（{proj.name}）；历史快照与 PDF 不变")
+        return Response(QuoteSerializer(q).data)
 
     def update(self, request, *a, **kw):
         # R02-01：询价登记已废止。历史报价的 inquiry 关联保留只读，不接受修改。
@@ -313,6 +365,18 @@ def _fresh(rev_id):
     return QuoteRevision.objects.select_related("quote").get(pk=rev_id)
 
 
+def _idempotent(request, resource, payload, build):
+    """quick-create 稳定幂等包装：有 request_id 时启用幂等记录（同内容重放/不同内容 409）；
+    无 request_id 时直接执行（数据库唯一约束兜底）。"""
+    from apps.common.idempotency import request_id_of, run_idempotent
+
+    rid = request_id_of(request)
+    if rid:
+        body, replayed = run_idempotent(resource, rid, payload, build)
+        return Response(body, status=200 if replayed else 201)
+    return Response(build(), status=201)
+
+
 class RevisionViewSet(viewsets.GenericViewSet):
     queryset = QuoteRevision.objects.select_related("quote__legal_entity", "quote__recipient", "quote__project")
     serializer_class = RevisionSerializer
@@ -331,6 +395,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         s = RevisionSerializer(rev, data=request.data, partial=True)
         s.is_valid(raise_exception=True)
         s.save()
+        services.recalc_revision(rev)  # R02-03：条款（含整单台数）修改后立即重算权威金额
         services.bump(rev)
         # RC3-G4：与业务修改同一事务写审计；只记字段名（值可能含价格，由审计脱敏规则处理）
         audit(request, "update_revision", "quote_revision", rev.id, f"修改报价条款 {rev.code}", {"fields": sorted(s.validated_data), "quote_id": rev.quote_id})
@@ -341,6 +406,9 @@ class RevisionViewSet(viewsets.GenericViewSet):
         self.get_object()
         rev = services.lock_revision_for_edit(int(pk), self._expected(request))
         data = {k: v for k, v in request.data.items() if k not in ("expected_version", "product")}
+        # R02-03：新口径行编辑只接收最终含税单价，禁止经旧 discount_rate 参数绕过策略
+        if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in data:
+            raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
         pid = int_param(request.data.get("product"), "product")
         if pid is not None:
             prod = Product.objects.filter(pk=pid).first()
@@ -384,6 +452,8 @@ class RevisionViewSet(viewsets.GenericViewSet):
             audit(request, "delete_line", "quote_revision", rev.id, f"删除报价行 {ln.model} {ln.name}（{rev.code}）", {"line_id": ln.id, "quote_id": rev.quote_id})
             ln.delete()
         else:
+            if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in request.data:
+                raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
             before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "tax_rate", "discount_rate", "unit", "remark", "visible_param_keys", "params")}
             s = QuoteLineSerializer(ln, data={k: v for k, v in request.data.items() if k != "expected_version"}, partial=True)
             s.is_valid(raise_exception=True)
@@ -418,6 +488,55 @@ class RevisionViewSet(viewsets.GenericViewSet):
                                    base_price=ln.unit_price, technical_desc=ln.description, params=ln.params, created_by=request.user)
         audit(request, "create", "product", p.id, f"由报价行新增产品 {p.sku}")
         return Response({"id": p.id, "sku": p.sku}, status=201)
+
+    @action(detail=True, methods=["post"], url_path="apply-discount")
+    def apply_discount(self, request, pk=None):
+        """R02-03：批量折扣 = 一次性内部改价工具。以当前最终含税单价为基准：
+        new = round2(old × (1 − rate))；rate=0.05 表示优惠 5%。全成功或全回滚；
+        expected_version + request_id 防重复点击/网络重试；逐行审计（原价/比率/新价，不输出到客户 PDF）。"""
+        from apps.common.idempotency import lookup_done, request_id_of, run_idempotent
+
+        self.get_object()
+        try:
+            rate = Decimal(str(request.data.get("rate", "")).strip())
+        except Exception:
+            raise serializers.ValidationError({"rate": "折扣率应为数字，如 0.05 表示优惠 5%"})
+        if not rate.is_finite() or not (Decimal(0) <= rate < Decimal(1)):
+            raise serializers.ValidationError({"rate": "折扣率应在 0～1 之间，例如 0.05 表示优惠 5%（0 表示不变）"})
+        line_ids = request.data.get("line_ids")
+        if not isinstance(line_ids, list) or not line_ids or not all(str(x).isdigit() for x in line_ids):
+            raise serializers.ValidationError({"line_ids": "请选择要应用折扣的报价行"})
+        payload = {"revision": int(pk), "line_ids": sorted(int(x) for x in line_ids), "rate": format(rate, "f")}
+        # 幂等重放预检：先于加锁/乐观校验，保证同请求重试（含旧 expected_version）返回原结果
+        rid = request_id_of(request)
+        if rid:
+            replayed = lookup_done("apply-discount", rid, payload)
+            if replayed is not None:
+                return Response(replayed)
+        rev = services.lock_revision_for_edit(int(pk), self._expected(request))
+        if rev.pricing_policy != QuoteRevision.PRICING_GROSS_FINAL:
+            raise BusinessError("旧口径草稿不支持折扣工具；请新建版本（新含税口径）。", code="legacy_policy", http_status=409)
+        rate_str = format((rate * 100).normalize(), "f")
+
+        def _build():
+            lines = list(QuoteLine.objects.select_for_update().filter(revision=rev, pk__in=payload["line_ids"]).order_by("sort", "id"))
+            if len(lines) != len(payload["line_ids"]):
+                raise BusinessError("部分报价行不存在，请刷新后重试。", code="not_found", http_status=404)
+            for ln in lines:
+                old = ln.unit_price
+                ln.unit_price = apply_discount(ln.unit_price, rate)
+                ln.discount_rate = Decimal("0")  # 旧模型兼容字段保持 0，不二次扣除
+                ln.save(update_fields=["unit_price", "discount_rate"])
+                audit(request, "apply_discount", "quote_revision", rev.id, f"行 {ln.model} {ln.name}：{old} → {ln.unit_price}（优惠 {rate_str}%）",
+                      {"line_id": ln.id, "old_price": str(old), "new_price": str(ln.unit_price), "rate": format(rate, "f"), "quote_id": rev.quote_id})
+            services.recalc_revision(rev)
+            services.bump(rev)
+            return RevisionSerializer(_fresh(rev.pk)).data
+
+        if rid:
+            body, _replayed = run_idempotent("apply-discount", rid, payload, _build)
+            return Response(body)
+        return Response(_build())
 
     @action(detail=True, methods=["post"])
     def render(self, request, pk=None):

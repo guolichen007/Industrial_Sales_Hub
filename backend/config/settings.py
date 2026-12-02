@@ -114,6 +114,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.staticfiles",
     "rest_framework",
+    "apps.common",  # R02：通用基础设施模型（IdempotencyRecord）
     "apps.accounts",
     "apps.audit",
     "apps.organizations",

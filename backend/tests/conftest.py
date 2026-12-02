@@ -79,7 +79,12 @@ def make_quote(client_for, base):
         q = r.json()
         rid = q["latest"]["id"]
         for pidx, qty, disc in lines:
-            r = c.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][pidx].id, "qty": qty, "discount_rate": disc}, format="json")
+            # R02-03：新口径行编辑拒绝旧 discount_rate 参数（折扣经 apply-discount 一次性改价）
+            body = {"product": base["prods"][pidx].id, "qty": qty}
+            if disc not in ("0", "0.00", 0, None):
+                r = c.post(f"/api/quote-revisions/{rid}/lines/", {**body, "discount_rate": disc}, format="json")
+                assert r.status_code == 400, r.content  # 旧参数被明确拒绝
+            r = c.post(f"/api/quote-revisions/{rid}/lines/", body, format="json")
             assert r.status_code == 201, r.content
         if render:
             r = c.post(f"/api/quote-revisions/{rid}/render/")

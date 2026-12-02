@@ -9,10 +9,12 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
   const { can, me } = useAuth();
   const { notify, fail } = useToast();
   const [users] = useLoad(() => get<any[]>("/user-options/"), []);
+  const [dicts] = useLoad<any[]>(() => get("/business-options/"), []);
+  const dictOf = (kind: string) => (dicts || []).filter((d: any) => d.kind === kind && d.active).sort((a: any, b: any) => a.sort - b.sort);
   const f = useForm({
     name: initial?.name || "", industry: initial?.industry || "", machine_type: initial?.machine_type || "", region: initial?.region || "",
     location: initial?.location || "", investor: initial?.investor || "", description: initial?.description || "",
-    presale_phase: initial?.presale_phase || "线索发现", sales_owner: initial?.sales_owner ?? (me!.role === "SALES" ? me!.id : ""), expected_amount_note: initial?.expected_amount_note || "", delivery_due_on: initial?.delivery_due_on || "",
+    presale_phase: initial?.presale_phase || "线索发现", sales_owner: initial?.sales_owner ?? (me!.role === "SALES" ? me!.id : ""), delivery_due_on: initial?.delivery_due_on || "",
   });
   const [busy, setBusy] = useState(false);
   const [members, setMembers] = useState<number[]>(initial?.members || []);
@@ -22,7 +24,6 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
       const body: any = { ...f.v, sales_owner: f.v.sales_owner || null, delivery_due_on: f.v.delivery_due_on || null };
       if (!can("delivery.write") || !initial?.sales_locked_at) delete body.delivery_due_on;
       if (can("project.edit_any")) body.members = members;
-      if (!can("project.see_scale_note")) delete body.expected_amount_note;
       if (me!.role === "SALES") delete body.sales_owner;
       const p = initial ? await patch(`/projects/${initial.id}/`, body) : await post("/projects/", body);
       notify(initial ? "项目已更新" : `项目 ${p.code} 已创建，可继续关联参与方`);
@@ -39,8 +40,8 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
       foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.name} onClick={save}>保存</button></>}>
       <div className="fieldset">
         <Field label="项目名称 *" full err={f.errs.name}><input className="input" {...f.bind("name")} autoFocus /></Field>
-        <Field label="行业"><input className="input" {...f.bind("industry")} placeholder="港口 / 电厂 / 钢厂…" /></Field>
-        <Field label="主机类型"><input className="input" {...f.bind("machine_type")} placeholder="斗轮机 / 皮带机 / 圆堆…" /></Field>
+        <Field label="行业" hint="统一字典可选，也允许历史自由文本"><input className="input" {...f.bind("industry")} list="dict-industry" placeholder="港口 / 电厂 / 钢厂…" /><datalist id="dict-industry">{dictOf("INDUSTRY").map((d: any) => <option key={d.id} value={d.name} />)}</datalist></Field>
+        <Field label="主机类型" hint="统一字典可选，也允许历史自由文本"><input className="input" {...f.bind("machine_type")} list="dict-machine" placeholder="斗轮机 / 皮带机 / 圆堆…" /><datalist id="dict-machine">{dictOf("MACHINE_TYPE").map((d: any) => <option key={d.id} value={d.name} />)}</datalist></Field>
         <Field label="区域"><input className="input" {...f.bind("region")} /></Field>
         <Field label="项目地点"><input className="input" {...f.bind("location")} /></Field>
         <Field label="投资方（文字）"><input className="input" {...f.bind("investor")} /></Field>
@@ -60,7 +61,6 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
             ))}</div>
           </Field>
         )}
-        {can("project.see_scale_note") && <Field label="预计规模（内部，仅商务/负责人可见）"><input className="input" {...f.bind("expected_amount_note")} /></Field>}
         {can("delivery.write") && initial?.sales_locked_at && <Field label="计划交付完结日期（逾期提醒）"><input className="input" type="date" {...f.bind("delivery_due_on")} /></Field>}
         <Field label="项目说明" full><textarea className="input textarea" {...f.bind("description")} /></Field>
       </div>

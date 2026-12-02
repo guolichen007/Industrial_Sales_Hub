@@ -36,9 +36,13 @@ class Quote(models.Model):
 
 class QuoteRevision(models.Model):
     DRAFT, GENERATED = "DRAFT", "GENERATED"
+    # R02-03：定价策略。LEGACY=历史 NET/GROSS 口径（旧快照原样读取，不重算）；
+    # GROSS_FINAL_V1=最终含税单价（折扣一次性并入，行编辑只接收最终含税价）。
+    PRICING_LEGACY, PRICING_GROSS_FINAL = "LEGACY", "GROSS_FINAL_V1"
     quote = models.ForeignKey(Quote, on_delete=models.CASCADE, related_name="revisions")
     version = models.PositiveIntegerField()
     status = models.CharField(max_length=10, choices=[(DRAFT, "草稿"), (GENERATED, "已生成")], default=DRAFT)
+    pricing_policy = models.CharField(max_length=16, default=PRICING_GROSS_FINAL)
     quote_date = models.DateField("报价日期")
     valid_days = models.PositiveIntegerField("有效期(天)", default=30)
     delivery_terms = models.CharField("交货期", max_length=200, blank=True)
@@ -57,6 +61,10 @@ class QuoteRevision(models.Model):
     host_label = models.CharField("台数说明", max_length=20, blank=True)  # 例如“台斗轮”→ 打印“2台斗轮总计”
     warranty = models.CharField("质保期", max_length=100, blank=True)
     is_trial = models.BooleanField("试用报价（模板未签收）", default=False)
+    # R02-03：对外发件人（每份报价可覆盖；空 = 沿用出具主体默认；与实际操作者审计字段分离）
+    sender_name = models.CharField("发件人姓名", max_length=50, blank=True)
+    sender_phone = models.CharField("发件人电话", max_length=60, blank=True)
+    sender_email = models.CharField("发件人邮箱", max_length=100, blank=True)
     lock_version = models.PositiveIntegerField(default=0)  # 草稿乐观并发版本号
     total_net = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0"))
     total_tax = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0"))

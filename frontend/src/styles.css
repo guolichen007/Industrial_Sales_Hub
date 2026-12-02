@@ -232,3 +232,13 @@ main{margin-left:72px}
 @media(max-width:750px){.nav a.navitem{justify-content:center;padding:13px 4px}.nav a.navitem .text{display:none}.lineedit{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:750px){.detailbanner{padding:18px}.detailbanner h2{font-size:19px}.kv{grid-template-columns:90px minmax(0,1fr)}.kv span{overflow-wrap:anywhere}.actions{flex-wrap:wrap}.tabbar{overflow-x:auto}}
 .tabbar button{white-space:nowrap}
+
+/* R02-02 SearchSelect */
+.searchselect { position: relative; }
+.searchselect-value { display: flex; gap: 6px; align-items: center; }
+.ss-label { flex: 1; font-weight: 600; }
+.searchselect-panel { position: absolute; left: 0; right: 0; top: calc(100% + 4px); background: #fff; border: 1px solid #d7dee6; border-radius: 8px; box-shadow: 0 8px 24px rgba(20,40,60,.14); z-index: 60; max-height: 320px; overflow: auto; padding: 4px; }
+.ss-row { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+.ss-row.active { background: #eef5f7; }
+.ss-hint { padding: 8px 10px; color: #7a8b99; font-size: 13px; }
+.ss-hint.err { color: #b55c5c; }

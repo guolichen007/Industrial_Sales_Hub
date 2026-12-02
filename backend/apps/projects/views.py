@@ -180,7 +180,8 @@ class ProjectSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Project
-        fields = ["id", "code", "name", "industry", "machine_type", "region", "location", "investor", "description", "presale_phase", "execution_phase", "sales_owner", "sales_owner_name", "members", "member_names", "expected_amount_note", "parties", "milestones", "tracks", "delivery_due_on", "can_edit",
+        # R02-04：移除“预计规模”（expected_amount_note）展示与写入；旧数据封存只读（历史备份兼容）
+        fields = ["id", "code", "name", "industry", "machine_type", "region", "location", "investor", "description", "presale_phase", "execution_phase", "sales_owner", "sales_owner_name", "members", "member_names", "parties", "milestones", "tracks", "delivery_due_on", "can_edit",
                   "won_at", "won_by_name", "won_note", "sales_locked_at", "created_by_name", "created_at", "updated_by_name", "updated_at"]
         read_only_fields = ["code", "execution_phase", "won_at", "won_note", "sales_locked_at"]
 
@@ -202,16 +203,7 @@ class ProjectSerializer(serializers.ModelSerializer):
         return v
 
     def to_representation(self, obj):
-        data = super().to_representation(obj)
-        if not can(self.context["request"].user, "project.see_scale_note"):
-            data.pop("expected_amount_note", None)  # 自由文本可能含金额，仅商务/负责人可见
-        return data
-
-    def validate(self, data):
-        # 无权查看“预计规模”的角色也不能写入（防止盲写覆盖）
-        if not can(self.context["request"].user, "project.see_scale_note"):
-            data.pop("expected_amount_note", None)
-        return data
+        return super().to_representation(obj)
 
     def validate_presale_phase(self, v):
         if role_of(self.context["request"].user) == SALES:

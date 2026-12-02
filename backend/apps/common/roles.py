@@ -41,7 +41,7 @@ CAP = {
     "project.edit": {LEADER, ASSISTANT, SALES},  # SALES 仅限 editable_projects
     "project.edit_any": {LEADER, ASSISTANT},  # 可编辑全部项目、指派负责人与成员、设置“成交”
     "project.delete": {LEADER},
-    "project.see_scale_note": {LEADER, ASSISTANT},  # 自由文本“预计规模”可能含金额
+    "project.see_scale_note": {LEADER, ASSISTANT},  # R02-04：预计规模已从 API 移除；保留键作历史拒绝标记
     "update.presale.write": {LEADER, ASSISTANT, SALES},
     "update.execution.write": {LEADER, ASSISTANT, FINANCE},
     "milestone.init": {LEADER, ASSISTANT},
@@ -77,6 +77,9 @@ CAP = {
     "delivery.write": {LEADER, ASSISTANT},  # 生产/交付状态线
     "payment.write": {LEADER, FINANCE},  # 资金状态线（仅状态枚举，不含金额）
     "stage.config": {LEADER, ASSISTANT},  # 阶段展示名/排序/停用
+    # ---- R02-04/07：统一业务字典（行业/主机类型/供货产品类型）----
+    "dictionary.read": BUSINESS,
+    "dictionary.write": {LEADER, ASSISTANT},
     "attachment.classify": {LEADER, ASSISTANT},  # 附件类别与“销售可见”授权（财务不获得，即使 BUSINESS 口径）
 }
 

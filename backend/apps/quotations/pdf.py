@@ -40,7 +40,7 @@ from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
 from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts
 
-TEMPLATE_VERSION = "2026.11-r4"
+TEMPLATE_VERSION = "2026.12-r5"  # R02-03：最终含税口径（旧 2026.11-r4 快照原样读取；换版后需重新签收）
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 
@@ -267,7 +267,9 @@ def _build_a(ctx, W):
                             ("LINEBELOW", (0, 0), (-1, -2), 0.25, colors.HexColor("#d5dbe2")),
                             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2), ("LEFTPADDING", (0, 0), (-1, -1), 1)]))
     story += [it, Spacer(1, 2 * mm)] + _reference_line(ctx, include_copper=False) + [Spacer(1, 2 * mm)]
-    hdr = ["项号\nItem", "产品名称\nProduct", "规格型号\nSpecification  Model", "描述说明\nDescription", "数量\nQty.", "单位\nUnit", "单价\nUnit Price", "总价\nTotal Price"]
+    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
+    hdr = ["项号\nItem", "产品名称\nProduct", "规格型号\nSpecification  Model", "描述说明\nDescription", "数量\nQty.", "单位\nUnit",
+           "含税单价\nTax-incl. Price" if gross_final else "单价\nUnit Price", "含税总价\nTax-incl. Total" if gross_final else "总价\nTotal Price"]
     cols = [11 * mm, 30 * mm, 33 * mm, None, 16 * mm, 12 * mm, 22 * mm, 26 * mm]
     _unit_strs = [money_fmt(ln["unit_price"]) for ln in snap["lines"]]
     _amt_strs = [money_fmt(ln["amount"]) for ln in snap["lines"]]
@@ -333,7 +335,8 @@ def _build_b(ctx, W):
     intro = Table([[ctx.p(ent.get("intro_text") or "感谢您对我公司产品的关注，有关报价如下："), ctx.p(f"币种：{ent.get('currency_label') or '人民币（元）'}", ctx.cell_r)]], colWidths=[W * 0.7, W * 0.3])
     intro.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     story += [intro, Spacer(1, 2 * mm)] + _reference_line(ctx, include_copper=True)
-    hdr = ["序号", "名称", "规格、型号", "数量", "单位", "单价", "总价", "备注"]
+    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
+    hdr = ["序号", "名称", "规格、型号", "数量", "单位", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
     cols = [12 * mm, 30 * mm, None, 15 * mm, 13 * mm, 24 * mm, 27 * mm, 22 * mm]
     _unit_strs = [plain(ln["unit_price"]) for ln in snap["lines"]]
     _amt_strs = [plain(ln["amount"]) for ln in snap["lines"]]
@@ -409,7 +412,8 @@ def _build_c(ctx, W):
     it.setStyle(TableStyle([("SPAN", (2, 1), (3, 1)), ("SPAN", (2, 2), (3, 2)), ("SPAN", (2, 3), (3, 3)), ("SPAN", (2, 4), (3, 4)),
                             ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
     story += [it, Spacer(1, 3 * mm)] + _reference_line(ctx, include_copper=True)
-    hdr = ["序号", "名称", "润滑部位" if snap.get("part_label") is None else snap["part_label"], "单位", "数量", "单价", "总价", "备注"]
+    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
+    hdr = ["序号", "名称", "润滑部位" if snap.get("part_label") is None else snap["part_label"], "单位", "数量", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
     cols = [11 * mm, 32 * mm, None, 12 * mm, 18 * mm, 21 * mm, 23 * mm, 24 * mm]
     _unit_strs = [plain(ln["unit_price"]) for ln in snap["lines"]]
     _amt_strs = [plain(ln["amount"]) for ln in snap["lines"]]
@@ -462,11 +466,16 @@ def _totals_block(ctx, W, label_total, show_upper, upper_left=False, compact_num
     hq = int(snap.get("host_qty") or 1)
     # 先把右列金额字符串集中，用于“动态列宽 + 有限字号缩放”的单行适配（F-1）
     spec = []
+    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     if snap.get("show_tax_breakdown"):
         # 未税单价口径：明细金额为未税额，合计区逐项列出未税合计、税额与含税合计（不让客户误把未税额当成总价）
         spec.append(("未税合计：", fmt(t["set_net"])))
         spec.append(("税额：", fmt(t["set_tax"])))
-        label_total = label_total.rstrip("：") + "（含税）："
+        if not gross_final:
+            label_total = label_total.rstrip("：") + "（含税）："
+    if gross_final:
+        # R02-03：新口径表头/合计明确为含税
+        label_total = "含税" + label_total
     spec.append((label_total, fmt(t["set_gross"])))
     if hq > 1:
         spec.append((f"{hq}{snap.get('host_label') or '台'}总计：", fmt(t["gross"])))

@@ -6,17 +6,17 @@
 - 草稿携带 lock_version，客户端可传 expected_version 做乐观并发防覆盖；
 - 生成 PDF：至多成功一次；失败时整个事务回滚，草稿保持原样，并在独立事务记录 last_error。
 """
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from apps.common.errors import BusinessError
-from apps.common.money import D, line_amounts, totals
+from apps.common.money import D, gross_final_line, line_amounts, totals
 from apps.common.pdfkit import canonical_json, read_private, sha256_bytes, store_private
 
 from .models import Quote, QuoteLine, QuoteRevision
 from .pdf import TEMPLATE_VERSION, render_quote_pdf
 
-SNAPSHOT_SCHEMA = 3
+SNAPSHOT_SCHEMA = 4  # R02-03：最终含税口径（旧 schema 3 快照原样读取，不重算）
 
 
 def compute_totals(lines, host_qty=1):
@@ -49,7 +49,27 @@ def sync_inquiry_status(inquiry):
         inquiry.save(update_fields=["status", "updated_at"])
 
 
+def next_quote_code_for(entity):
+    """R02-03：PREFIX-YYYY-NNNNN（主体独立事务序列；前缀空时回退主体 code）。
+    行锁 + 唯一约束防并发重复编号；允许间断、不复用已取消编号。"""
+    from apps.organizations.models import DocumentSequence
+
+    prefix = (entity.quote_prefix or entity.code or "QT").strip().upper()
+    year = timezone.localdate().year
+    for _ in range(3):
+        try:
+            with transaction.atomic():
+                seq, _created = DocumentSequence.objects.select_for_update().get_or_create(doc_kind="QUOTE", legal_entity_id=entity.id, year=year)
+                seq.value += 1
+                seq.save(update_fields=["value"])
+            return f"{prefix}-{year}-{seq.value:05d}"
+        except IntegrityError:
+            continue
+    raise BusinessError("编号生成冲突，请重试。", code="code_conflict")
+
+
 def next_quote_code():
+    """历史兼容入口（迁移/旧测试）：全局 QT-年-流水。新报价统一走 next_quote_code_for。"""
     year = timezone.localdate().year
     prefix = f"QT-{year}-"
     last = Quote.objects.filter(code__startswith=prefix).order_by("-code").values_list("code", flat=True).first()
@@ -57,7 +77,12 @@ def next_quote_code():
     return f"{prefix}{n:04d}"
 
 
-def recalc_line(line: QuoteLine, price_basis="NET"):
+def recalc_line(line: QuoteLine, price_basis="NET", pricing_policy=None):
+    if pricing_policy == QuoteRevision.PRICING_GROSS_FINAL:
+        # R02-03：最终含税单价（折扣已一次性并入）；旧 discount_rate 字段保持 0，不二次扣除
+        qty = D(line.qty) * D(line.multiplier or 1)
+        line.line_net, line.line_tax, line.line_gross = gross_final_line(qty, line.unit_price, line.tax_rate)
+        return
     qty = D(line.qty) * D(line.multiplier or 1)
     line.line_net, line.line_tax, line.line_gross = line_amounts(qty, line.unit_price, line.tax_rate, line.discount_rate, price_basis=price_basis)
 
@@ -65,7 +90,7 @@ def recalc_line(line: QuoteLine, price_basis="NET"):
 def recalc_revision(rev: QuoteRevision, save=True):
     lines = list(QuoteLine.objects.filter(revision_id=rev.pk).order_by("sort", "id"))
     for ln in lines:
-        recalc_line(ln, rev.price_basis)
+        recalc_line(ln, rev.price_basis, rev.pricing_policy)
         if save:
             ln.save(update_fields=["line_net", "line_tax", "line_gross"])
     t = compute_totals(lines, rev.host_qty)
@@ -107,7 +132,7 @@ def _s(v):
 def build_snapshot(rev: QuoteRevision) -> dict:
     lines = list(QuoteLine.objects.filter(revision_id=rev.pk).order_by("sort", "id"))
     for ln in lines:
-        recalc_line(ln, rev.price_basis)
+        recalc_line(ln, rev.price_basis, rev.pricing_policy)
     return build_snapshot_from(rev, lines)
 
 
@@ -119,17 +144,19 @@ def _qty_text(ln):
 
 
 def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None) -> dict:
-    """冻结快照（schema 3）：PDF 的唯一输入。金额全部为后端 Decimal 结果的字符串；模板只排版。"""
+    """冻结快照（schema 4，R02-03）：PDF 的唯一输入。金额全部为后端 Decimal 结果的字符串；模板只排版。"""
     q = rev.quote
     ent = q.legal_entity
-    gross_basis = rev.price_basis == "GROSS"
+    gross_final = rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL
+    gross_basis = gross_final or rev.price_basis == "GROSS"
     lines = []
     line_objs = list(line_objs)
     for ln in line_objs:
         visible = set(ln.visible_param_keys or [])
         shown = [{"key": p.get("key"), "label": p.get("label"), "value": p.get("value"), "unit": p.get("unit", "")} for p in (ln.params or []) if p.get("key") in visible]
         note = ln.remark or ""
-        if D(ln.discount_rate or 0) > 0:
+        # R02-03：新口径不附加“优惠 X%”与内部原价——折扣是一次性内部改价，对外只见最终含税单价
+        if not gross_final and D(ln.discount_rate or 0) > 0:
             pct = format((D(ln.discount_rate) * 100).normalize(), "f")
             note = "；".join(x for x in [note, f"优惠：{pct}%"] if x)
         lines.append({
@@ -154,12 +181,17 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
         "trial": bool(trial),
         "signoff": signoff,
         "price_basis": rev.price_basis,
+        "pricing_policy": rev.pricing_policy,
         "show_tax_breakdown": (not gross_basis) or bool(ent.show_tax_columns),
         "legal_entity": {k: getattr(ent, k) for k in ["code", "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax", "email", "tax_no", "bank_name", "bank_account",
                                                        "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256"]},
         "recipient": {"id": q.recipient_id, "name": q.recipient.name},
         "recipient_contact": {"name": c.name, "position": c.position, "mobile": c.mobile, "phone": c.phone, "email": c.email} if c else None,
-        "sender": {"name": u.name if u else "", "phone": (u.phone if u else ""), "mobile": (u.phone if u else ""), "email": (u.email if u else "")},
+        # R02-03：对外发件人 = 本版本覆盖值 → 主体默认 → （历史兼容）创建者；与实际操作者审计字段分离
+        "sender": {"name": rev.sender_name or ent.default_sender_name or (u.name if u else ""),
+                   "phone": rev.sender_phone or ent.default_sender_phone or (u.phone if u else ""),
+                   "mobile": rev.sender_phone or ent.default_sender_phone or (u.phone if u else ""),
+                   "email": rev.sender_email or ent.default_sender_email or (u.email if u else "")},
         # R02-02：项目可空——快照保持兼容 shape（模板打印空白，不出现 None/“未关联项目”对外文本）
         "project": {"id": q.project_id, "code": q.project.code if q.project_id else "", "name": q.project.name if q.project_id else ""},
         "title": q.title,
@@ -219,7 +251,7 @@ def generate_revision(rev_id: int, user, trial: bool = False) -> QuoteRevision:
         if signed and trial:
             raise BusinessError("该模板已签收，请直接生成正式 PDF（不再提供试用生成）。", code="already_signed")
         for ln in lines_mem:
-            recalc_line(ln, rev.price_basis)
+            recalc_line(ln, rev.price_basis, rev.pricing_policy)
         t = compute_totals(lines_mem, rev.host_qty)
         rev.total_net, rev.total_tax, rev.total_gross = t["net"], t["tax"], t["gross"]
         is_trial = not signed
@@ -297,6 +329,11 @@ def create_next_revision(quote: Quote, user) -> QuoteRevision:
         host_qty=latest.host_qty if latest else 1,
         host_label=latest.host_label if latest else "",
         price_basis=quote.legal_entity.price_basis,
+        # R02-03：V2 继承上一版发件人（可再改）与定价策略
+        pricing_policy=latest.pricing_policy if latest else QuoteRevision.PRICING_GROSS_FINAL,
+        sender_name=latest.sender_name if latest else "",
+        sender_phone=latest.sender_phone if latest else "",
+        sender_email=latest.sender_email if latest else "",
         created_by=user,
     )
     if latest:

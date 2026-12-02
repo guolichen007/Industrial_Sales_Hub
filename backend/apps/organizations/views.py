@@ -7,7 +7,7 @@ from apps.audit.service import audit
 from apps.common.params import int_param, str_param
 from apps.common.roles import HasCap, can
 
-from .models import Account, AccountCategory, Contact, LegalEntity, normalize_name
+from .models import Account, AccountCategory, BusinessOption, Contact, LegalEntity, normalize_name
 
 
 class LegalEntitySerializer(serializers.ModelSerializer):
@@ -44,6 +44,53 @@ class LegalEntityPublicSerializer(serializers.ModelSerializer):
 
     def get_template_ready(self, obj):
         return obj.current_signoff() is not None
+
+
+class BusinessOptionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = BusinessOption
+        fields = ["id", "kind", "name", "sort", "active", "created_at"]
+        read_only_fields = ["created_at"]
+
+    def validate_kind(self, v):
+        if v not in dict(BusinessOption.KINDS):
+            raise serializers.ValidationError("未知字典类型")
+        return v
+
+    def validate(self, data):
+        # 唯一约束兜底前显式校验（normalize_name 去后缀/空白，与主数据重复检查同口径）
+        kind = data.get("kind", getattr(self.instance, "kind", None))
+        name = data.get("name")
+        if name is not None and kind is not None:
+            qs = BusinessOption.objects.filter(kind=kind, normalized_name=normalize_name(name))
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError({"name": "同名字典项已存在"})
+        return data
+
+
+class BusinessOptionViewSet(viewsets.ModelViewSet):
+    """R02-04/07 统一业务字典（行业/主机类型/供货产品类型）：业务角色可读；LEADER/ASSISTANT 维护
+    （新增/改名/排序/停用）。不提供硬删除——被历史记录引用的选项停用即可，历史快照保持旧名。"""
+
+    serializer_class = BusinessOptionSerializer
+    permission_classes = [HasCap.of("dictionary.write", read_cap="dictionary.read")]
+    http_method_names = ["get", "post", "patch"]
+
+    def get_queryset(self):
+        qs = BusinessOption.objects.all()
+        if (k := self.request.query_params.get("kind")) in dict(BusinessOption.KINDS):
+            qs = qs.filter(kind=k)
+        return qs
+
+    def perform_create(self, s):
+        o = s.save()
+        audit(self.request, "create", "business_option", o.id, f"新增字典项 {o.get_kind_display()}：{o.name}")
+
+    def perform_update(self, s):
+        o = s.save()
+        audit(self.request, "update", "business_option", o.id, f"修改字典项 {o.get_kind_display()}：{o.name}", {"fields": sorted(s.validated_data)})
 
 
 class LegalEntityViewSet(viewsets.ModelViewSet):

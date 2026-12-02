@@ -56,6 +56,37 @@ def totals(lines):
     return round2(net), round2(tax), round2(net + tax)
 
 
+# ============================================================ R02-03 最终含税口径（GROSS_FINAL_V1）
+# 权威公式：U=round2(P*(1-d))（一次性改价工具）；gross_line=round2(q_effective*U)；
+# net_line=round2(gross_line/(1+tax_rate))；tax_line=gross_line-net_line。
+# 先舍入单价、再算行金额；与旧“先乘数量再折扣”不同——旧口径仅用于历史快照读取，不重算。
+
+def apply_discount(final_unit_price, rate):
+    """一次性内部改价：new = round2(final × (1 − rate))。rate∈[0,1)；0 允许；负数/NaN/Infinity/≥1 拒绝。"""
+    p, r = D(final_unit_price), D(rate)
+    for v in (p, r):
+        if not v.is_finite():
+            raise ValueError("数值无效")
+    if r < 0 or r >= 1:
+        raise ValueError("折扣率应在 0～1 之间，例如 0.05 表示优惠 5%")
+    return round2(p * (Decimal(1) - r))
+
+
+def gross_final_line(q_effective, final_unit_price, tax_rate):
+    """最终含税单价 U 已是折后价：行金额按 q×U 计算并倒算未税/税额。"""
+    q_effective, final_unit_price, tax_rate = D(q_effective), D(final_unit_price), D(tax_rate)
+    for v in (q_effective, final_unit_price, tax_rate):
+        if not v.is_finite():
+            raise ValueError("数值无效")
+    if q_effective < 0 or final_unit_price < 0:
+        raise ValueError("数量和单价不能为负数")
+    if not (Decimal(0) <= tax_rate < Decimal(1)):
+        raise ValueError("税率应在 0～1 之间，例如 0.13")
+    gross = round2(q_effective * final_unit_price)
+    net = round2(gross / (Decimal(1) + tax_rate))
+    return net, gross - net, gross
+
+
 _DIGITS = "零壹贰叁肆伍陆柒捌玖"
 _UNITS = ["", "拾", "佰", "仟"]
 _SECTIONS = ["", "万", "亿", "万亿"]

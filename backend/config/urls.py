@@ -26,6 +26,7 @@ router.register("parameter-definitions", prod.ParameterDefinitionViewSet, basena
 router.register("products", prod.ProductViewSet, basename="product")
 router.register("projects", ProjectViewSet, basename="project")
 router.register("stage-defs", StageDefViewSet, basename="stage-def")
+router.register("business-options", org.BusinessOptionViewSet, basename="business-option")
 # R02-01：询价登记已废止。旧 /api/inquiries/* 不注册，统一走 api_not_found（对所有角色 404）。
 # 历史 Inquiry 表/迁移保留只读兼容，不执行 DROP 或历史迁移改写。
 router.register("quotations", quo.QuoteViewSet, basename="quotation")

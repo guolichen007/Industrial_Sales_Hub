@@ -1,67 +1,111 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { dt, get, money, post, qs } from "../api";
 import { QUOTE_STATUS } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, useLoad, useToast } from "../ui";
+import SearchSelect from "../SearchSelect";
+import { QuickAccountForm, QuickContactForm, QuickProjectForm } from "../QuickForms";
 
 function NewQuote({ projectId, onClose }: { projectId?: number; onClose: () => void }) {
   const nav = useNavigate();
   const { fail } = useToast();
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
-  const [projects] = useLoad(() => get<any[]>("/projects/"), []);
-  const [project, setProject] = useState<number | "">(projectId || "");
-  const [detail] = useLoad(() => (project ? get(`/projects/${project}/`) : Promise.resolve(null)), [project]);
-  const [accounts] = useLoad(() => get<any[]>("/accounts/"), []);
   const [entity, setEntity] = useState<number | "">("");
   const [recipient, setRecipient] = useState<number | "">("");
+  const [recipientObj, setRecipientObj] = useState<any>(null);
   const [contact, setContact] = useState<number | "">("");
+  const [contactObj, setContactObj] = useState<any>(null);
+  const [project, setProject] = useState<number | "">(projectId || "");
+  const [projectObj, setProjectObj] = useState<any>(null);
   const [title, setTitle] = useState("");
+  const [quick, setQuick] = useState<null | "account" | "contact" | "project">(null);
+  const [busy, setBusy] = useState(false);
+  const ridRef = useRef("");
+  if (!ridRef.current) ridRef.current = (typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36));
   useEffect(() => {
     if (ents && !entity) setEntity(ents.filter((e) => e.active)[0]?.id || "");
   }, [ents, entity]);
-  const partyIds = new Set((detail?.parties || []).map((p: any) => p.account));
-  const recAcc = (accounts || []).find((a) => a.id === recipient);
+  // 从项目详情“新建报价”进入：回显项目
+  useEffect(() => {
+    if (projectId && !projectObj) get(`/projects/${projectId}/`).then((p) => setProjectObj(p)).catch(() => null);
+  }, [projectId, projectObj]);
   const create = async () => {
+    if (busy) return;
+    setBusy(true);
     try {
-      const q = await post("/quotations/", { project: project || null, legal_entity: entity, recipient, recipient_contact: contact || null, title });
+      const q = await post("/quotations/", { project: project || null, legal_entity: entity, recipient, recipient_contact: contact || null, title, request_id: ridRef.current });
       nav(`/quotes/${q.id}`);
     } catch (e) {
       fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const pickRecipient = (id: number | "", o?: any) => {
+    setRecipient(id);
+    setRecipientObj(id === "" ? null : o || null);
+    if (contact !== "" && contactObj?.account !== id) {
+      // 切换客户：清除不属于该客户的联系人（R02-02）
+      setContact("");
+      setContactObj(null);
     }
   };
   return (
-    <Modal title="新建报价 · 第 1 步：出具公司与接收客户" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!entity || !recipient} onClick={create}>创建并编辑明细 →</button></>}>
+    <Modal wide title="新建报价 · 出具公司与接收客户" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !entity || !recipient} onClick={create}>{busy ? "创建中…" : "创建并编辑明细 →"}</button></>}>
       <div className="steps"><span className="step current">① 主体与客户</span><span className="step">② 产品与参数</span><span className="step">③ 价格与条款</span><span className="step">④ 预览与生成</span></div>
       <Field label="出具公司（决定模板）*">
         <div className="grid cols3">
           {(ents || []).filter((e) => e.active).map((e) => (
             <div key={e.id} className={"choice" + (entity === e.id ? " selected" : "")} onClick={() => setEntity(e.id)} style={{ cursor: "pointer" }}>
-              <h3>{e.short_name}</h3><small>{e.name}<br />模板 {e.template_key}</small>
+              <h3>{e.short_name}</h3><small>{e.name}<br />模板 {e.template_key}{e.template_ready ? "" : "（未签收）"}</small>
             </div>
           ))}
         </div>
       </Field>
       <div className="fieldset" style={{ marginTop: 14 }}>
-        <Field label="所属项目（选填，可无项目报价）" full>
-          <select className="select" value={project} onChange={(e) => (setProject(Number(e.target.value) || ""), setRecipient(""))}>
-            <option value="">（无项目 · 独立报价）</option>
-            {(projects || []).map((p) => <option key={p.id} value={p.id}>{p.code} · {p.name}</option>)}
-          </select>
+        <Field label="接收客户 *" full hint="报价必须明确接收客户；选择不会改变项目归属">
+          <SearchSelect
+            endpoint="/accounts/options/"
+            value={recipient}
+            selected={recipientObj}
+            onChange={pickRecipient}
+            rowLabel={(a) => a.name}
+            placeholder="搜索客户名称（输入即搜）…"
+            onCreateLabel="+ 新增客户"
+            onCreate={() => setQuick("account")}
+          />
         </Field>
-        <Field label="接收客户 *" full hint="报价必须明确接收客户；选择不会改变项目归属。带 ★ 为本项目参与方">
-          <select className="select" value={recipient} onChange={(e) => (setRecipient(Number(e.target.value) || ""), setContact(""))}>
-            <option value="">请选择接收客户</option>
-            {[...(accounts || [])].sort((a, b) => Number(partyIds.has(b.id)) - Number(partyIds.has(a.id))).map((a) => <option key={a.id} value={a.id}>{partyIds.has(a.id) ? "★ " : ""}{a.name}</option>)}
-          </select>
+        <Field label="联系人（选填）" full hint={recipient ? "仅列出当前客户名下的联系人" : "先选择接收客户"}>
+          <SearchSelect
+            endpoint="/contacts/options/"
+            params={recipient ? { account: String(recipient) } : undefined}
+            value={contact}
+            selected={contactObj}
+            onChange={(id, o) => (setContact(id), setContactObj(id === "" ? null : o || null))}
+            rowLabel={(c) => `${c.name}${c.position ? ` · ${c.position}` : ""}`}
+            placeholder="搜索联系人…"
+            disabled={!recipient}
+            onCreateLabel="+ 新增联系人"
+            onCreate={() => setQuick("contact")}
+          />
         </Field>
-        <Field label="联系人">
-          <select className="select" value={contact} onChange={(e) => setContact(Number(e.target.value) || "")}>
-            <option value="">（不指定）</option>
-            {(recAcc?.contacts || []).map((c: any) => <option key={c.id} value={c.id}>{c.name} {c.position}</option>)}
-          </select>
+        <Field label="所属项目（选填，可无项目报价）" full hint="没有项目名称也可以报价，正式 PDF 的项目栏留空">
+          <SearchSelect
+            endpoint="/projects/options/"
+            value={project}
+            selected={projectObj}
+            onChange={(id, o) => (setProject(id), setProjectObj(id === "" ? null : o || null))}
+            rowLabel={(p) => `${p.code} · ${p.name}`}
+            placeholder="搜索项目编号/名称…"
+            onCreateLabel="+ 新增项目"
+            onCreate={() => setQuick("project")}
+          />
         </Field>
         <Field label="报价标题（选填）"><input className="input" value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
       </div>
+      {quick === "account" && <QuickAccountForm onSaved={(o) => (setRecipient(o.id), setRecipientObj(o), setContact(""), setContactObj(null))} onClose={() => setQuick(null)} />}
+      {quick === "contact" && recipient ? <QuickContactForm account={recipient} accountName={recipientObj?.name} onSaved={(o) => (setContact(o.id), setContactObj(o))} onClose={() => setQuick(null)} /> : null}
+      {quick === "project" && <QuickProjectForm onSaved={(o) => (setProject(o.id), setProjectObj(o))} onClose={() => setQuick(null)} />}
     </Modal>
   );
 }

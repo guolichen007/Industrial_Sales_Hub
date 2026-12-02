@@ -6,6 +6,41 @@ from django.db import models
 PARTY_KINDS = ["主机厂", "业主", "投资方", "总包单位", "设计院", "代理商", "贸易商", "其他"]
 
 
+class BusinessOption(models.Model):
+    """R02-04/07：统一业务字典（行业 INDUSTRY / 主机类型 MACHINE_TYPE / 供货产品类型 SUPPLY_TYPE）。
+    一处维护：新增/改名/排序/停用；已被历史记录引用的选项不提供硬删除（无 delete 端点，历史快照按旧名保存）。"""
+
+    KINDS = [("INDUSTRY", "行业"), ("MACHINE_TYPE", "主机类型"), ("SUPPLY_TYPE", "供货产品类型")]
+
+    kind = models.CharField(max_length=20, choices=KINDS, db_index=True)
+    name = models.CharField(max_length=60)
+    normalized_name = models.CharField(max_length=60, db_index=True, editable=False)
+    sort = models.IntegerField(default=0)
+    active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["kind", "sort", "id"]
+        constraints = [models.UniqueConstraint(fields=["kind", "normalized_name"], name="uniq_bizopt_kind_name")]
+
+    def save(self, *a, **kw):
+        self.normalized_name = normalize_name(self.name)
+        super().save(*a, **kw)
+
+
+class DocumentSequence(models.Model):
+    """R02-03：单据编号事务序列（doc_kind + 主体 + 年度 唯一）。行锁 + 唯一约束防并发重复编号；
+    允许间断、不复用已取消编号；前缀修改只对未来单据生效。"""
+
+    doc_kind = models.CharField(max_length=20)
+    legal_entity = models.ForeignKey("LegalEntity", on_delete=models.PROTECT, related_name="doc_sequences")
+    year = models.PositiveIntegerField()
+    value = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["doc_kind", "legal_entity", "year"], name="uniq_docseq_kind_entity_year")]
+
+
 def normalize_name(name: str) -> str:
     """名称标准化：去空白、全半角括号统一、去常见后缀，用于重复提示。"""
     s = (name or "").strip().lower()
@@ -47,6 +82,11 @@ class LegalEntity(models.Model):
     bank_account = models.CharField("账号", max_length=60, blank=True)
     default_terms = models.TextField("默认商务条款", blank=True)
     footer_note = models.CharField("页脚说明", max_length=200, blank=True)
+    # R02-03：主体独立报价编号前缀与默认发件人（真实值由业务人员配置；历史主体前缀可为空，回退使用 code）
+    quote_prefix = models.CharField("报价编号前缀", max_length=10, blank=True, null=True, unique=True)
+    default_sender_name = models.CharField("默认发件人姓名", max_length=50, blank=True)
+    default_sender_phone = models.CharField("默认发件人电话", max_length=60, blank=True)
+    default_sender_email = models.CharField("默认发件人邮箱", max_length=100, blank=True)
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -56,7 +96,8 @@ class LegalEntity(models.Model):
         return self.short_name
 
     # 签收绑定的配置：这些字段任一变化，原签收自动失效，需负责人重新签收
-    SIGNOFF_FIELDS = ("template_key", "price_basis", "show_tax_columns", "name", "name_en", "quote_title", "logo_sha256")
+    SIGNOFF_FIELDS = ("template_key", "price_basis", "show_tax_columns", "name", "name_en", "quote_title", "logo_sha256",
+                      "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email")  # R02-03：编号前缀与发件人属于模板要素
 
     def signoff_config_sha256(self):
         import hashlib
