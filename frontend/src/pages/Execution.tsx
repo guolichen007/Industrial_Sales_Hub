@@ -204,10 +204,12 @@ function PayModal({ order, onClose, onSaved }: { order: any; onClose: () => void
   const { notify, fail } = useToast();
   const f = useForm<any>({ kind: "ADVANCE", amount: "", received_on: todayBusinessDate(), receipt_ref: "", note_private: "", over_reason: "", retention_plan: "" });
   const [busy, setBusy] = useState(false);
+  // P4.1：request_id 在弹窗生命周期内保持稳定——网络重试复用同一标识，服务端幂等去重
+  const [rid] = useState(() => `pay-${order.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
   const save = async () => {
     setBusy(true);
     try {
-      await post(`/orders/${order.id}/payments/`, { ...f.v, retention_plan: f.v.kind === "RETENTION_RECEIPT" ? f.v.retention_plan || null : null, request_id: `pay-${order.id}-${Date.now()}` });
+      await post(`/orders/${order.id}/payments/`, { ...f.v, retention_plan: f.v.kind === "RETENTION_RECEIPT" ? f.v.retention_plan || null : null, request_id: rid });
       notify("回款已登记（金额由后端权威计算）");
       onSaved();
     } catch (e) {
@@ -220,10 +222,10 @@ function PayModal({ order, onClose, onSaved }: { order: any; onClose: () => void
   return (
     <Modal title={`登记回款 · ${order.internal_code || order.order_ref || "合同"}`} onClose={onClose}
       foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.amount} onClick={save}>登记</button></>}>
-      <div className="notice" style={{ marginBottom: 12 }}>发票与回款分开统计：开具发票不等于实际到账。质保金到账需选择对应质保金计划并计入总实收。</div>
+      <div className="notice" style={{ marginBottom: 12 }}>发票与回款分开统计：开具发票不等于实际到账。质保金到账需选择对应质保金计划并计入总实收；退款将冲减实收，且不得超过可退款余额。</div>
       <div className="fieldset">
         <Field label="类型 *"><select className="select" {...f.bind("kind")}>
-          <option value="ADVANCE">预付款</option><option value="RECEIPT">其他回款</option><option value="RETENTION_RECEIPT">质保金到账</option>
+          <option value="ADVANCE">预付款</option><option value="RECEIPT">其他回款</option><option value="RETENTION_RECEIPT">质保金到账</option><option value="REFUND">退款</option>
         </select></Field>
         {f.v.kind === "RETENTION_RECEIPT" && (
           <Field label="质保金计划 *" err={f.errs.retention_plan}>
@@ -247,10 +249,12 @@ function InvoiceModal({ order, onClose, onSaved }: { order: any; onClose: () => 
   const { notify, fail } = useToast();
   const f = useForm({ kind: "VAT", invoice_number: "", issued_on: todayBusinessDate(), gross_amount: "", note_private: "" });
   const [busy, setBusy] = useState(false);
+  // P4.1：request_id 弹窗内稳定，重试复用同一标识
+  const [rid] = useState(() => `inv-${order.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
   const save = async () => {
     setBusy(true);
     try {
-      await post(`/orders/${order.id}/invoices/`, { ...f.v, request_id: `inv-${order.id}-${Date.now()}` });
+      await post(`/orders/${order.id}/invoices/`, { ...f.v, request_id: rid });
       notify("开票已登记（与回款分开统计）");
       onSaved();
     } catch (e) {
@@ -278,6 +282,8 @@ function RetentionModal({ order, onClose, onSaved }: { order: any; onClose: () =
   const { notify, fail } = useToast();
   const f = useForm({ mode: "ratio", ratio: "0.10", amount: "", due_on: "", diff_note: "" });
   const [busy, setBusy] = useState(false);
+  // P4.1：request_id 弹窗内稳定，重试复用同一标识
+  const [rid] = useState(() => `ret-${order.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
   const save = async () => {
     setBusy(true);
     try {
@@ -286,7 +292,7 @@ function RetentionModal({ order, onClose, onSaved }: { order: any; onClose: () =
         ratio: f.v.mode === "ratio" ? f.v.ratio : "0",
         amount: f.v.mode === "manual" ? f.v.amount : undefined,
         due_on: f.v.due_on || null, diff_note: f.v.diff_note,
-        request_id: `ret-${order.id}-${Date.now()}`,
+        request_id: rid,
       });
       notify("质保金计划已设置（调整会生成新版本并保留历史）");
       onSaved();
@@ -365,7 +371,7 @@ function FinancePanel() {
         {tab === "payments" && <input className="input" placeholder="搜索合同编号/客户/项目" value={q} onChange={(e) => setQ(e.target.value)} />}
         {tab === "retention" && (
           <select className="select" value={due} onChange={(e) => setDue(e.target.value)}>
-            <option value="all">全部</option><option value="overdue">已逾期/今日</option><option value="7d">7天内</option><option value="30d">30天内</option>
+            <option value="all">全部</option><option value="overdue">已逾期</option><option value="today">今日到期</option><option value="7d">7天内</option><option value="30d">30天内</option>
           </select>
         )}
       </div>
@@ -399,8 +405,9 @@ function FinancePanel() {
       {tab === "retention" && (
         <div className="tablewrap">
           {dueData && (
-            <div className="grid cols3" style={{ marginBottom: 10 }}>
-              <div className="card kpi"><div className="orb" /><div className="label">已逾期/今日到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets.overdue.count} 项 {money(dueData.buckets.overdue.amount)}</div></div>
+            <div className="grid cols4" style={{ marginBottom: 10 }}>
+              <div className="card kpi"><div className="orb" /><div className="label">已逾期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets.overdue.count} 项 {money(dueData.buckets.overdue.amount)}</div></div>
+              <div className="card kpi"><div className="orb" /><div className="label">今日到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets.today.count} 项 {money(dueData.buckets.today.amount)}</div></div>
               <div className="card kpi"><div className="orb" /><div className="label">7天内到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets["7d"].count} 项 {money(dueData.buckets["7d"].amount)}</div></div>
               <div className="card kpi"><div className="orb" /><div className="label">30天内到期</div><div className="value" style={{ fontSize: 18 }}>{dueData.buckets["30d"].count} 项 {money(dueData.buckets["30d"].amount)}</div></div>
             </div>
@@ -413,7 +420,7 @@ function FinancePanel() {
                   <td><b>{r.internal_code}</b></td>
                   <td className="micro">{r.customer_name}<div>{r.project_name}</div></td>
                   <td>{r.due_on ? dt(r.due_on) : <span className="micro" style={{ color: "#b55c5c" }}>待补齐</span>}</td>
-                  <td><span className={`chip ${r.due_status === "overdue" ? "warn" : ""}`}>{dueLabel[r.due_status] || r.due_status}</span></td>
+                  <td><span className={`chip ${(r.due_status === "overdue" || r.due_status === "today") ? "warn" : ""}`}>{dueLabel[r.due_status] || r.due_status}</span></td>
                   <td className="right num">{money(r.amount)}</td>
                   <td className="right num">{money(r.received)}</td>
                   <td className="right num">{money(r.unreceived)}</td>

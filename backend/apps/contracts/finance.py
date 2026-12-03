@@ -14,6 +14,7 @@
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 
 from apps.common.errors import BusinessError
@@ -132,54 +133,78 @@ def _assert_active_confirmed(order):
         raise BusinessError("仅已确认的合同/订单可记录真实资金账目", code="order_not_confirmed", http_status=409)
 
 
+def _lock_order(order):
+    """P4.1：统一订单行锁——同一合同的资金/计划写操作串行化（先锁订单再动明细，
+    防止并发超收、重复版本与状态穿透）。"""
+    return OrderConfirmation.objects.select_for_update().get(pk=order.pk)
+
+
+def _check_kind(kind, choices, what):
+    """P4.1：类型白名单——未在模型 choices 中的类型一律拒绝，防止脏数据进入统计口径。"""
+    valid = {k for k, _ in choices}
+    if kind not in valid:
+        raise BusinessError(f"{what}仅支持：{'/'.join(sorted(valid))}", code="bad_kind", http_status=400)
+
+
 def record_payment(order, user, data: dict) -> PaymentEntry:
-    """登记回款（预付款/其他回款/质保金到账）。金额 Decimal 正数；未来到账日拒绝；
-    同订单有效凭据号唯一；质保金到账必须引用计划；超收需明确例外说明。"""
+    """登记回款（预付款/其他回款/质保金到账/退款）。金额 Decimal 正数；类型白名单；未来到账日拒绝；
+    同订单有效凭据号唯一；质保金到账必须引用计划且不超计划；退款不得超过实际可退款余额；
+    非退款超收需明确例外说明。所有资金写在同一合同的订单行锁内串行执行。"""
     _assert_active_confirmed(order)
     kind = data["kind"]
+    _check_kind(kind, PaymentEntry.KINDS, "回款类型")
     amount = D(data["amount"])
     if amount <= 0:
         raise BusinessError("回款金额必须大于 0", code="bad_amount", http_status=400)
     if data["received_on"] > biz_date():
         raise BusinessError("实际到账日期不能是未来日期", code="future_date", http_status=400)
-    plan = None
-    if kind == "RETENTION_RECEIPT":
-        pid = data.get("retention_plan")
-        if not pid:
-            raise BusinessError("质保金到账必须选择对应的质保金计划", code="plan_required", http_status=400)
-        plan = order.retention_plans.filter(pk=pid, status="ACTIVE").first()
-        if not plan:
-            raise BusinessError("质保金计划不存在或已失效", code="bad_plan", http_status=400)
-        if plan_received(plan) + amount > D(plan.amount):
-            raise BusinessError(f"该计划质保金已收 {plan_received(plan)}，本次到账后超过计划金额 {plan.amount}", code="retention_exceeded", http_status=409)
-    else:
-        if plan is not None:
-            raise BusinessError("仅质保金到账可关联质保金计划", code="bad_plan", http_status=400)
-    # 超收检查（应收存在时）
-    if order.contract_amount is not None:
-        _, _m = _payment_sums(order)
-        received_now = _payment_sums(order)[0] - _m
-        if received_now + amount > D(order.contract_amount):
-            if not (data.get("over_reason") or "").strip():
-                raise BusinessError(f"本次回款将超过合同应收（已实收 {received_now}，应收 {order.contract_amount}）。确属例外请填写超收说明。", code="over_received", http_status=409)
-    from .models import normalize_order_ref
+    with transaction.atomic():
+        locked = _lock_order(order)
+        if kind == "REFUND":
+            # P4.1：退款正确减少实收，且不得超过实际可退款余额（有效收款合计 − 已退款合计）
+            plus, minus = _payment_sums(locked)
+            refundable = plus - minus
+            if amount > refundable:
+                raise BusinessError(
+                    f"退款金额 {amount} 超过实际可退款余额 {refundable}（可退款余额 = 有效收款合计 − 已退款合计）。",
+                    code="refund_exceeded", http_status=409)
+        plan = None
+        if kind == "RETENTION_RECEIPT":
+            pid = data.get("retention_plan")
+            if not pid:
+                raise BusinessError("质保金到账必须选择对应的质保金计划", code="plan_required", http_status=400)
+            plan = locked.retention_plans.filter(pk=pid, status="ACTIVE").first()
+            if not plan:
+                raise BusinessError("质保金计划不存在或已失效", code="bad_plan", http_status=400)
+            if plan_received(plan) + amount > D(plan.amount):
+                raise BusinessError(f"该计划质保金已收 {plan_received(plan)}，本次到账后超过计划金额 {plan.amount}", code="retention_exceeded", http_status=409)
+        if kind != "REFUND" and locked.contract_amount is not None:
+            # 超收检查（应收存在时；退款是减少实收，不适用超收口径）
+            plus, minus = _payment_sums(locked)
+            received_now = plus - minus
+            if received_now + amount > D(locked.contract_amount):
+                if not (data.get("over_reason") or "").strip():
+                    raise BusinessError(f"本次回款将超过合同应收（已实收 {received_now}，应收 {locked.contract_amount}）。确属例外请填写超收说明。", code="over_received", http_status=409)
+        from .models import normalize_order_ref
 
-    if (data.get("receipt_ref") or "").strip() and order.payments.filter(receipt_ref_norm=normalize_order_ref(data["receipt_ref"]), void=False, is_reversal=False).exists():
-        raise BusinessError(f"凭据号 {data['receipt_ref']} 在该合同下已登记，禁止重复。", code="duplicate_receipt_ref", http_status=409)
-    entry = PaymentEntry.objects.create(
-        order=order, kind=kind, amount=amount, received_on=data["received_on"], receipt_ref=(data.get("receipt_ref") or "").strip(),
-        note_private=data.get("note_private") or "", over_reason=(data.get("over_reason") or "").strip(),
-        idempotency_key=data.get("idempotency_key"), retention_plan=plan, created_by=user,
-    )
-    if plan is not None and plan_received(plan) >= D(plan.amount):
-        plan.status = "CLOSED"
-        plan.save(update_fields=["status"])
-    return entry
+        if (data.get("receipt_ref") or "").strip() and locked.payments.filter(receipt_ref_norm=normalize_order_ref(data["receipt_ref"]), void=False, is_reversal=False).exists():
+            raise BusinessError(f"凭据号 {data['receipt_ref']} 在该合同下已登记，禁止重复。", code="duplicate_receipt_ref", http_status=409)
+        entry = PaymentEntry.objects.create(
+            order=locked, kind=kind, amount=amount, received_on=data["received_on"], receipt_ref=(data.get("receipt_ref") or "").strip(),
+            note_private=data.get("note_private") or "", over_reason=(data.get("over_reason") or "").strip(),
+            idempotency_key=data.get("idempotency_key"), retention_plan=plan, created_by=user,
+        )
+        if plan is not None and plan_received(plan) >= D(plan.amount):
+            plan.status = "CLOSED"
+            plan.save(update_fields=["status"])
+        return entry
 
 
 def record_invoice(order, user, data: dict) -> InvoiceEntry:
-    """登记开票（与回款严格分开）。未来开票日拒绝；同订单有效票号唯一。"""
+    """登记开票（与回款严格分开）。票据类型白名单；未来开票日拒绝；同订单有效票号唯一。"""
     _assert_active_confirmed(order)
+    kind = data.get("kind") or "VAT"
+    _check_kind(kind, InvoiceEntry.KINDS, "票据类型")
     gross = D(data["gross_amount"])
     if gross <= 0:
         raise BusinessError("开票金额必须大于 0", code="bad_amount", http_status=400)
@@ -187,18 +212,22 @@ def record_invoice(order, user, data: dict) -> InvoiceEntry:
         raise BusinessError("开票日期不能是未来日期", code="future_date", http_status=400)
     from .models import normalize_order_ref
 
-    if (data.get("invoice_number") or "").strip() and order.invoices.filter(invoice_number_norm=normalize_order_ref(data["invoice_number"]), void=False, is_reversal=False).exists():
-        raise BusinessError(f"发票/票据号 {data['invoice_number']} 在该合同下已登记，禁止重复。", code="duplicate_invoice_number", http_status=409)
-    return InvoiceEntry.objects.create(
-        order=order, kind=data.get("kind") or "VAT", invoice_number=(data.get("invoice_number") or "").strip(),
-        issued_on=data["issued_on"], gross_amount=gross, note_private=data.get("note_private") or "",
-        idempotency_key=data.get("idempotency_key"), created_by=user,
-    )
+    with transaction.atomic():
+        locked = _lock_order(order)
+        if (data.get("invoice_number") or "").strip() and locked.invoices.filter(invoice_number_norm=normalize_order_ref(data["invoice_number"]), void=False, is_reversal=False).exists():
+            raise BusinessError(f"发票/票据号 {data['invoice_number']} 在该合同下已登记，禁止重复。", code="duplicate_invoice_number", http_status=409)
+        return InvoiceEntry.objects.create(
+            order=locked, kind=kind, invoice_number=(data.get("invoice_number") or "").strip(),
+            issued_on=data["issued_on"], gross_amount=gross, note_private=data.get("note_private") or "",
+            idempotency_key=data.get("idempotency_key"), created_by=user,
+        )
 
 
 def set_retention_plan(order, user, data: dict) -> RetentionPlan:
-    """设置/调整质保金计划：默认一合同一计划（replace=true 替代旧计划，保留历史）；
-    多到期段可用 replace=false 追加，但生效计划合计≤应收基数。比例/金额切换明确计算基数。"""
+    """设置/调整质保金计划：默认一合同一计划（replace=true 替代全部生效计划，保留历史）；
+    多到期段可用 replace=false 追加，但生效计划合计≤应收基数。比例/金额切换明确计算基数。
+    P4.1：版本号 = 该合同历史最大版本 + 1（数据库唯一约束兜底）；计划写在同一订单行锁内；
+    已收质保金的计划不得被直接替代（已收金额不得静默丢失）。"""
     _assert_active_confirmed(order)
     if order.contract_amount is None:
         raise BusinessError("合同金额待补充：不能设置质保金计划（不擅自视作 0）", code="no_basis", http_status=400)
@@ -217,58 +246,78 @@ def set_retention_plan(order, user, data: dict) -> RetentionPlan:
         amount = round2(basis * ratio)
     due_on = data.get("due_on")
     replace = bool(data.get("replace", True))
-    actives = list(order.retention_plans.filter(status="ACTIVE").order_by("-id"))
-    others = sum((D(p.amount) for p in actives if not replace), D("0"))
-    if others + amount > basis:
-        raise BusinessError(f"质保金计划合计（{others + amount}）超过合同应收 {basis}", code="retention_sum_exceeded", http_status=409)
     with transaction.atomic():
-        prev = actives[0] if actives else None
+        locked = _lock_order(order)
+        actives = list(locked.retention_plans.filter(status="ACTIVE").order_by("-id"))
+        others = sum((D(p.amount) for p in actives if not replace), D("0"))
+        if others + amount > basis:
+            raise BusinessError(f"质保金计划合计（{others + amount}）超过合同应收 {basis}", code="retention_sum_exceeded", http_status=409)
+        if replace:
+            # P4.1：部分收款的计划不得被静默替代——已收金额必须先明确处理（冲销对应到账或完成结清）
+            received = {p.id: plan_received(p) for p in actives}
+            hit = [p for p in actives if received[p.id] > 0]
+            if hit:
+                raise BusinessError(
+                    f"计划 V{hit[0].version} 已收质保金 {received[hit[0].id]}：不能直接替代。"
+                    "请先冲销对应的质保金到账记录或完成结清后再调整，避免已收金额丢失。",
+                    code="retention_received_exists", http_status=409)
+        # P4.1：版本号取该合同历史最大版本 + 1（含已替代/已收清计划；无生效计划时也不回退到 1）
+        max_v = locked.retention_plans.aggregate(m=Max("version"))["m"] or 0
         plan = RetentionPlan.objects.create(
-            order=order, ratio=(data.get("ratio", "0") if not manual else "0"), basis_gross=basis, amount=amount,
+            order=locked, ratio=(data.get("ratio", "0") if not manual else "0"), basis_gross=basis, amount=amount,
             manual_amount=manual, diff_note=(data.get("diff_note") or "").strip(), due_on=due_on,
-            version=(prev.version + 1 if prev else 1), created_by=user,
+            version=max_v + 1, created_by=user,
         )
-        if replace and prev:
-            prev.status = "SUPERSEDED"
-            prev.superseded_by = plan
-            prev.save(update_fields=["status", "superseded_by"])
-        # 已收清自动关闭（收到全部质保金）
-        if plan_received(plan) >= amount:
-            plan.status = "CLOSED"
-            plan.save(update_fields=["status"])
+        if replace:
+            for p in actives:
+                p.status = "SUPERSEDED"
+                p.superseded_by = plan
+                p.save(update_fields=["status", "superseded_by"])
         return plan
 
 
 def reverse_entry(kind: str, entry_id: int, user, reason: str):
     """受控冲销/冲红：void 原记录 + 追加反向凭证（is_reversal）与原由，不物理删除。
-    反向凭证本身不可再冲销（撤销冲销=新登记一笔正向记录并说明）。"""
+    反向凭证本身不可再冲销（撤销冲销=新登记一笔正向记录并说明）。
+    P4.1：冲销质保金到账后重新计算计划状态（已收清计划回退生效并重新计未收）；
+    先锁订单再锁明细，与登记侧锁序一致。"""
     if not (reason or "").strip():
         raise BusinessError("冲销/冲红必须填写原因", code="reason_required", http_status=400)
     if kind == "payments":
-        entry = PaymentEntry.objects.select_for_update().select_related("order").get(pk=entry_id)
+        entry = PaymentEntry.objects.select_related("order").get(pk=entry_id)
         _assert_active_confirmed(entry.order)
-        if entry.void:
-            raise BusinessError("该回款已冲销", code="already_void", http_status=409)
-        if entry.is_reversal:
-            raise BusinessError("反向凭证不可再次冲销；如需撤销冲销请新登记一笔正向回款并说明。", code="reversal_locked", http_status=409)
-        if entry.kind == "REFUND":
-            raise BusinessError("退款记录不可再次冲销；如需更正请新登记回款并说明。", code="refund_locked", http_status=409)
         with transaction.atomic():
+            _lock_order(entry.order)
+            entry = PaymentEntry.objects.select_for_update().get(pk=entry_id)
+            if entry.void:
+                raise BusinessError("该回款已冲销", code="already_void", http_status=409)
+            if entry.is_reversal:
+                raise BusinessError("反向凭证不可再次冲销；如需撤销冲销请新登记一笔正向回款并说明。", code="reversal_locked", http_status=409)
+            if entry.kind == "REFUND":
+                raise BusinessError("退款记录不可再次冲销；如需更正请新登记回款并说明。", code="refund_locked", http_status=409)
             entry.void = True
             entry.reverse_reason = reason[:300]
             entry.save(update_fields=["void", "reverse_reason"])
             PaymentEntry.objects.create(order=entry.order, kind=entry.kind, amount=entry.amount, currency=entry.currency,
                                         received_on=entry.received_on, receipt_ref="", note_private=(entry.note_private or ""),
                                         is_reversal=True, reversal_of=entry, reverse_reason=reason[:300], created_by=user)
+            # P4.1：冲销质保金到账后重算计划状态（收清 → 生效，未收重新可见）
+            if entry.retention_plan_id:
+                plan = entry.retention_plan
+                if plan.status == "CLOSED" and plan_received(plan) < D(plan.amount):
+                    plan.status = "ACTIVE"
+                    plan.save(update_fields=["status"])
         return entry
     if kind == "invoices":
-        entry = InvoiceEntry.objects.select_for_update().select_related("order").get(pk=entry_id)
+        entry = InvoiceEntry.objects.select_related("order").get(pk=entry_id)
         _assert_active_confirmed(entry.order)
-        if entry.void:
-            raise BusinessError("该开票已冲红", code="already_void", http_status=409)
-        if entry.is_reversal:
-            raise BusinessError("红字票据不可再次冲红；如需更正请新登记开票并说明。", code="reversal_locked", http_status=409)
         with transaction.atomic():
+            _lock_order(entry.order)
+            entry = InvoiceEntry.objects.select_for_update().get(pk=entry_id)
+            if entry.void:
+                raise BusinessError("该开票已冲红", code="already_void", http_status=409)
+            if entry.is_reversal:
+                raise BusinessError("红字票据不可再次冲红；如需更正请新登记开票并说明。", code="reversal_locked", http_status=409)
             entry.void = True
             entry.reverse_reason = reason[:300]
             entry.save(update_fields=["void", "reverse_reason"])

@@ -1,21 +1,25 @@
-# ISH-CLOUD-R01 单机云部署（Docker Compose）：nginx(127.0.0.1:443/80 发布) → api(gunicorn 2 workers，仅内部网络) → db（仅内部网络）。
-# 用 docker compose -p ish-qa -f infra/cloud/compose.cloud.yml 调用；控制入口 ish-cloud-ctl qa <命令>。
+# ISH-CLOUD 单机云部署（Docker Compose）：nginx(80/443 发布) → api(gunicorn 2 workers，仅内部网络) → db（仅内部网络）。
+# 用 ish-cloud-ctl <实例> <命令> 调用（ctl 导出下列实例变量后执行 docker compose -p ish-<实例> -f infra/cloud/compose.cloud.yml）。
+# R02-P5：多实例参数化（不再硬编码 qa 路径/镜像名/env_file/子网），变量由 ctl 从 /etc/ish/<实例>/instance.env 导出：
+#   ISH_INSTANCE      实例名（目录 /etc/ish/<实例>、/srv/ish/<实例>，镜像 ish-<实例>/api，卷 ish-<实例>_pgdata/_appdata）
+#   ISH_SUBNET        实例内部网段（每实例独立；默认 172.28.0.0/24 —— qa 实例沿用）
+#   ISH_ACME_WEBROOT  ACME HTTP-01 webroot（与 certbot renewal 配置一致；同域名多实例共享同一 webroot）
 # 与冻结基线 infra/compose.yml 的差异（C01–C07）：
 #   C01 ISH_MODE=CLOUD + 后端严格校验（精确域名/CSRF https/受信代理）
-#   C02 初始化账户（postgres 超级用户，密码仅存宿主 root 0600 的 db-admin.env）与应用账户 ish_qa_app（NOSUPERUSER/CREATEDB）分离；
+#   C02 初始化账户（postgres 超级用户，密码仅存宿主 root 0600 的 db-admin.env）与应用账户 ish_<实例标识>_app（NOSUPERUSER/CREATEDB）分离；
 #       initdb SQL 只首次初始化执行，改密码不会重建已有库
-#   C03 备份/恢复复用 manage.py ish_backup / ish_restore / ish_verify_backup（format 2），备份落宿主 /srv/ish/qa/backups
+#   C03 备份/恢复复用 manage.py ish_backup / ish_restore / ish_verify_backup（format 2），备份落宿主 /srv/ish/<实例>/backups
 #   C04 依赖 requirements.lock --require-hashes；pg 客户端 16 与 db 镜像同版本
 #   C05 PDF 使用仓库内置字体（不装系统字体）
-#   C06 精确域名站点 + 未知 Host 拒绝 + X-Forwarded-*/X-Real-IP 覆盖写入，应用只信任内部网段 172.28.0.0/24
-#   C07 命名持久卷 + /backups 绑定 + 日志限额（json-file max-size）+ 迁移/维护入口经 ish-cloud-ctl
+#   C06 精确域名站点 + 未知 Host 拒绝 + X-Forwarded-*/X-Real-IP 覆盖写入，应用只信任本实例内部网段
+#   C07 命名持久卷（数据库 pgdata、私有文件 appdata 各自独立）+ /backups 宿主绑定 + 日志限额 + 迁移/维护入口经 ish-cloud-ctl
 
 services:
   db:
     image: postgres:16
     restart: unless-stopped
     env_file:
-      - /etc/ish/qa/db-admin.env          # POSTGRES_PASSWORD（初始化账户口令；宿主 root 0600，不进 app.env、不进 Git）
+      - /etc/ish/${ISH_INSTANCE:?ISH_INSTANCE 未设置（请经 ish-cloud-ctl 调用）}/db-admin.env   # POSTGRES_PASSWORD（宿主 root 0600，不进 Git）
     environment:
       POSTGRES_USER: postgres
     command:
@@ -40,7 +44,7 @@ services:
       - password_encryption=scram-sha-256
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - /srv/ish/qa/db-init:/docker-entrypoint-initdb.d:ro   # 01-app-role.sql（部署时生成：应用角色+数据库，仅首次生效）
+      - /srv/ish/${ISH_INSTANCE}/db-init:/docker-entrypoint-initdb.d:ro   # 01-app-role.sql（部署时生成：应用角色+数据库，仅首次生效）
     networks: [internal]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
@@ -52,20 +56,20 @@ services:
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
 
   api:
-    image: ish-qa/api:current
+    image: ish-${ISH_INSTANCE}/api:current
     build:
       context: ../..
       dockerfile: infra/cloud/Dockerfile.backend
     restart: unless-stopped
     env_file:
-      - /etc/ish/qa/app.env                # ISH_MODE=CLOUD、DATABASE_URL(postgres://ish_qa_app:...@db:5432/ish_qa)、精确域名等
+      - /etc/ish/${ISH_INSTANCE}/app.env   # ISH_MODE=CLOUD、DATABASE_URL(postgres://ish_<实例标识>_app:...@db:5432/ish_<实例标识>)、精确域名等
     environment:
       DATA_DIR: /data
       ISH_BACKUP_DIR: /backups
-      ISH_TRUSTED_PROXY_IPS: 172.28.0.0/24  # 只有内部网络中的 nginx 是受信代理
+      ISH_TRUSTED_PROXY_IPS: ${ISH_SUBNET:-172.28.0.0/24}  # 只有本实例内部网络中的 nginx 是受信代理
     volumes:
       - appdata:/data
-      - /srv/ish/qa/backups:/backups
+      - /srv/ish/${ISH_INSTANCE}/backups:/backups
     depends_on:
       db: { condition: service_healthy }
     networks: [internal]
@@ -77,15 +81,16 @@ services:
     image: nginx:1.27-alpine
     restart: unless-stopped
     ports:
-      # 公网模式（OWNER 批准 2026-12-01）：80 仅服务 ACME webroot + 跳转；443 正式证书 + ish-allow.conf 严格来源限制保护 QA
+      # 公网模式（OWNER 批准）：80 仅服务 ACME webroot + 跳转；443 正式证书 + ish-allow.conf 来源白名单保护验收实例。
+      # 同一主机同时只有一个实例持有 80/443（ish-cloud-ctl <实例> cutover 受控切换，失败自动切回）。
       - "80:80"
       - "443:443"
     volumes:
-      - /etc/ish/qa/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - /etc/ish/qa/ish-allow.conf:/etc/nginx/ish-allow.conf:ro
-      - /etc/ish/qa/tls/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
-      - /etc/ish/qa/tls/privkey.pem:/etc/nginx/certs/privkey.pem:ro
-      - /srv/ish/qa/webroot:/var/www/letsencrypt:ro
+      - /etc/ish/${ISH_INSTANCE}/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - /etc/ish/${ISH_INSTANCE}/ish-allow.conf:/etc/nginx/ish-allow.conf:ro
+      - /etc/ish/${ISH_INSTANCE}/tls/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
+      - /etc/ish/${ISH_INSTANCE}/tls/privkey.pem:/etc/nginx/certs/privkey.pem:ro
+      - ${ISH_ACME_WEBROOT:?ISH_ACME_WEBROOT 未设置}:/var/www/letsencrypt:ro   # certbot webroot
     depends_on: [api]
     networks: [internal]
     mem_limit: 64m
@@ -93,11 +98,11 @@ services:
     logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
 
 volumes:
-  pgdata:
-  appdata:
+  pgdata:     # 数据库（ish-<实例>_pgdata）
+  appdata:    # 私有文件（ish-<实例>_appdata）
 
 networks:
   internal:
     ipam:
       config:
-        - subnet: 172.28.0.0/24
+        - subnet: ${ISH_SUBNET:-172.28.0.0/24}

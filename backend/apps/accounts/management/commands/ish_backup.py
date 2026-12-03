@@ -70,14 +70,9 @@ def write_status(**kw):
     write_status_file(settings.BACKUP_STATUS_FILE, {"at": datetime.now().isoformat(timespec="seconds"), **kw})
 
 
-def table_counts():
-    from django.apps import apps
-
-    out = {}
-    for m in apps.get_models():
-        if m._meta.app_label in ("accounts", "organizations", "products", "projects", "quotations", "contracts", "performances", "files", "audit", "imports"):
-            out[m._meta.label] = m.objects.count()
-    return out
+# P4.1-B：table_counts 上收至 common（apps/common/integrity.py），备份与校验共用单一口径；
+# 此处保留别名导入，既有调用方（ish_backup/verify_integrity/restore 测试）无需改动路径。
+from apps.common.integrity import table_counts  # noqa: E402,F401
 
 
 def applied_migrations():

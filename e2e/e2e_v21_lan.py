@@ -171,7 +171,7 @@ with sync_playwright() as pw:
     price.press("Enter")
     pas.wait_for_timeout(900)
     total = pas.locator(".totals b").nth(2).inner_text()
-    check("报价改价后后端重算（2×37500×1.13=84,750）", "84,750.00" in total, total)
+    check("报价改价后后端重算（R02 含税终价 2×37,500=75,000）", "75,000.00" in total, total)
     pas.on("dialog", lambda d: d.accept())
     pas.click("text=生成正式 PDF 并冻结")
     pas.wait_for_selector("text=下载 PDF", timeout=30000)
@@ -329,8 +329,8 @@ with sync_playwright() as pw:
     pf.click("text=登记合同/订单")
     pf.wait_for_selector(".modal")
     check("财务合同表单无金额输入", "由负责人或商务录入" in pf.inner_text(".modal"))
-    pf.locator(".modal input.input").first.fill("HT-LAN-001")
-    pf.locator(".modal select").nth(1).select_option(index=1) if pf.locator(".modal select").count() > 2 else None
+    # R02 弹窗字段：第 1 个 input 是“关联报价”服务端搜索框，合同/订单号是第 2 个 input
+    pf.locator(".modal input.input").nth(1).fill("HT-LAN-001")
     sel_ent = pf.locator(".modal select").filter(has_text="请选择")
     if sel_ent.count():
         sel_ent.first.select_option(index=1)

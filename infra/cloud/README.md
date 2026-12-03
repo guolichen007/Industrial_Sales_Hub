@@ -39,18 +39,33 @@ infra/cloud/
 
 ## 首次部署（服务器 root）
 ```bash
-sudo bash infra/cloud/ish-cloud-setup.sh qa --release-dir <解压后的发行版目录>
-sudo ish-cloud-ctl qa deploy <发行版tar.gz> <sha256> --first
-sudo ish-cloud-ctl qa doctor
+sudo bash infra/cloud/ish-cloud-setup.sh <实例> --release-dir <解压后的发行版目录> \
+     [--subnet 172.29.0.0/24] [--allow <验收来源 IPv4>]
+sudo ish-cloud-ctl <实例> deploy <发行版tar.gz> <sha256> --first
+sudo ish-cloud-ctl <实例> doctor
 ```
 发行版 tar.gz 在办公电脑打包（不含 .git/evidence/私有样张/node_modules/.venv），SHA256 与回执一并提供。
 
+## R02-P5 多实例与公网入口（ish-cloud-ctl v6）
+- 实例参数 `/etc/ish/<实例>/instance.env`（`ISH_SUBNET`、`ISH_ACME_WEBROOT`），ctl 导出 `ISH_INSTANCE` 后调用 compose；
+  compose 不再硬编码 qa 路径/镜像/env_file/子网，数据库卷 `ish-<实例>_pgdata`、私有文件卷 `ish-<实例>_appdata`、宿主备份目录 `/srv/ish/<实例>/backups` 三者独立。
+- 实例名含连字符时数据库标识自动转换为下划线（`ish_<实例标识>`/`ish_<实例标识>_app`）。
+- 同一主机同时只有一个实例持有公网 80/443：新实例首次部署时若端口已被占用，只启动 db/api（内部健康检查）；
+  验收就绪后 `ish-cloud-ctl <新实例> cutover --from <旧实例>` 受控切换（失败自动切回），`cutback` 回切；旧实例 db/api/数据卷保持不动。
+- `healthz` 按证书类型选择信任根：QA 私有 CA 签发 → 只信任该 CA；Let's Encrypt → 系统信任库（修复 v5 固定 QA CA 与正式证书冲突）。
+- 证书：`tls-issue` 首次签发（webroot HTTP-01）；certbot deploy-hook `ish-tls-sync.sh` 对每个使用该域名的实例 `tls-sync --reload`，
+  并核对 nginx 实际出示证书序列号与文件一致（不一致则重启 nginx 容器，仍不一致即失败告警）。
+- `seed_entities` / `init_admin` 失败立即终止部署；切换发行版前任何失败都不改 `current`（失败发行版改名 `.failed-*`）；
+  `rollback-release` 回到切换前记录的 `previous`（不再按目录时间猜测），`--with-data` 同时恢复该次升级前备份。
+- setup 不再无条件 `systemctl restart docker`：daemon.json 已存在不改；新建时若有运行中的容器则拒绝重启并提示维护窗口。
+
 ## 日常运维
 ```bash
-ish-cloud-ctl qa status / doctor / logs
-ish-cloud-ctl qa backup / backup-verify <目录> / backup-drill <目录> / restore <目录>
-ish-cloud-ctl qa deploy <tar> <sha256>          # 升级：备份→演练→迁移→切换→健康检查
-ish-cloud-ctl qa rollback-release               # 发行版回退（数据不回退）
+ish-cloud-ctl <实例> status / doctor / logs
+ish-cloud-ctl <实例> backup / backup-verify <目录> / backup-drill <目录> / restore <目录>
+ish-cloud-ctl <实例> deploy <tar> <sha256>          # 升级：备份→演练→迁移→切换→健康检查
+ish-cloud-ctl <实例> rollback-release [--with-data]  # 发行版回退（默认数据不回退）
+ish-cloud-ctl <实例> cutover --from <实例> / cutback  # 公网入口受控切换
 ```
 
 ## 内部技术验收（办公电脑）

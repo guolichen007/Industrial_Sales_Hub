@@ -180,6 +180,10 @@ class RetentionPlan(models.Model):
 
     class Meta:
         ordering = ["-id"]
+        constraints = [
+            # P4.1：同一合同的计划版本号唯一（版本号 = 历史最大 + 1，约束兜底并发）
+            models.UniqueConstraint(fields=["order", "version"], name="uniq_retention_plan_version"),
+        ]
 
 
 class ContractDocument(models.Model):

@@ -920,7 +920,9 @@ class OrderPaymentsView(APIView):
         def build():
             from .finance import record_payment
 
-            p = record_payment(order, request.user, {**data, "idempotency_key": None})
+            # P4.1：副作用（登记+审计）整体在 build 内——首次成功写审计一次，幂等重放不重复审计
+            p = record_payment(order, request.user, {**data, "idempotency_key": req_id})
+            audit(request, "create", "payment", p.id, f"登记回款（{order.internal_code}）{p.get_kind_display()} 凭据 {p.receipt_ref or '无'}")
             return _json_safe(_payment_row(p))
 
         if req_id:
@@ -962,7 +964,10 @@ class OrderInvoicesView(APIView):
         def build():
             from .finance import record_invoice
 
-            return _json_safe(_invoice_row(record_invoice(order, request.user, data)))
+            # P4.1：首次成功写审计一次，幂等重放不重复审计
+            i = record_invoice(order, request.user, {**data, "idempotency_key": req_id})
+            audit(request, "create", "invoice", i.id, f"登记开票（{order.internal_code}）票号 {i.invoice_number or '无'}")
+            return _json_safe(_invoice_row(i))
 
         if req_id:
             payload = {"order": order.id, **{k: (str(v) if hasattr(v, "isoformat") or hasattr(v, "as_tuple") else v) for k, v in data.items()}}
@@ -1003,7 +1008,9 @@ class OrderRetentionsView(APIView):
         def build():
             from .finance import finance_summary, set_retention_plan
 
-            set_retention_plan(order, request.user, data)
+            # P4.1：首次成功写审计一次，幂等重放不重复审计
+            plan = set_retention_plan(order, request.user, data)
+            audit(request, "create", "retention", plan.id, f"设置质保金计划（{order.internal_code}）V{plan.version} 金额 {plan.amount}")
             return _json_safe({"finance": finance_summary(order)})
 
         if req_id:
@@ -1077,31 +1084,22 @@ class FinanceRetentionDueView(APIView):
             plans_qs = plans_qs.filter(order__legal_entity_id=v)
         if (v := int_param(p.get("customer"), "customer")) is not None:
             plans_qs = plans_qs.filter(order__customer_id=v)
-        today = timezone.localdate()
+        from .finance import biz_date
+
+        today = biz_date()  # 业务日期单一来源（Asia/Shanghai），与登记校验同口径
         rows = []
-        buckets = {"overdue": {"count": 0, "amount": D("0")}, "7d": {"count": 0, "amount": D("0")}, "30d": {"count": 0, "amount": D("0")}}
+        # P4.1：overdue 与 today 分开统计与筛选（逾期≠今日到期）
+        buckets = {k: {"count": 0, "amount": D("0")} for k in ("overdue", "today", "7d", "30d")}
         for plan in plans_qs:
             st = retention_due_status(plan, today)
-            if st in (DUE_OVERDUE, DUE_TODAY):
-                buckets["overdue"]["count"] += 1
-                buckets["overdue"]["amount"] += D(plan.amount) - plan_received(plan)
-            elif st == DUE_7D:
-                buckets["7d"]["count"] += 1
-                buckets["7d"]["amount"] += D(plan.amount) - plan_received(plan)
-            elif st == DUE_30D:
-                buckets["30d"]["count"] += 1
-                buckets["30d"]["amount"] += D(plan.amount) - plan_received(plan)
+            if st in buckets:
+                buckets[st]["count"] += 1
+                buckets[st]["amount"] += D(plan.amount) - plan_received(plan)
         due = p.get("due") or "all"
-        if due in ("overdue", "today"):
-            rows_qs = [x for x in plans_qs if retention_due_status(x, today) in (DUE_OVERDUE, DUE_TODAY)]
-        elif due == "7d":
-            rows_qs = [x for x in plans_qs if retention_due_status(x, today) == DUE_7D]
-        elif due == "30d":
-            rows_qs = [x for x in plans_qs if retention_due_status(x, today) == DUE_30D]
-        elif due == "all":
-            rows_qs = list(plans_qs)
+        if due in ("all", "overdue", "today", "7d", "30d"):
+            rows_qs = list(plans_qs) if due == "all" else [x for x in plans_qs if retention_due_status(x, today) == due]
         else:
-            raise BusinessError("due 只能是 all / overdue / 7d / 30d", code="bad_filter", http_status=400)
+            raise BusinessError("due 只能是 all / overdue / today / 7d / 30d", code="bad_filter", http_status=400)
         for plan in rows_qs[:200]:
             got = plan_received(plan)
             rows.append({

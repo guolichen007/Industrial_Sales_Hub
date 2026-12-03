@@ -39,7 +39,8 @@ server {
     server_name ${ISH_DOMAIN};
     server_tokens off;
 
-    # QA 保护：严格来源限制（独立验收入口），只放行白名单（本机回环/内部网络/验收入口公网 IP）
+    # 来源控制：include ish-allow.conf —— 验收阶段为 IP 白名单（allow … / deny all），
+    # 公网开放实例（setup --public，OWNER 批准）为空规则文件；精确域名与未知 Host 拒绝在任何模式下都保持。
     include /etc/nginx/ish-allow.conf;
 
     ssl_certificate     /etc/nginx/certs/fullchain.pem;

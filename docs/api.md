@@ -90,7 +90,7 @@
 | GET | `orders/{id}/finance/` | LE FI | — | R02-08 单合同财务汇总+明细（应收/实收/未收/开票/质保；无基数=待补充） |
 | POST | `orders/{id}/payments/` `…/invoices/` `…/retentions/` | — | LE FI | 回款/开票/质保金计划（幂等 request_id）；质保到账引计划；超收需例外说明；未来日期 400 |
 | POST | `finance/payments/{id}/reverse/` `finance/invoices/{id}/reverse/` | — | LE FI | 冲销/冲红：void+反向凭证（不物理删除、不双算、不可再冲） |
-| GET | `finance/orders/` `finance/retention-due/` | LE FI | — | 财务工作台列表+合计；质保到期分桶（overdue/7d/30d/all） |
+| GET | `finance/orders/` `finance/retention-due/` | LE FI | — | 财务工作台列表+合计；质保到期分桶与筛选（overdue/today/7d/30d/all，P4.1 起逾期与今日分开） |
 | GET/POST/PATCH/DELETE | `performance-items/` | BUSINESS | LE AS（FI 随商务口径） | R02-06 实际交付明细；多批合计≤确认供货量（受控理由可调整） |
 | POST | `performances/customer-export/{preview,pdf,xlsx}/` | LE AS SA | — | R02-06 客户业绩六字段导出：仅已确认+双名称授权+交付日期齐备行；PDF 横向 A4 重复表头；Excel 冻结表头/日期列类型/公式注入防护；SA 仅本人范围 |
 

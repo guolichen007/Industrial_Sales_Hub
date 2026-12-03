@@ -10,6 +10,17 @@ pytestmark = pytest.mark.django_db
 from apps.contracts.models import InvoiceEntry, OrderConfirmation, PaymentEntry, RetentionPlan
 from apps.performances.models import Performance
 
+# 业务日期固定为 2026-12-02（到期分桶/未来日期断言基于该日期；不随运行当天漂移）
+BIZ_TODAY = date(2026, 12, 2)
+
+
+@pytest.fixture(autouse=True)
+def frozen_biz_date(monkeypatch):
+    from apps.contracts import finance
+
+    monkeypatch.setattr(finance, "biz_date", lambda: BIZ_TODAY)
+    return BIZ_TODAY
+
 
 def make_order(a, base, entity=None, customer=None, amount="100000.00", ref="", reason="", confirm=True):
     ent = entity or base["ents"][0]
@@ -105,13 +116,17 @@ def test_N08_02_due_filters_overdue_today_7_30(client_for, base):
     assert d["today"] == "2026-12-02"
     rows = {r["order_ref"]: r["due_status"] for r in d["rows"]}
     assert rows == {"F-D1": "overdue", "F-D2": "today", "F-D3": "7d", "F-D4": "30d", "F-D5": "later"}, rows
-    assert d["buckets"]["overdue"]["count"] == 2 and d["buckets"]["overdue"]["amount"] == "20000.00"
+    # P4.1：overdue 与 today 分开统计与筛选
+    assert d["buckets"]["overdue"]["count"] == 1 and d["buckets"]["overdue"]["amount"] == "10000.00"
+    assert d["buckets"]["today"]["count"] == 1 and d["buckets"]["today"]["amount"] == "10000.00"
     assert d["buckets"]["7d"]["count"] == 1 and d["buckets"]["30d"]["count"] == 1
     # 筛选
     d7 = f.get("/api/finance/retention-due/?due=7d").json()
     assert [r["order_ref"] for r in d7["rows"]] == ["F-D3"]
     ov = f.get("/api/finance/retention-due/?due=overdue").json()
-    assert {r["order_ref"] for r in ov["rows"]} == {"F-D1", "F-D2"}
+    assert {r["order_ref"] for r in ov["rows"]} == {"F-D1"}
+    td = f.get("/api/finance/retention-due/?due=today").json()
+    assert {r["order_ref"] for r in td["rows"]} == {"F-D2"}
     # 已收清不入工作台（CLOSED 计划不在 ACTIVE 集合）
     o6 = make_order(a, base, amount="100000.00", ref="F-D6", reason="x")
     f.post(f"/api/orders/{o6['id']}/retentions/", {"ratio": "0.10", "due_on": "2027-06-01", "request_id": "p3-n08-2d6"}, format="json")

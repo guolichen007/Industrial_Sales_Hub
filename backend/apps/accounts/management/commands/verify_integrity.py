@@ -84,8 +84,41 @@ class Command(BaseCommand):
                     errors.append(f"合同签署附件哈希不一致 {cd.id}")
             except FileNotFoundError:
                 errors.append(f"合同签署附件缺失 {cd.id}")
+        # P4.1-B：合同文档/修订/订单绑定/资金记录/质保计划 关联一致性（恢复后全链路可达）
+        from django.db.models import Q
+
+        from apps.contracts.models import InvoiceEntry, OrderConfirmation, PaymentEntry, RetentionPlan
+
+        for cd in ContractDocument.objects.select_related("current_revision").exclude(current_revision=None):
+            if cd.current_revision.document_id != cd.id:
+                errors.append(f"合同文档 current_revision 指向其他文档 {cd.id}")
+        for o in OrderConfirmation.objects.select_related("contract_document", "contract_revision").exclude(Q(contract_document=None) & Q(contract_revision=None)):
+            if o.contract_document_id is None or o.contract_revision_id is None or o.contract_revision.document_id != o.contract_document_id:
+                errors.append(f"订单合同绑定缺文档/修订或修订不属于该文档 {o.id}")
+        for p in PaymentEntry.objects.select_related("retention_plan", "reversal_of").all():
+            if p.retention_plan_id and p.retention_plan.order_id != p.order_id:
+                errors.append(f"回款引用的质保计划不属于同一合同 {p.id}")
+            if p.reversal_of_id:
+                if not p.is_reversal:
+                    errors.append(f"反向凭证标记缺失 {p.id}")
+                if not p.reversal_of.void:
+                    errors.append(f"反向凭证对应的原记录未冲销 {p.id}")
+            if p.is_reversal and not p.reversal_of_id:
+                errors.append(f"反向凭证缺少原记录引用 {p.id}")
+        for i in InvoiceEntry.objects.select_related("reversal_of").all():
+            if i.reversal_of_id:
+                if not i.is_reversal:
+                    errors.append(f"红字票据标记缺失 {i.id}")
+                if not i.reversal_of.void:
+                    errors.append(f"红字票据对应的原票据未冲红 {i.id}")
+            if i.is_reversal and not i.reversal_of_id:
+                errors.append(f"红字票据缺少原票据引用 {i.id}")
+        for rp in RetentionPlan.objects.select_related("superseded_by").exclude(superseded_by=None):
+            if rp.superseded_by.order_id != rp.order_id:
+                errors.append(f"质保计划替代链跨合同 {rp.id}")
         if expect_manifest:
-            from apps.accounts.management.commands.ish_backup import sha256_file, table_counts
+            from apps.accounts.management.commands.ish_backup import sha256_file
+            from apps.common.integrity import table_counts  # P4.1-B：行数口径单一来源（与备份共用）
 
             man = json.loads(open(expect_manifest, encoding="utf-8").read())
             now = table_counts()

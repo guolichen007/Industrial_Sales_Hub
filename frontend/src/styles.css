@@ -197,9 +197,31 @@ main{margin-left:72px}
 
 
 /* ---- 正式版补充 ---- */
-.login{min-height:100vh;display:grid;place-items:center;background:linear-gradient(135deg,#0f2539,#16465a 60%,#0d6b66)}
-.loginbox{background:#fff;border-radius:16px;padding:36px 34px;width:min(400px,92vw);box-shadow:0 30px 80px #04121f55}
-.loginbox h1{font-size:21px;margin:14px 0 4px}.loginbox .formfield{margin-top:14px}.loginbox .btn{width:100%;margin-top:22px;padding:12px}
+/* 企业登录门户：左 hero（港口影像 + 品牌组合标）/ 右登录卡片；窄屏改为上镜下图 */
+.login.portal{min-height:100vh;min-height:100dvh;display:grid;grid-template-columns:minmax(0,1.15fr) minmax(420px,.85fr);background:#0b1d2c}
+.portal-hero{position:relative;overflow:hidden;min-height:100%;background:#0b1d2c}
+.portal-hero-img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center}
+.portal-hero-shade{position:absolute;inset:0;background:linear-gradient(180deg,#04101c7a 0%,#04101c14 42%,#04101c2e 72%,#05121fcc 100%)}
+.portal-hero-copy{position:absolute;left:clamp(24px,4vw,60px);right:clamp(24px,4vw,60px);bottom:clamp(26px,5vh,58px);color:#fff;text-shadow:0 2px 14px #04101f66}
+.portal-lockup{display:block;width:min(420px,64%);height:auto;background:#fff;border-radius:8px;padding:10px 14px;box-sizing:content-box;box-shadow:0 12px 34px #04101f55}
+.portal-hero-copy h2{margin:22px 0 6px;font-size:clamp(22px,2.4vw,32px);font-weight:800;letter-spacing:.01em}
+.portal-hero-copy p{margin:0;font-size:clamp(13px,1.1vw,15px);color:#dceaf5;letter-spacing:.06em}
+.portal-panel{display:grid;place-items:center;background:#f6f9fb;padding:clamp(20px,4vh,44px) clamp(16px,3vw,40px)}
+.loginbox{background:#fff;border:1px solid #e5ecf2;border-radius:18px;padding:clamp(24px,3vw,38px);width:min(420px,100%);box-shadow:0 26px 70px #10263b1f}
+.loginbox .portal-mark{display:block;height:52px;width:auto;margin-bottom:16px}
+.loginbox h1{font-size:22px;margin:0 0 6px;color:var(--navy);letter-spacing:.01em}
+.loginbox .sub{font-size:12px;line-height:1.7;color:var(--secondary)}
+.loginbox .formfield{margin-top:16px}
+.loginbox .btn{width:100%;margin-top:22px;padding:12px}
+.loginbox .portal-foot{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:20px;padding-top:14px;border-top:1px solid var(--line);font-size:11px;color:#8b9aa8}
+.brand-mark-img{height:32px;width:auto;border-radius:5px;flex-shrink:0;background:#fff}
+@media(max-width:900px){.login.portal{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+  .portal-hero{min-height:clamp(180px,32vh,300px)}
+  .portal-hero-copy{left:18px;right:18px;bottom:16px}
+  .portal-lockup{width:min(300px,70%);padding:7px 10px;border-radius:6px}
+  .portal-hero-copy h2{margin:14px 0 2px;font-size:19px}.portal-hero-copy p{font-size:11px}
+  .portal-panel{align-items:start;padding:18px 16px 30px}
+  .loginbox{padding:22px 20px;border-radius:14px;box-shadow:0 14px 36px #10263b14}}
 .err{color:#b4453f;font-size:12px;margin-top:10px}.fielderr{color:#b4453f;font-size:11px}
 .toast.error{background:#8d2f2a}
 .loading{padding:50px;text-align:center;color:#8494a3}
