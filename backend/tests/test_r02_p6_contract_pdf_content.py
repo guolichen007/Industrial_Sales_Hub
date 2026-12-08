@@ -37,8 +37,8 @@ def _setup_contract(client_for, base, users):
 
     TemplateSignoff.objects.create(entity=base["ents"][0], template_key="CONTRACT",
                                    template_version=ContractRevision.TEMPLATE_VERSION,
-                                   config_sha256=base["ents"][0].signoff_config_sha256(), config={},
-                                   note="P6 正文断言：虚构批准", signed_by=users["leader"])
+                                   config_sha256=base["ents"][0].contract_signoff_config_sha256(), config={},
+                                   note="P6 正文断言：合同模板核对批准", signed_by=users["leader"])
     a = client_for("assistant")
     r = a.post("/api/contract-documents/",
                {"project": base["p_sales"].id, "legal_entity": base["ents"][0].id, "customer": base["accs"][0].id,

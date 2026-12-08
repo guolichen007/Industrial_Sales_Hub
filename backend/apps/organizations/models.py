@@ -95,9 +95,46 @@ class LegalEntity(models.Model):
     def __str__(self):
         return self.short_name
 
-    # 签收绑定的配置：这些字段任一变化，原签收自动失效，需负责人重新签收
-    SIGNOFF_FIELDS = ("template_key", "price_basis", "show_tax_columns", "name", "name_en", "quote_title", "logo_sha256",
-                      "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email")  # R02-03：编号前缀与发件人属于模板要素
+    # 报价签收绑定的全部主体配置（与 quotations/pdf.py 实际读取字段对齐）：任一变化，原报价签收自动失效，需负责人重新签收
+    SIGNOFF_FIELDS = (
+        "template_key",
+        "price_basis",
+        "show_tax_columns",
+        "name",
+        "short_name",
+        "name_en",
+        "address",
+        "address_en",
+        "phone",
+        "fax",
+        "email",
+        "website",
+        "tax_no",
+        "bank_name",
+        "bank_account",
+        "currency_label",
+        "quote_title",
+        "intro_text",
+        "default_terms",
+        "footer_note",
+        "logo_sha256",
+        "quote_prefix",
+        "default_sender_name",
+        "default_sender_phone",
+        "default_sender_email",
+    )
+
+    # 合同签收绑定的主体配置（独立于报价签收，覆盖 contracts/pdf.py 及主体签署/开票信息）
+    CONTRACT_SIGNOFF_FIELDS = (
+        "code",
+        "name",
+        "short_name",
+        "address",
+        "phone",
+        "tax_no",
+        "bank_name",
+        "bank_account",
+    )
 
     def signoff_config_sha256(self):
         import hashlib
@@ -105,12 +142,144 @@ class LegalEntity(models.Model):
 
         return hashlib.sha256(json.dumps({k: getattr(self, k) for k in self.SIGNOFF_FIELDS}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
+    def contract_signoff_config_sha256(self):
+        import hashlib
+        import json
+
+        return hashlib.sha256(json.dumps({k: getattr(self, k) for k in self.CONTRACT_SIGNOFF_FIELDS}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
     def current_signoff(self, template_version=None):
-        """当前模板版本 + 当前配置下有效的签收记录；没有则 None。"""
+        """当前报价模板版本 + 当前配置下有效的签收记录；没有则 None。"""
         if template_version is None:
             from apps.quotations.pdf import TEMPLATE_VERSION as template_version
-        return self.signoffs.filter(template_key=self.template_key, template_version=template_version, config_sha256=self.signoff_config_sha256(),
-                                    revoked_at__isnull=True).select_related("signed_by").order_by("-signed_at").first()
+        return self.signoffs.filter(
+            template_key=self.template_key,
+            template_version=template_version,
+            config_sha256=self.signoff_config_sha256(),
+            revoked_at__isnull=True,
+        ).select_related("signed_by").order_by("-signed_at", "-id").first()
+
+    def current_contract_signoff(self, template_version=None):
+        """当前合同模板版本 + 当前合同主体配置下有效的批准记录；没有则 None。"""
+        if template_version is None:
+            from apps.contracts.models import ContractRevision
+
+            template_version = ContractRevision.TEMPLATE_VERSION
+        return self.signoffs.filter(
+            template_key="CONTRACT",
+            template_version=template_version,
+            config_sha256=self.contract_signoff_config_sha256(),
+            revoked_at__isnull=True,
+        ).select_related("signed_by").order_by("-signed_at", "-id").first()
+
+    @staticmethod
+    def _format_signoff_brief(so):
+        if not so:
+            return None
+        return {
+            "id": so.id,
+            "template_key": so.template_key,
+            "template_version": so.template_version,
+            "signed_by": so.signed_by.name,
+            "signed_at": so.signed_at,
+            "note": so.note,
+            "revoked_at": so.revoked_at,
+            "revoke_reason": so.revoke_reason,
+        }
+
+    def quote_signoff_status(self, template_version=None):
+        """可解释的报价模板签收状态：NEVER_SIGNED / SIGNED / VERSION_CHANGED / CONFIG_CHANGED / REVOKED。"""
+        if template_version is None:
+            from apps.quotations.pdf import TEMPLATE_VERSION as template_version
+        cur_sha = self.signoff_config_sha256()
+        cur = self.current_signoff(template_version)
+        if cur:
+            return {
+                "status": "SIGNED",
+                "current_version": template_version,
+                "previous_version": None,
+                "current_config_sha256": cur_sha,
+                "last_signoff": self._format_signoff_brief(cur),
+                "reason": "当前报价模板版本与主体配置已由部门负责人签收",
+                "required_role": "部门负责人（LEADER）",
+            }
+        last = self.signoffs.exclude(template_key="CONTRACT").select_related("signed_by").order_by("-signed_at", "-id").first()
+        if not last:
+            return {
+                "status": "NEVER_SIGNED",
+                "current_version": template_version,
+                "previous_version": None,
+                "current_config_sha256": cur_sha,
+                "last_signoff": None,
+                "reason": "尚未完成报价模板签收，仅可生成试用报价，需部门负责人核对样张后签收",
+                "required_role": "部门负责人（LEADER）",
+            }
+        prev_ver = last.template_version if last.template_version != template_version else None
+        if last.revoked_at is not None and last.template_version == template_version and last.template_key == self.template_key and last.config_sha256 == cur_sha:
+            status, reason = "REVOKED", f"当前版本签收已被撤销（{last.revoke_reason or '无原因'}），需部门负责人重新签收"
+        elif last.template_version != template_version or last.template_key != self.template_key:
+            status, reason = "VERSION_CHANGED", f"报价模板版本/版式已变更（上次签收：{last.template_key}/{last.template_version}，当前：{self.template_key}/{template_version}），需重新签收"
+        elif last.revoked_at is not None:
+            status, reason = "REVOKED", f"历史签收已撤销（{last.revoke_reason or '无原因'}），需部门负责人重新签收"
+        else:
+            status, reason = "CONFIG_CHANGED", "报价主体信息或条款配置发生变化，原签收已自动失效，需部门负责人重新签收"
+        return {
+            "status": status,
+            "current_version": template_version,
+            "previous_version": prev_ver,
+            "current_config_sha256": cur_sha,
+            "last_signoff": self._format_signoff_brief(last),
+            "reason": reason,
+            "required_role": "部门负责人（LEADER）",
+        }
+
+    def contract_signoff_status(self, template_version=None):
+        """可解释的合同模板批准状态：NEVER_SIGNED / SIGNED / VERSION_CHANGED / CONFIG_CHANGED / REVOKED。"""
+        if template_version is None:
+            from apps.contracts.models import ContractRevision
+
+            template_version = ContractRevision.TEMPLATE_VERSION
+        cur_sha = self.contract_signoff_config_sha256()
+        cur = self.current_contract_signoff(template_version)
+        if cur:
+            return {
+                "status": "SIGNED",
+                "current_version": template_version,
+                "previous_version": None,
+                "current_config_sha256": cur_sha,
+                "last_signoff": self._format_signoff_brief(cur),
+                "reason": "当前合同模板版本与主体信息已由部门负责人批准",
+                "required_role": "部门负责人（LEADER）",
+            }
+        last = self.signoffs.filter(template_key="CONTRACT").select_related("signed_by").order_by("-signed_at", "-id").first()
+        if not last:
+            return {
+                "status": "NEVER_SIGNED",
+                "current_version": template_version,
+                "previous_version": None,
+                "current_config_sha256": cur_sha,
+                "last_signoff": None,
+                "reason": "尚未批准合同模板，仅可保存草稿与预览，需部门负责人核对合同主体与条款后批准",
+                "required_role": "部门负责人（LEADER）",
+            }
+        prev_ver = last.template_version if last.template_version != template_version else None
+        if last.revoked_at is not None and last.template_version == template_version and last.config_sha256 == cur_sha:
+            status, reason = "REVOKED", f"当前合同模板批准已被撤销（{last.revoke_reason or '无原因'}），需部门负责人重新批准"
+        elif last.template_version != template_version:
+            status, reason = "VERSION_CHANGED", f"合同模板版本已变更（上次批准：{last.template_version}，当前：{template_version}），需重新批准"
+        elif last.revoked_at is not None:
+            status, reason = "REVOKED", f"历史合同模板批准已撤销（{last.revoke_reason or '无原因'}），需部门负责人重新批准"
+        else:
+            status, reason = "CONFIG_CHANGED", "合同主体信息发生变化，原合同模板批准已自动失效，需部门负责人重新批准"
+        return {
+            "status": status,
+            "current_version": template_version,
+            "previous_version": prev_ver,
+            "current_config_sha256": cur_sha,
+            "last_signoff": self._format_signoff_brief(last),
+            "reason": reason,
+            "required_role": "部门负责人（LEADER）",
+        }
 
 
 class TemplateSignoff(models.Model):

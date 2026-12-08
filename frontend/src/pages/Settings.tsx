@@ -73,10 +73,19 @@ export function ImportModal({ kind, onClose, onDone }: { kind: "products" | "acc
 
 function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () => void; onSaved: () => void }) {
   const { notify, fail } = useToast();
-  const f = useForm({ username: initial?.username || "", display_name: initial?.display_name || "", phone: initial?.phone || "", email: initial?.email || "", role: initial?.role || "SALES", password: "" });
+  const f = useForm({ username: initial?.username || "", display_name: initial?.display_name || "", phone: initial?.phone || "", email: initial?.email || "", password: "" });
+  const initRoles: string[] = initial?.roles?.length ? initial.roles : initial?.role ? [initial.role] : ["SALES"];
+  const [roles, setRoles] = useState<string[]>(initRoles);
+  const toggleRole = (code: string) => {
+    setRoles((prev) => (prev.includes(code) ? prev.filter((x) => x !== code) : [...prev, code]));
+  };
   const save = async () => {
+    if (!roles.length) {
+      fail("请至少选择一个角色");
+      return;
+    }
     try {
-      const body: any = { ...f.v };
+      const body: any = { ...f.v, roles };
       if (!body.password) delete body.password;
       if (initial) await patch(`/users/${initial.id}/`, body);
       else await post("/users/", body);
@@ -88,11 +97,20 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
     }
   };
   return (
-    <Modal title={initial ? `编辑账号 ${initial.username}` : "新建账号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" onClick={save}>保存</button></>}>
+    <Modal title={initial ? `编辑账号 ${initial.username}` : "新建账号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!roles.length} onClick={save}>保存</button></>}>
       <div className="fieldset">
         <Field label="用户名 *" err={f.errs.username}><input className="input" {...f.bind("username")} disabled={!!initial} /></Field>
         <Field label="姓名"><input className="input" {...f.bind("display_name")} /></Field>
-        <Field label="角色"><select className="select" {...f.bind("role")}>{Object.entries(ROLE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field>
+        <Field label="角色（可多选，权限取并集） *" full err={f.errs.roles} hint="例如可同时勾选「管理员 + 部门负责人」；修改角色后原登录会话立即失效">
+          <div className="tagline">
+            {Object.entries(ROLE_LABEL).map(([k, v]) => (
+              <label key={k} className="chk">
+                <input type="checkbox" checked={roles.includes(k)} onChange={() => toggleRole(k)} />
+                {v}
+              </label>
+            ))}
+          </div>
+        </Field>
         <Field label="电话"><input className="input" {...f.bind("phone")} /></Field>
         <Field label={initial ? "重置密码（留空不改）" : "初始密码 *"} err={f.errs.password} hint="至少 8 位，不能为纯数字或常见密码"><input className="input" type="password" {...f.bind("password")} autoComplete="new-password" /></Field>
         <Field label="邮箱"><input className="input" {...f.bind("email")} /></Field>
@@ -158,68 +176,194 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
   );
 }
 
+const SIGNOFF_STATUS_META: Record<string, { label: string; cls: string }> = {
+  SIGNED: { label: "已签收", cls: "" },
+  NEVER_SIGNED: { label: "未签收", cls: "amber" },
+  VERSION_CHANGED: { label: "版本已更新，待重签", cls: "amber" },
+  CONFIG_CHANGED: { label: "配置已变更，待重签", cls: "red" },
+  REVOKED: { label: "已撤销，待重签", cls: "red" },
+};
+
+const QUOTE_CHECKLIST_ITEMS = [
+  "公司抬头（中英文名称、地址、联系方式）",
+  "Logo 显示位置与清晰度",
+  "税率与含税/未税金额计算及大写",
+  "默认商务条款与页脚说明",
+  "多行分页效果与页码显示",
+];
+
+const CONTRACT_CHECKLIST_ITEMS = [
+  "合同主体信息（卖方名称、税号、开户行/账号）",
+  "产品明细与含税总额、大写金额",
+  "交货与验收条款、付款与质保金条款",
+  "违约责任、争议解决及其他约定",
+  "双方签字盖章栏与页脚版本信息",
+];
+
 function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
   const { notify, fail } = useToast();
   const { can } = useAuth();
   const [note, setNote] = useState("");
+  const [cNote, setCNote] = useState("");
+  const [qChecks, setQChecks] = useState<string[]>([]);
+  const [cChecks, setCChecks] = useState<string[]>([]);
   const [hist, setHist] = useState<any[] | null>(null);
+  const qs = e.signoff_status || { status: e.signoff ? "SIGNED" : "NEVER_SIGNED", current_version: e.template_version, reason: "" };
+  const cs = e.contract_signoff_status || { status: e.contract_template_signed ? "SIGNED" : "NEVER_SIGNED", current_version: e.contract_template_version || "2026.12-r1", reason: "" };
+  const qMeta = SIGNOFF_STATUS_META[qs.status] || { label: qs.status, cls: "gray" };
+  const cMeta = SIGNOFF_STATUS_META[cs.status] || { label: cs.status, cls: "gray" };
+
+  const toggle = (list: string[], setList: (v: string[]) => void, item: string) => {
+    setList(list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
+  };
+
   const sign = async () => {
     try {
-      await post(`/legal-entities/${e.id}/signoff/`, { note });
-      notify("已签收：该主体可生成正式报价");
+      await post(`/legal-entities/${e.id}/signoff/`, { note, checklist: qChecks });
+      notify("报价模板已签收：该主体可生成正式报价 PDF");
       setNote("");
+      setQChecks([]);
       onChanged();
     } catch (x) {
       fail(x);
     }
   };
   const revoke = async () => {
-    const reason = prompt("撤销签收的原因（必填）");
+    const reason = prompt("撤销报价模板签收的原因（必填）");
     if (!reason) return;
     try {
       await post(`/legal-entities/${e.id}/signoff/revoke/`, { reason });
-      notify("已撤销签收：之后只能生成试用报价");
+      notify("已撤销报价模板签收：之后只能生成试用报价");
       onChanged();
     } catch (x) {
       fail(x);
     }
   };
-  const so = e.signoff;
-  const contractSigned = !!e.contract_template_signed;
-  const [cNote, setCNote] = useState("");
   const signContract = async () => {
     try {
-      await post(`/legal-entities/${e.id}/signoff-contract/`, { note: cNote });
-      notify("已批准合同模板：该主体可正式生成合同文档");
+      await post(`/legal-entities/${e.id}/signoff-contract/`, { note: cNote, checklist: cChecks });
+      notify("合同模板已批准：该主体可正式生成合同文档");
       setCNote("");
+      setCChecks([]);
       onChanged();
     } catch (x) {
       fail(x);
     }
   };
+  const revokeContract = async () => {
+    const reason = prompt("撤销合同模板批准的原因（必填）");
+    if (!reason) return;
+    try {
+      await post(`/legal-entities/${e.id}/signoff-contract/revoke/`, { reason });
+      notify("已撤销合同模板批准：之后仅可保存草稿与预览");
+      onChanged();
+    } catch (x) {
+      fail(x);
+    }
+  };
+
+  const so = e.signoff;
+  const cso = e.contract_signoff;
+  const contractSigned = !!e.contract_template_signed;
+
   return (
-    <div style={{ marginTop: 8 }}>
-      {so ? <div className="micro">✔ 已签收：{so.template_key}/{so.template_version} · {so.signed_by} · {dt(so.signed_at, true)}<br />依据：{so.note}</div>
-        : <div className="micro" style={{ color: "#a96336" }}>模板 {e.template_key}/{e.template_version} 未签收：只能生成带“试用”水印的试用报价（不能标记已发送、不能作为合同依据）。</div>}
-      <div className="micro" style={{ marginTop: 4 }}>
-        {contractSigned ? <>✔ 合同模板（工业品通用合同 2026.12-r1）已批准：可正式生成合同文档。</>
-          : <span style={{ color: "#a96336" }}>合同模板（工业品通用合同 2026.12-r1）未批准：不能正式生成合同（可保存草稿与预览）。</span>}
+    <div style={{ marginTop: 10, display: "grid", gap: 10 }}>
+      {/* 报价模板验收区 */}
+      <div style={{ borderTop: "1px solid #e4e8ee", paddingTop: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+          <b style={{ fontSize: 12 }}>报价模板验收 · {e.template_key}/{qs.current_version}</b>
+          <Chip s={qMeta.label} cls={qMeta.cls} />
+        </div>
+        {so ? (
+          <div className="micro">
+            ✔ 签收人：{so.signed_by} · {dt(so.signed_at, true)}<br />
+            说明：{so.note}
+          </div>
+        ) : (
+          <div className="micro" style={{ color: "#a96336" }}>
+            {qs.reason || `模板 ${e.template_key}/${e.template_version} 未签收，仅可生成试用报价。`}
+            {qs.previous_version && <div>上次签收版本：{qs.previous_version} → 当前版本：{qs.current_version}</div>}
+            {qs.last_signoff && <div>最近记录：{qs.last_signoff.signed_by} · {dt(qs.last_signoff.signed_at, true)}（{qs.last_signoff.template_key}/{qs.last_signoff.template_version}）</div>}
+            {!can("template.signoff") && <div style={{ marginTop: 2 }}>需要「{qs.required_role || "部门负责人（LEADER）"}」角色完成签收。</div>}
+          </div>
+        )}
+        {can("template.signoff") && !so && (
+          <div style={{ marginTop: 6 }}>
+            <div className="micro" style={{ marginBottom: 4, color: "#4d5966" }}>样张核对清单（勾选已核对项）：</div>
+            <div style={{ display: "grid", gap: 2, marginBottom: 6 }}>
+              {QUOTE_CHECKLIST_ITEMS.map((item) => (
+                <label key={item} className="chk micro">
+                  <input type="checkbox" checked={qChecks.includes(item)} onChange={() => toggle(qChecks, setQChecks, item)} />
+                  {item}
+                </label>
+              ))}
+            </div>
+            <div className="inline-form">
+              <input className="input" placeholder="请由验收人填写实际核对说明（至少 6 字）" value={note} onChange={(x) => setNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
+              <button className="btn mini primary" disabled={note.trim().length < 6} onClick={sign}>负责人签收</button>
+            </div>
+          </div>
+        )}
+        {can("template.signoff") && so && <button className="btn mini" style={{ marginTop: 6 }} onClick={revoke}>撤销报价签收</button>}
       </div>
-      {can("template.signoff") && !contractSigned && (
-        <div className="inline-form" style={{ marginTop: 4 }}>
-          <input className="input" placeholder="批准依据：已与公司法务/授权负责人核对条款（测试用虚构）" value={cNote} onChange={(x) => setCNote(x.target.value)} style={{ minWidth: 260 }} />
-          <button className="btn mini primary" disabled={cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
+
+      {/* 合同模板验收区（独立于报价签收） */}
+      <div style={{ borderTop: "1px solid #e4e8ee", paddingTop: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+          <b style={{ fontSize: 12 }}>合同模板验收 · 工业品通用合同 {cs.current_version}</b>
+          <Chip s={cMeta.label} cls={cMeta.cls} />
+        </div>
+        {contractSigned && cso ? (
+          <div className="micro">
+            ✔ 批准人：{cso.signed_by} · {dt(cso.signed_at, true)}<br />
+            说明：{cso.note}
+          </div>
+        ) : (
+          <div className="micro" style={{ color: "#a96336" }}>
+            {cs.reason || `合同模板 ${cs.current_version} 未批准，仅可保存草稿与预览。`}
+            {cs.last_signoff && <div>最近记录：{cs.last_signoff.signed_by} · {dt(cs.last_signoff.signed_at, true)}（{cs.last_signoff.template_version}）</div>}
+            {!can("template.signoff") && <div style={{ marginTop: 2 }}>需要「{cs.required_role || "部门负责人（LEADER）"}」角色完成批准。</div>}
+          </div>
+        )}
+        {can("template.signoff") && !contractSigned && (
+          <div style={{ marginTop: 6 }}>
+            <div className="micro" style={{ marginBottom: 4, color: "#4d5966" }}>合同核对清单（勾选已核对项）：</div>
+            <div style={{ display: "grid", gap: 2, marginBottom: 6 }}>
+              {CONTRACT_CHECKLIST_ITEMS.map((item) => (
+                <label key={item} className="chk micro">
+                  <input type="checkbox" checked={cChecks.includes(item)} onChange={() => toggle(cChecks, setCChecks, item)} />
+                  {item}
+                </label>
+              ))}
+            </div>
+            <div className="inline-form">
+              <input className="input" placeholder="请由审批人填写合同条款核对说明（至少 6 字）" value={cNote} onChange={(x) => setCNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
+              <button className="btn mini primary" disabled={cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
+            </div>
+          </div>
+        )}
+        {can("template.signoff") && contractSigned && <button className="btn mini" style={{ marginTop: 6 }} onClick={revokeContract}>撤销合同批准</button>}
+      </div>
+
+      {/* 历史签收/批准记录 */}
+      {can("legal_entity.write") && (
+        <div>
+          <button className="btn mini" onClick={() => get<any[]>(`/legal-entities/${e.id}/signoffs/`).then(setHist).catch(fail)}>
+            {hist ? "刷新签收/批准历史" : "查看签收/批准历史"}
+          </button>
+          {hist && (
+            <ul className="micro" style={{ marginTop: 6 }}>
+              {hist.length === 0 && <li>暂无历史记录</li>}
+              {hist.map((h) => (
+                <li key={h.id}>
+                  [{h.template_key === "CONTRACT" ? "合同" : `报价 ${h.template_key}`}/{h.template_version}] {h.signed_by} · {dt(h.signed_at, true)} · {h.note}
+                  {h.revoked_at ? `（已撤销：${h.revoke_reason || "无原因"}）` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
-      {can("template.signoff") && !so && (
-        <div className="inline-form" style={{ marginTop: 6 }}>
-          <input className="input" placeholder="签收依据：核对了哪些真实样张、财务黄金用例结果" value={note} onChange={(x) => setNote(x.target.value)} style={{ minWidth: 260 }} />
-          <button className="btn mini primary" disabled={note.trim().length < 6} onClick={sign}>负责人签收</button>
-        </div>
-      )}
-      {can("template.signoff") && so && <button className="btn mini" style={{ marginTop: 6 }} onClick={revoke}>撤销签收</button>}
-      {can("legal_entity.write") && <button className="btn mini" style={{ marginTop: 6, marginLeft: 6 }} onClick={() => get<any[]>(`/legal-entities/${e.id}/signoffs/`).then(setHist).catch(fail)}>签收记录</button>}
-      {hist && <ul className="micro">{hist.length === 0 && <li>暂无</li>}{hist.map((h) => <li key={h.id}>{h.template_key}/{h.template_version} · {h.signed_by} · {dt(h.signed_at, true)}{h.revoked_at ? `（已撤销：${h.revoke_reason}）` : ""}</li>)}</ul>}
     </div>
   );
 }

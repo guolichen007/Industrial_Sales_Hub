@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.params import bool_param, int_param, str_param
-from apps.common.roles import SALES, HasCap, can, role_of
+from apps.common.roles import SALES, HasCap, can, is_sales_restricted, role_of
 
 from .models import EXECUTION_PHASES, MILESTONE_STAGES, PRESALE_PHASES, ExecutionMilestone, Project, ProjectParty, ProjectUpdate, StageDef, TrackEvent
 from .scope import assert_sales_writable, editable_projects, is_project_editable, visible_projects
@@ -51,7 +51,7 @@ class UpdateSerializer(serializers.ModelSerializer):
     def to_representation(self, obj):
         data = super().to_representation(obj)
         req = self.context.get("request")
-        if req is not None and role_of(req.user) == SALES and not sales_may_see_content(req.user, obj):
+        if req is not None and is_sales_restricted(req.user) and not sales_may_see_content(req.user, obj):
             # RC3-T24：商务/财务录入的内部自由文本对销售不可见，只给“销售可见说明”
             data["content"] = obj.public_content
         return data
@@ -75,7 +75,7 @@ class MilestoneSerializer(serializers.ModelSerializer):
     def to_representation(self, obj):
         data = super().to_representation(obj)
         req = self.context.get("request")
-        if req is None or role_of(req.user) == SALES:
+        if req is None or is_sales_restricted(req.user):
             # RC3-T24：内部说明与延期原因不返回给销售（未传 request 时按最严格处理）
             data.pop("note", None)
             data.pop("delay_reason", None)
@@ -206,7 +206,7 @@ class ProjectSerializer(serializers.ModelSerializer):
         return super().to_representation(obj)
 
     def validate_presale_phase(self, v):
-        if role_of(self.context["request"].user) == SALES:
+        if is_sales_restricted(self.context["request"].user):
             if v in SALES_FORBIDDEN_PHASES and (not self.instance or self.instance.presale_phase != v):
                 raise serializers.ValidationError("“成交”由合同/订单确认自动产生，销售不能直接设置")
             if self.instance and self.instance.presale_phase == "成交" and v != "成交":
@@ -276,8 +276,13 @@ class ProjectViewSet(viewsets.ModelViewSet):
         return locked
 
     def perform_create(self, s):
+        from django.db import transaction
+
+        from apps.organizations.models import Account
+        from apps.projects.models import PARTY_ROLES
+
         user = self.request.user
-        if role_of(user) == SALES:
+        if is_sales_restricted(user):
             # 销售新建：负责人固定为本人，不能顺带授权他人
             if s.validated_data.get("sales_owner") not in (None, user):
                 raise PermissionDenied("销售只能创建自己负责的项目")
@@ -286,12 +291,42 @@ class ProjectViewSet(viewsets.ModelViewSet):
             owner = user
         else:
             owner = s.validated_data.get("sales_owner")
-        if role_of(user) == SALES and s.validated_data.get("presale_phase") in SALES_FORBIDDEN_PHASES:
+        if is_sales_restricted(user) and s.validated_data.get("presale_phase") in SALES_FORBIDDEN_PHASES:
             raise PermissionDenied("“成交”由合同/订单确认自动产生")
+
+        raw_parties = self.request.data.get("initial_parties")
+        cleaned_parties = []
+        if raw_parties is not None:
+            if not isinstance(raw_parties, list):
+                raise serializers.ValidationError({"initial_parties": "参与方列表格式不正确"})
+            seen = set()
+            for idx, item in enumerate(raw_parties):
+                if not isinstance(item, dict):
+                    raise serializers.ValidationError({"initial_parties": f"第 {idx + 1} 条参与方格式不正确"})
+                aid = int_param(item.get("account"), "account", required=True)
+                role_val = str_param(item.get("party_role"), "party_role", 20, required=True)
+                if role_val not in PARTY_ROLES:
+                    raise serializers.ValidationError({"initial_parties": f"无效的参与方身份：{role_val}"})
+                if not Account.objects.filter(pk=aid).exists():
+                    raise serializers.ValidationError({"initial_parties": f"参与方客户 #{aid} 不存在"})
+                key = (aid, role_val)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cleaned_parties.append({
+                    "account_id": aid,
+                    "party_role": role_val,
+                    "is_primary": bool(item.get("is_primary", False)),
+                    "note": str_param(item.get("note"), "note", 200),
+                })
+
         from apps.common.retry import create_with_code
 
-        obj = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=user, sales_owner=owner), serializer=s)
-        audit(self.request, "create", "project", obj.id, f"新建项目 {obj.code} {obj.name}")
+        with transaction.atomic():
+            obj = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=user, sales_owner=owner), serializer=s)
+            for p_item in cleaned_parties:
+                ProjectParty.objects.create(project=obj, **p_item)
+            audit(self.request, "create", "project", obj.id, f"新建项目 {obj.code} {obj.name}" + (f"（关联 {len(cleaned_parties)} 个参与方）" if cleaned_parties else ""))
 
     def update(self, request, *a, **kw):
         partial = kw.pop("partial", False)
@@ -440,7 +475,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
         if stream == ProjectUpdate.PRESALE and phase:
             if phase not in PRESALE_PHASES:
                 raise serializers.ValidationError({"phase": "无效的售前阶段"})
-            if role_of(request.user) == SALES and (phase in SALES_FORBIDDEN_PHASES or project.presale_phase == "成交"):
+            if is_sales_restricted(request.user) and (phase in SALES_FORBIDDEN_PHASES or project.presale_phase == "成交"):
                 raise PermissionDenied("“成交”由中标确认/合同订单确认产生；已成交项目的阶段由商务/负责人维护")
         upd = s.save(project=project, created_by=request.user)
         project.updated_by = request.user
@@ -600,7 +635,7 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
         project = self.get_object()
         user = request.user
-        sales = role_of(user) == SALES
+        sales = is_sales_restricted(user)
         qs = AuditEvent.objects.filter(resource="project", resource_id=str(project.id), action__in=self.SAFE_PROJECT_ACTIONS.keys()).order_by("-at", "-id")[:200]
         rows = []
         for ev in qs:

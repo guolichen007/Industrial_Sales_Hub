@@ -12,7 +12,12 @@ from .models import Account, AccountCategory, BusinessOption, Contact, LegalEnti
 
 class LegalEntitySerializer(serializers.ModelSerializer):
     signoff = serializers.SerializerMethodField()
+    signoff_status = serializers.SerializerMethodField()
     template_version = serializers.SerializerMethodField()
+    contract_template_version = serializers.SerializerMethodField()
+    contract_template_signed = serializers.SerializerMethodField()
+    contract_signoff = serializers.SerializerMethodField()
+    contract_signoff_status = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
@@ -24,11 +29,31 @@ class LegalEntitySerializer(serializers.ModelSerializer):
 
         return TEMPLATE_VERSION
 
+    def get_contract_template_version(self, obj):
+        from apps.contracts.models import ContractRevision
+
+        return ContractRevision.TEMPLATE_VERSION
+
     def get_signoff(self, obj):
         so = obj.current_signoff()
         if not so:
             return None
         return {"id": so.id, "template_key": so.template_key, "template_version": so.template_version, "signed_by": so.signed_by.name, "signed_at": so.signed_at, "note": so.note}
+
+    def get_signoff_status(self, obj):
+        return obj.quote_signoff_status()
+
+    def get_contract_template_signed(self, obj):
+        return obj.current_contract_signoff() is not None
+
+    def get_contract_signoff(self, obj):
+        so = obj.current_contract_signoff()
+        if not so:
+            return None
+        return {"id": so.id, "template_key": so.template_key, "template_version": so.template_version, "signed_by": so.signed_by.name, "signed_at": so.signed_at, "note": so.note}
+
+    def get_contract_signoff_status(self, obj):
+        return obj.contract_signoff_status()
 
 
 class LegalEntityPublicSerializer(serializers.ModelSerializer):
@@ -37,19 +62,14 @@ class LegalEntityPublicSerializer(serializers.ModelSerializer):
     不暴露签收人/时间等管理字段。"""
 
     template_ready = serializers.SerializerMethodField()
+    contract_template_signed = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
         fields = ["id", "code", "name", "short_name", "template_key", "active", "template_ready", "contract_template_signed"]
 
-    contract_template_signed = serializers.SerializerMethodField()
-
     def get_contract_template_signed(self, obj):
-        from apps.contracts.models import ContractRevision
-
-        from .models import TemplateSignoff
-
-        return TemplateSignoff.objects.filter(entity=obj, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION, revoked_at__isnull=True).exists()
+        return obj.current_contract_signoff() is not None
 
     def get_template_ready(self, obj):
         return obj.current_signoff() is not None
@@ -111,10 +131,18 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch"]
 
     def perform_update(self, s):
-        before = s.instance.signoff_config_sha256()
+        before_q = s.instance.signoff_config_sha256()
+        before_c = s.instance.contract_signoff_config_sha256()
         e = s.save()
-        changed = e.signoff_config_sha256() != before
-        audit(self.request, "update", "legal_entity", e.id, f"修改出具主体 {e.short_name}" + ("（关键模板配置变化：原签收失效，需负责人重新签收）" if changed else ""))
+        changed_q = e.signoff_config_sha256() != before_q
+        changed_c = e.contract_signoff_config_sha256() != before_c
+        notes = []
+        if changed_q:
+            notes.append("报价模板配置变化：原报价签收失效")
+        if changed_c:
+            notes.append("合同主体配置变化：原合同批准失效")
+        suffix = f"（{'；'.join(notes)}，需负责人重新签收）" if notes else ""
+        audit(self.request, "update", "legal_entity", e.id, f"修改出具主体 {e.short_name}{suffix}")
 
     @action(detail=True, methods=["post"])
     def signoff(self, request, pk=None):
@@ -131,11 +159,16 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         e = LegalEntity.objects.select_for_update().get(pk=self.get_object().pk)
         note = str_param(request.data.get("note"), "note", 300, required=True)
         if len(note.strip()) < 6:
-            raise BusinessError("请写明签收依据（例如：已与 2026-11 真实样张逐项比对、财务 10 组黄金用例一致）", code="note_required")
+            raise BusinessError("请写明签收依据（例如：已核对公司抬头、Logo、税率金额、商务条款与分页效果）", code="note_required")
         if e.current_signoff(TEMPLATE_VERSION):
             raise BusinessError("当前模板版本与配置已签收", code="already_signed")
-        so = TemplateSignoff.objects.create(entity=e, template_key=e.template_key, template_version=TEMPLATE_VERSION, config_sha256=e.signoff_config_sha256(),
-                                            config={k: getattr(e, k) for k in e.SIGNOFF_FIELDS}, note=note, signed_by=request.user)
+        cfg = {k: getattr(e, k) for k in e.SIGNOFF_FIELDS}
+        if isinstance(request.data.get("checklist"), (dict, list)):
+            cfg["_checklist"] = request.data["checklist"]
+        so = TemplateSignoff.objects.create(
+            entity=e, template_key=e.template_key, template_version=TEMPLATE_VERSION,
+            config_sha256=e.signoff_config_sha256(), config=cfg, note=note, signed_by=request.user,
+        )
         audit(request, "signoff", "legal_entity", e.id, f"签收报价模板 {e.short_name} · {e.template_key}/{TEMPLATE_VERSION}", {"signoff_id": so.id, "note": note})
         return Response(LegalEntitySerializer(e, context={"request": request}).data, status=201)
 
@@ -161,7 +194,7 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="signoff-contract")
     def signoff_contract(self, request, pk=None):
-        """R02-09：负责人批准合同模板（与报价签收分开；测试用虚构批准，生产不默认签收）。"""
+        """R02-09 / R03.1：负责人批准合同模板（独立于报价签收，按合同版本 + 合同主体配置哈希校验；旧版本/旧配置签收不阻止重新批准）。"""
         from apps.common.errors import BusinessError
         from apps.contracts.models import ContractRevision
 
@@ -174,14 +207,38 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         e = LegalEntity.objects.select_for_update().get(pk=self.get_object().pk)
         note = str_param(request.data.get("note"), "note", 300, required=True)
         if len(note.strip()) < 6:
-            raise BusinessError("请写明批准依据（如：已与公司法务/授权负责人核对条款）", code="note_required")
-        if TemplateSignoff.objects.filter(entity=e, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION, revoked_at__isnull=True).exists():
-            raise BusinessError("当前合同模板版本已批准", code="already_signed")
-        so = TemplateSignoff.objects.create(entity=e, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION,
-                                            config_sha256=e.signoff_config_sha256(), config={k: getattr(e, k) for k in e.SIGNOFF_FIELDS},
-                                            note=note, signed_by=request.user)
+            raise BusinessError("请写明批准依据（例如：已核对合同主体信息、交货付款条款、违约责任与签署栏）", code="note_required")
+        if e.current_contract_signoff(ContractRevision.TEMPLATE_VERSION):
+            raise BusinessError("当前合同模板版本与主体配置已批准", code="already_signed")
+        cfg = {k: getattr(e, k) for k in e.CONTRACT_SIGNOFF_FIELDS}
+        if isinstance(request.data.get("checklist"), (dict, list)):
+            cfg["_checklist"] = request.data["checklist"]
+        so = TemplateSignoff.objects.create(
+            entity=e, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION,
+            config_sha256=e.contract_signoff_config_sha256(), config=cfg,
+            note=note, signed_by=request.user,
+        )
         audit(request, "signoff_contract", "legal_entity", e.id, f"批准合同模板 {e.short_name} · CONTRACT/{ContractRevision.TEMPLATE_VERSION}", {"signoff_id": so.id})
         return Response(LegalEntitySerializer(e, context={"request": request}).data, status=201)
+
+    @action(detail=True, methods=["post"], url_path="signoff-contract/revoke")
+    def revoke_contract_signoff(self, request, pk=None):
+        from django.utils import timezone
+
+        from apps.common.errors import BusinessError
+
+        if not can(request.user, "template.signoff"):
+            from rest_framework.exceptions import PermissionDenied
+
+            raise PermissionDenied("仅部门负责人可撤销合同模板批准")
+        e = LegalEntity.objects.select_for_update().get(pk=self.get_object().pk)
+        so = e.current_contract_signoff()
+        if not so:
+            raise BusinessError("当前没有有效的合同模板批准", code="not_signed")
+        so.revoked_by, so.revoked_at, so.revoke_reason = request.user, timezone.now(), str_param(request.data.get("reason"), "reason", 300) or ""
+        so.save()
+        audit(request, "signoff_contract_revoke", "legal_entity", e.id, f"撤销合同模板批准 {e.short_name}", {"signoff_id": so.id})
+        return Response(LegalEntitySerializer(e, context={"request": request}).data)
 
     @action(detail=True, methods=["get"], url_path="signoffs")
     def signoffs(self, request, pk=None):

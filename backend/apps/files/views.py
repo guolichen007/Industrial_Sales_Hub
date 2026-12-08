@@ -15,7 +15,7 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.pdfkit import read_private, store_private
 from apps.common.params import int_param
-from apps.common.roles import can
+from apps.common.roles import LEADER, can, has_role, is_sales_restricted
 
 from .models import Attachment
 
@@ -93,7 +93,7 @@ def _sales_visible_ok(user, att):
 def _klass_ok_for(user, att):
     """P0 修复：销售即使能编辑项目，也只能看到“售前资料”与“已授权销售可见的交付附件”；
     商务/负责人上传的“内部”附件（可能是报价、合同、比价）对销售不可见。"""
-    if att.owner_type != "project" or user.role != "SALES":
+    if att.owner_type != "project" or not is_sales_restricted(user):
         return True
     return att.klass == "PRESALE" or (att.klass == "DELIVERY" and att.sales_visible)
 
@@ -125,7 +125,7 @@ class AttachmentListView(APIView):
         if (qrid := int_param(request.query_params.get("quote_revision"), "quote_revision")) is not None:
             qs = qs.filter(quote_revision_id=qrid)
         if ot and _owner_access(request.user, ot, oid):
-            if ot == "project" and request.user.role == "SALES":
+            if ot == "project" and is_sales_restricted(request.user):
                 qs = qs.filter(Q(klass="PRESALE") | Q(klass="DELIVERY", sales_visible=True))
             return Response(AttachmentSerializer(qs, many=True).data)
         # 无编辑权的销售：只列出该项目中显式授权“销售可见”的交付/进度附件
@@ -183,10 +183,10 @@ class AttachmentListView(APIView):
             except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
                 raise BusinessError("上传文件不是合法的 Excel (.xlsx) 工作簿", code="invalid_xlsx", http_status=400)
         name = Path(f.name).name.replace("\\", "_")[:200]
-        klass = request.data.get("klass") or ("PRESALE" if request.user.role == "SALES" else "INTERNAL")
+        klass = request.data.get("klass") or ("PRESALE" if is_sales_restricted(request.user) else "INTERNAL")
         if not isinstance(klass, str) or klass not in dict(Attachment.CLASSES) or ot != "project" and klass != "INTERNAL":
             raise BusinessError("附件类别无效（只有项目附件可选择售前资料/交付进度）", code="bad_class", http_status=400)
-        if request.user.role == "SALES" and klass != "PRESALE":
+        if is_sales_restricted(request.user) and klass != "PRESALE":
             klass = "PRESALE"  # 销售上传的一律为受控的售前资料
         att = Attachment.objects.create(
             owner_type=ot, owner_id=int(oid), quote_revision=qrev, purpose=purpose,
@@ -240,7 +240,7 @@ class AttachmentDetailView(APIView):
         att = Attachment.objects.filter(pk=pk).first()
         if not att or not _owner_access(request.user, att.owner_type, att.owner_id, write=True) or not _klass_ok_for(request.user, att):
             raise PermissionDenied("无权删除该附件")
-        if att.uploaded_by_id != request.user.id and request.user.role != "LEADER":
+        if att.uploaded_by_id != request.user.id and not has_role(request.user, LEADER):
             raise PermissionDenied("只能删除自己上传的附件（负责人可删除任意附件）")
         audit(request, "delete", "attachment", att.id, f"删除附件 {att.filename}", {"sha256": att.sha256, "owner": f"{att.owner_type}#{att.owner_id}"})
         att.delete()  # 文件本体保留在私有目录（备份/审计可追溯），不再可通过系统访问

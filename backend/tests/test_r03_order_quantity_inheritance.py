@@ -49,7 +49,7 @@ def test_r03_04_host_qty_inheritance_quote_to_contract_and_order(client_for, bas
     assert crev["lines"][0]["supply_type"] == "电缆卷筒"
 
     # 3. 签收合同模板 → 生成合同 → 登记签署 → create-order → 验证 OrderConfirmation 与 OrderSupplyLine
-    TemplateSignoff.objects.create(entity=ent, template_key="CONTRACT", template_version="2026.12-r1", config_sha256="test", config={}, note="测试", signed_by=users["leader"])
+    TemplateSignoff.objects.create(entity=ent, template_key="CONTRACT", template_version="2026.12-r1", config_sha256=ent.contract_signoff_config_sha256(), config={}, note="合同模板核对批准", signed_by=users["leader"])
     # 补齐必要条款
     a.patch(f"/api/contract-revisions/{crev_id}/", {"acceptance_terms": "到货验收", "expected_version": crev["lock_version"]}, format="json")
     assert a.post(f"/api/contract-revisions/{crev_id}/render/").status_code in (200, 201)

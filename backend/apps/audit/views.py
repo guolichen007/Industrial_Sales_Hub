@@ -16,10 +16,10 @@ class AuditSerializer(serializers.ModelSerializer):
 
     def to_representation(self, obj):
         d = super().to_representation(obj)
-        from apps.common.roles import ADMIN, role_of
+        from apps.common.roles import can
 
-        if role_of(self.context["request"].user) == ADMIN and obj.resource not in TECH_RESOURCES:
-            d["summary"] = "（业务操作，摘要仅负责人可见）"  # 管理员为技术角色：不显示项目/客户/报价等业务内容
+        if not can(self.context["request"].user, "project.read") and obj.resource not in TECH_RESOURCES:
+            d["summary"] = "（业务操作，摘要仅负责人可见）"  # 纯技术管理员不显示项目/客户/报价等业务内容
         return d
 
 

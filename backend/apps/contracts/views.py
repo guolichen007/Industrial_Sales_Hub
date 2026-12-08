@@ -514,11 +514,8 @@ class OrderViewSet(viewsets.ModelViewSet):
 
 # ============================================================ R02-09 合同文档（草稿→正式生成→签署登记→订单确认→履约）
 def contract_template_signed(entity):
-    """合同模板签收（与报价签收分开；测试用虚构批准，生产不默认签收）。"""
-    from apps.organizations.models import TemplateSignoff
-
-    return TemplateSignoff.objects.filter(entity=entity, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION,
-                                          revoked_at__isnull=True).exists()
+    """合同模板批准（独立于报价签收，按当前版本与合同主体配置哈希联合校验）。"""
+    return entity.current_contract_signoff() is not None
 
 
 class ContractLineSerializer(serializers.ModelSerializer):

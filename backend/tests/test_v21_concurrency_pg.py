@@ -79,7 +79,7 @@ def test_render_races_with_edits(users, base, make_quote, trial):
         lambda: client(u).post(f"/api/quote-revisions/{rid}/render/"),
         lambda: client(u).post(f"/api/quote-revisions/{rid}/render/"),
         lambda: client(u).patch(f"/api/quote-revisions/{rid}/", {"remark": "race"}, format="json"),
-        lambda: client(u).post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][1].id, "qty": "1"}, format="json"),
+        lambda: client(u).post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][1].id, "qty": "1", "unit_price": "12000"}, format="json"),
         lambda: client(u).patch(f"/api/quote-revisions/{rid}/lines/{line_id}/", {"qty": "9"}, format="json"),
     ])
     codes = status_codes(res)

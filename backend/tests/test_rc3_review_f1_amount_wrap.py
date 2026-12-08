@@ -103,9 +103,9 @@ def _assert_amount_layout(pdf, snap):
 
 # ------------------------------------------------------------------ 单元：适配函数确定性 + 阻断
 def test_template_version_bumped_for_layout_change():
-    # R02-03 换版契约：2026.11-r4 → 2026.12-r5（最终含税口径）；旧 r4 快照原样读取，不重渲染。
+    # R03 换版契约：2026.12-r5 → 2026.12-r6（A/B/C 三套模板排版差异化）；旧快照原样读取，不重渲染。
     # 本断言保留“版式/口径变更必须显式升级模板版本”的门禁语义。
-    assert TEMPLATE_VERSION == "2026.12-r5"
+    assert TEMPLATE_VERSION == "2026.12-r6"
 
 
 

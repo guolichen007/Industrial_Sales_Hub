@@ -51,7 +51,7 @@ def test_sales_sees_only_explicitly_authorized_delivery_files(client_for, base):
     assert s1.get(f"/api/attachments/{delivery['id']}/download/").status_code == 200
     # 枚举 ID：内部附件仍 403
     assert s1.get(f"/api/attachments/{internal['id']}/download/").status_code == 403
-    for i in range(internal["id"] - 2, delivery["id"] + 3):
+    for i in range(max(1, internal["id"] - 2), delivery["id"] + 3):
         r = s1.get(f"/api/attachments/{i}/download/")
         assert r.status_code in (200, 403) and (r.status_code == 403 or i == delivery["id"])
     # 撤回授权立即生效

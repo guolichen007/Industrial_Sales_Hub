@@ -161,7 +161,7 @@ with sync_playwright() as pw:
     check("试用报价不能标记已发送（409）", s == 409 and d.get("code") == "trial_quote", (s, d))
     s, _ = api(pas, "POST", f"/legal-entities/{ents[0]['id']}/signoff/", {"note": "E2E：商务尝试签收"})
     check("商务不能签收模板（403）", s == 403, s)
-    s, d = api(pl, "POST", f"/legal-entities/{ents[0]['id']}/signoff/", {"note": "E2E：负责人按虚构样张核对后签收"})
+    s, d = api(pl, "POST", f"/legal-entities/{ents[0]['id']}/signoff/", {"note": "E2E：负责人已核对公司抬头、Logo、金额与条款样张后签收 A"})
     check("负责人签收模板 A（记录版本/责任人）", s == 201 and d["signoff"]["signed_by"] == "张经理" and d["signoff"]["template_version"], (s, d))
     pas.goto(f"{BASE}/quotes/{qids[0]}")
     pas.wait_for_selector("text=报价明细")
@@ -191,9 +191,12 @@ with sync_playwright() as pw:
     check("创建 V2 草稿", pas.locator("button:has-text('V2')").count() == 1)
     r2 = pas.request.get(f"{BASE}/api/quote-revisions/{v1['id']}/pdf/")
     check("V2 创建后 V1 原字节不变", hashlib.sha256(r2.body()).hexdigest() == v1["pdf_sha256"])
-    # 第二份报价：V1 是试用版本；负责人签收模板 B 后新建 V2 生成正式版本
-    s, _ = api(pl, "POST", f"/legal-entities/{ents[1]['id']}/signoff/", {"note": "E2E：负责人按虚构样张核对后签收 B"})
+    # 第二份报价：V1 是试用版本；负责人签收模板 B 后新建 V2，先明确确认单价再生成正式版本
+    s, _ = api(pl, "POST", f"/legal-entities/{ents[1]['id']}/signoff/", {"note": "E2E：负责人已核对公司抬头、Logo、金额与条款样张后签收 B"})
     s, nv = api(pas, "POST", f"/quotations/{qids[1]}/revisions/")
+    ln_id = nv["lines"][0]["id"]
+    s_p, _ = api(pas, "PATCH", f"/quote-revisions/{nv['id']}/lines/{ln_id}/", {"unit_price": "39000", "price_confirmed": True, "expected_version": nv["lock_version"]})
+    check("第二家公司/客户：正式生成前明确确认单价", s_p == 200, s_p)
     s, d = api(pas, "POST", f"/quote-revisions/{nv['id']}/render/")
     check("第二家公司/客户：签收后新版本生成正式报价", s == 200 and d.get("is_trial") is False, (s, d))
     s, _ = api(pas, "POST", f"/quotations/{qids[1]}/status/", {"status": "SENT"})
@@ -301,9 +304,9 @@ with sync_playwright() as pw:
     check("RC3 R76 列表 API tracking=1 返回安全摘要（无内部说明/金额）", s_tr == 200 and row and row[0]["status"]["delivery"]["label"] == "生产中" and "private_note" not in json.dumps(rows), s_tr)
     d_in = p76s.evaluate("() => new Date().toISOString()")
     pas.goto(BASE + "/quotes")
-    pas.click("button:has-text('+ 新建报价')")
+    pas.click("button:has-text('+ 空白报价')")
     pas.wait_for_selector(".modal")
-    check("R02 新建报价弹窗含服务端搜索框（SearchSelect）", pas.locator(".modal .searchselect input").count() >= 1)
+    check("R02/R03 新建空白报价弹窗含服务端搜索框（SearchSelect）", pas.locator(".modal .searchselect input").count() >= 1)
     s, qi2 = api(pas, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"]})
     import datetime as _dt
     want = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=8)).date().isoformat()
@@ -508,6 +511,24 @@ with sync_playwright() as pw:
     check("RC3 审查 R75-03 不能新建与完结阶段同名的阶段（400）", s_n == 400, s_n)
     s, me_p = api(pl, "GET", f"/projects/{pid}/")
     check("RC3 合同确认后仍保持中标锁定（成交、sales_locked_at）", me_p["presale_phase"] == "成交" and me_p["sales_locked_at"], me_p.get("presale_phase"))
+
+    # ---------- R03.1：ADMIN + LEADER 双角色浏览器验收（业务工作区 + 技术设置同时可用） ----------
+    s_dual, dual_u = api(pa, "POST", "/users/", {"username": "dual_boss", "display_name": "高齐·双角色", "roles": ["ADMIN", "LEADER"], "password": PW})
+    check("R03.1 管理员创建 ADMIN+LEADER 双角色账号", s_dual == 201 and set(dual_u.get("roles") or []) == {"ADMIN", "LEADER"}, (s_dual, dual_u))
+    c_dual = new(1920, 1080)
+    p_dual = login(c_dual, "dual_boss", PW)
+    p_dual.wait_for_selector("text=经营与项目总览", timeout=15000)
+    dual_nav = nav_labels(p_dual)
+    check("R03.1 双角色首页进入业务总览且侧边栏含业务与系统设置", "报价中心" in dual_nav and "项目台账" in dual_nav and "系统设置" in dual_nav, dual_nav)
+    s_dp, dp_list = api(p_dual, "GET", "/projects/")
+    check("R03.1 双角色项目列表不为空（不再被 ADMIN 主角色拦截）", s_dp == 200 and len(dp_list) >= 1, (s_dp, len(dp_list or [])))
+    p_dual.goto(BASE + "/settings")
+    p_dual.wait_for_selector("text=账号与角色", timeout=15000)
+    check("R03.1 双角色可同时访问技术设置（账号与角色）与模板签收", "账号与角色" in p_dual.inner_text("body") and "报价模板验收" in p_dual.inner_text("body") and "合同模板验收" in p_dual.inner_text("body"))
+    s_cs, cs_d = api(p_dual, "POST", f"/legal-entities/{ents[0]['id']}/signoff-contract/", {"note": "E2E：双角色负责人核对合同主体与条款后批准"})
+    check("R03.1 双角色批准合同模板后接口立即返回已签收", s_cs == 201 and cs_d.get("contract_template_signed") is True and cs_d.get("contract_signoff_status", {}).get("status") == "SIGNED", (s_cs, cs_d))
+    p_dual.screenshot(path=f"{OUT}/16_r031_dual_role_settings.png", full_page=True)
+    c_dual.close()
 
     # ---------- 匿名 ----------
     can_ = new()

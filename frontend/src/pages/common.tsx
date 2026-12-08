@@ -29,8 +29,8 @@ export function Attachments({
   const [list, reload, , err] = useLoad(() => get<any[]>(query), [query]);
   const ref = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
-  const { can, me } = useAuth();
-  const [klass, setKlass] = useState(ownerType === "project" && me?.role !== "SALES" ? "INTERNAL" : "");
+  const { can, me, hasRole, isSalesRestricted } = useAuth();
+  const [klass, setKlass] = useState(ownerType === "project" && !isSalesRestricted ? "INTERNAL" : "");
   const manage = can("project.edit_any");
   const upload = async (f: File) => {
     const fd = new FormData();
@@ -79,7 +79,7 @@ export function Attachments({
                 <td>{(a.size / 1024).toFixed(1)} KB</td><td>{a.uploaded_by_name}</td><td>{dt(a.uploaded_at, true)}</td>
                 <td className="rowactions"><a className="btn mini" href={`/api/attachments/${a.id}/download/`}>下载</a>
                   {manage && a.klass === "DELIVERY" && <button className="btn mini" onClick={() => patch(`/attachments/${a.id}/`, { sales_visible: !a.sales_visible }).then(reload).catch(fail)}>{a.sales_visible ? "撤回销售可见" : "授权销售可见"}</button>}
-                  {canUpload && (a.uploaded_by_name === me?.name || me?.role === "LEADER") && <button className="btn mini" onClick={() => confirm(`删除附件「${a.filename}」？`) && del(`/attachments/${a.id}/`).then(reload).catch(fail)}>删除</button>}</td>
+                  {canUpload && (a.uploaded_by_name === me?.name || hasRole("LEADER")) && <button className="btn mini" onClick={() => confirm(`删除附件「${a.filename}」？`) && del(`/attachments/${a.id}/`).then(reload).catch(fail)}>删除</button>}</td>
               </tr>
             ))}
             {list && list.length === 0 && <tr><td colSpan={6} className="empty-cell">暂无附件（支持 PDF、图片、xlsx、docx、zip，≤20MB）</td></tr>}

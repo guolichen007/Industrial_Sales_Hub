@@ -117,12 +117,61 @@ def effective_caps(role):
     return sorted(k for k in CAP if role in effective_roles(k))
 
 
+VALID_ROLES = {k for k, _ in ROLE_CHOICES}
+ROLE_LABELS = dict(ROLE_CHOICES)
+ROLE_ORDER = [ADMIN, LEADER, ASSISTANT, SALES, FINANCE]
+
+
+def assigned_roles(user) -> set[str]:
+    """返回用户拥有的全部有效角色集合（主角色 + additional_roles，去重且仅接受 ROLE_CHOICES）。"""
+    if not (user and getattr(user, "is_authenticated", False)):
+        return set()
+    out = set()
+    primary = getattr(user, "role", None)
+    if primary in VALID_ROLES:
+        out.add(primary)
+    extra = getattr(user, "additional_roles", None) or []
+    if isinstance(extra, (list, tuple, set)):
+        for r in extra:
+            if r in VALID_ROLES:
+                out.add(r)
+    return out
+
+
+def assigned_roles_list(user) -> list[str]:
+    """返回稳定排序的用户角色列表（按 ROLE_ORDER 排列）。"""
+    roles = assigned_roles(user)
+    return [r for r in ROLE_ORDER if r in roles]
+
+
+def has_role(user, role: str) -> bool:
+    return role in assigned_roles(user)
+
+
+def effective_caps_for_roles(roles) -> set[str]:
+    caps: set[str] = set()
+    for r in roles or ():
+        if r in VALID_ROLES:
+            caps.update(effective_caps(r))
+    return caps
+
+
+def effective_caps_for_user(user) -> list[str]:
+    return sorted(effective_caps_for_roles(assigned_roles(user)))
+
+
 def role_of(user):
+    """主角色兼容接口（不用于多角色权限判断，权限判断请使用 can() / has_role() / assigned_roles()）。"""
     return getattr(user, "role", None) if user and user.is_authenticated else None
 
 
 def can(user, cap):
-    return role_of(user) in effective_roles(cap)
+    return bool(assigned_roles(user) & effective_roles(cap))
+
+
+def is_sales_restricted(user) -> bool:
+    """是否受单销售角色范围/只读/字段裁剪限制（具备 project.edit_any 如 LEADER+SALES 则不受限）。"""
+    return has_role(user, SALES) and not can(user, "project.edit_any")
 
 
 def sales_project_scope_own():

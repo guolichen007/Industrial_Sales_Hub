@@ -23,7 +23,7 @@ def test_C1_finance_full_quote_workflow(client_for, base, users):
     q = f.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": ent.id}, format="json")
     assert q.status_code == 201
     rid = q.json()["latest"]["id"]
-    assert f.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "2"}, format="json").status_code == 201
+    assert f.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "2", "unit_price": "39000"}, format="json").status_code == 201
     assert f.patch(f"/api/quote-revisions/{rid}/", {"payment_terms": "预付 30%"}, format="json").status_code == 200
     r = f.post(f"/api/quote-revisions/{rid}/render/")
     assert r.status_code == 200 and r.json()["is_trial"] is False and r.json()["total_gross"] not in ("0", "0.00")  # 含税正式报价
@@ -49,7 +49,24 @@ def test_C1_finance_still_denied_contract_and_performance_amounts(client_for, ba
     assert o.status_code == 201 and "contract_amount" not in o.json() and o.json()["quote_code"]
     assert f.post(f"/api/order-confirmations/{o.json()['id']}/amount/", {"contract_amount": "100"}, format="json").status_code == 403
     client_for("leader").post(f"/api/order-confirmations/{o.json()['id']}/amount/", {"contract_amount": "123456.78"}, format="json")
-    for url in ("/api/order-confirmations/", f"/api/projects/{base['p_sales'].id}/related/", "/api/performances/", "/api/performances/stats/", "/api/dashboard/", f"/api/projects/{base['p_sales'].id}/"):
+    # R03.1：逐字段验证财务数据边界——
+    # 1) 订单列表不允许出现 contract_amount 编辑字段，供货行不允许出现单价/金额；
+    #    但允许 R02-08/R03 设计的 finance_summary（receivable/received/invoiced）作为财务应收/回款/开票汇总。
+    orders_resp = f.get("/api/order-confirmations/")
+    assert orders_resp.status_code == 200
+    orders_data = orders_resp.json()
+    assert len(orders_data) == 1
+    row = orders_data[0]
+    assert "contract_amount" not in row
+    assert not (AMOUNT_KEYS & set(keys(row)))
+    for sl in row.get("supply_lines", []):
+        for forbidden in ("unit_price", "line_net", "line_tax", "line_gross"):
+            assert forbidden not in sl, (forbidden, sl)
+    # finance_summary 允许包含财务应收基数与回款/开票汇总
+    fs = row.get("finance_summary")
+    assert fs is not None and fs["receivable"] == "123456.78" and "received" in fs and "invoiced" in fs
+    # 2) 其余项目/业绩/总览接口不得暴露 contract_amount、内部业绩金额或该金额字符串
+    for url in (f"/api/projects/{base['p_sales'].id}/related/", "/api/performances/", "/api/performances/stats/", "/api/dashboard/", f"/api/projects/{base['p_sales'].id}/"):
         body = f.get(url)
         assert body.status_code == 200, url
         assert not (AMOUNT_KEYS & set(keys(body.json()))), (url, AMOUNT_KEYS & set(keys(body.json())))

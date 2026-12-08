@@ -313,7 +313,7 @@ def test_R02_01_legacy_inquiry_status_sync_after_quote_sent(client_for, base):
     _attach(q["id"], inq)
     assert inq.status == "OPEN"
     rid = q["latest"]["id"]
-    a.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1"}, format="json")
+    a.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1", "unit_price": "39000"}, format="json")
     assert a.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
     inq.refresh_from_db()
     assert inq.status == "OPEN"  # 已生成 PDF 但未发送：遗留询价不因生成而变化

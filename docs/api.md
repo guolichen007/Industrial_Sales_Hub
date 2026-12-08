@@ -92,7 +92,20 @@
 | POST | `finance/payments/{id}/reverse/` `finance/invoices/{id}/reverse/` | — | LE FI | 冲销/冲红：void+反向凭证（不物理删除、不双算、不可再冲） |
 | GET | `finance/orders/` `finance/retention-due/` | LE FI | — | 财务工作台列表+合计；质保到期分桶与筛选（overdue/today/7d/30d/all，P4.1 起逾期与今日分开） |
 | GET/POST/PATCH/DELETE | `performance-items/` | BUSINESS | LE AS（FI 随商务口径） | R02-06 实际交付明细；多批合计≤确认供货量（受控理由可调整） |
-| POST | `performances/customer-export/{preview,pdf,xlsx}/` | LE AS SA | — | R02-06 客户业绩六字段导出：仅已确认+双名称授权+交付日期齐备行；PDF 横向 A4 重复表头；Excel 冻结表头/日期列类型/公式注入防护；SA 仅本人范围 |
+| POST | `performances/customer-export/{preview,pdf,xlsx}/` | LE AS SA | — | R02-06/R03 客户业绩动态列导出：仅已确认+双名称授权+交付日期齐备行；支持 `company`、多选 `supply_type_ids`、`date_from/date_to` 及白名单 `columns`；PDF 横向 A4 重复表头；Excel 冻结表头/公式注入防护 |
+
+## R03 新增（报价复用、Excel 双格式、合同扩展与业绩自动带入）
+
+| 方法 | 路径 | 读 | 写 | 说明 |
+|---|---|---|---|---|
+| GET | `products/brands/` | 业务角色 | — | 固定产品品牌下拉选项（Field/Bolenteck/Kelad） |
+| GET/POST/PATCH | `quote-presets/` | LE AS（FI 随报价口径） | 同左 | 报价模板库（FULL/TERMS_ONLY）；`versions/` 创建不可变新版本、`apply/` 按幂等键应用模板创建报价（跨公司默认不继承单价） |
+| POST | `quotations/copy-from-revision/` | — | LE AS（FI 随报价口径） | 从指定历史冻结报价版本复制新建报价（拒绝 LEGACY 口径静默转含税） |
+| POST | `quotations/{id}/revisions/` 补充 | — | LE AS（FI 随报价口径） | 支持可选 `source_revision_id` 复制指定历史版本为新草稿 |
+| GET | `quote-revisions/{id}/xlsx/` | LE AS（FI 随报价口径） | — | 导出报价 Excel（含公式与隐藏 `_ISH_META` 元数据表） |
+| POST | `attachments/` 补充 | 跟随所属对象 | 跟随所属对象 | 支持 `quote_revision` 与 `purpose=QUOTE_XLSX_EDITED` 回传修改后报价 Excel 归档（不改写报价库） |
+| PATCH/POST | `order-confirmations/{id}/` `…/shipping/` | LE AS FI | LE AS / FI（shipping） | DRAFT 合同乐观锁编辑；发货日期与备货单号登记；支持 `legal_entity/customer/q/signed_from/signed_to/supply_type_ids` 筛选 |
+| GET | `performances/project-prefill/?project=` | LE AS（FI 随商务口径） | — | 按项目自动带入历史业绩基础资料（不伪造客户名与日期） |
 
 | POST | `import-batches/preview/` `import-batches/{id}/commit/` | — | LE AS | |
 | GET | `audit-events/` | AD LE | — | 只读 |

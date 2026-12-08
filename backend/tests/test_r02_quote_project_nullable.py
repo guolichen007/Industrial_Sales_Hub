@@ -31,7 +31,7 @@ def test_R02_02_snapshot_project_shape_when_unlinked(client_for, base):
     a = client_for("assistant")
     q = a.post("/api/quotations/", {"recipient": base["accs"][0].id, "legal_entity": base["ents"][0].id}, format="json").json()
     rid = q["latest"]["id"]
-    a.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1"}, format="json")
+    a.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1", "unit_price": "39000"}, format="json")
     assert a.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
     snap = QuoteRevision.objects.get(pk=rid).snapshot
     assert snap["project"] == {"id": None, "code": "", "name": ""}

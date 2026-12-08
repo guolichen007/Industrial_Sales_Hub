@@ -145,8 +145,14 @@ export default function App() {
           </div>
         </div>
         {(() => {
-          // 商务工作区：负责人/商务/财务（有询价或项目全量编辑能力）；销售工作区：销售；管理员只有技术设置
-          const board = me.role === "SALES" ? { title: "销售工作区", items: SALES_NAV } : me.role === "ADMIN" ? { title: "技术管理", items: [] as NavItem[] } : { title: "商务工作区", items: BUSINESS_NAV };
+          // R03.1 多角色工作区：基于有效能力决定工作区，不再仅看 primary role
+          const hasBusiness = can("project.read");
+          const isBusinessBoard = can("project.edit_any") || can("quote.access") || can("order.access");
+          const board = !hasBusiness
+            ? { title: "技术管理", items: [] as NavItem[] }
+            : isBusinessBoard
+              ? { title: "商务工作区", items: BUSINESS_NAV }
+              : { title: "销售工作区", items: SALES_NAV };
           const items = board.items.filter((n) => !n.cap || can(n.cap));
           const link = (n: NavItem) => (
             <NavLink key={n.to + n.label} to={n.to} end={n.to === "/"} className={({ isActive }) => "navitem" + (isActive ? " active" : "")}>
@@ -159,7 +165,7 @@ export default function App() {
               <div className="aside-title">{board.title}</div>
               <nav className="nav">
                 {items.map(link)}
-                {me.role === "ADMIN" && link({ to: "/", label: "工作台", glyph: "◈" })}
+                {!hasBusiness && link({ to: "/", label: "工作台", glyph: "◈" })}
               </nav>
               <div className="aside-title">技术设置</div>
               <nav className="nav">{TECH_NAV.map(link)}</nav>

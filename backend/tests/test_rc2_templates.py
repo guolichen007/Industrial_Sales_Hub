@@ -142,10 +142,12 @@ def test_signoff_invalidated_by_key_config_change_and_revocable(client_for, base
     assert ent.current_signoff() is None
     _, rid = _quote(c, base, ent, [{"name": "x", "model": "y", "unit": "台", "qty": "1", "unit_price": "1"}])
     assert c.post(f"/api/quote-revisions/{rid}/render/").status_code == 409
-    # 非关键字段（地址）变化 → 签收仍有效
+    # R03.1：地址同样打印在报价单抬头，修改地址后原签收自动失效，需重新签收
     sign_template(ent, users["leader"])
     assert c.patch(f"/api/legal-entities/{ent.id}/", {"address": "新地址"}, format="json").status_code == 200
     ent.refresh_from_db()
+    assert ent.current_signoff() is None
+    sign_template(ent, users["leader"])
     assert ent.current_signoff() is not None
     # 负责人撤销
     assert client_for("assistant").post(f"/api/legal-entities/{ent.id}/signoff/revoke/", {"reason": "x"}, format="json").status_code == 403

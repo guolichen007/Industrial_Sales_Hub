@@ -434,7 +434,7 @@ class CaseReleaseViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = CaseRelease.objects.select_related("created_by")
-        if role_of(self.request.user) == SALES:
+        if not can(self.request.user, "case.withdraw"):
             qs = qs.filter(withdrawn=False)
         return qs
 

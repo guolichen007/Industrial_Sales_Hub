@@ -253,7 +253,16 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
                       <td><button type="button" className="btn mini warn" disabled={nestedItems.length <= 1} onClick={() => setNestedItems((prev) => prev.filter((_, j) => j !== i))}>删</button></td>
                     </tr>
                   ))}
-                  <tr><td colSpan={7}><button type="button" className="btn mini" onClick={() => setNestedItems((prev) => [...prev, { supply_option: "", supply_type: "", name: "", model: "", qty: "1", unit: "台", actual_delivery_date: "" }])}>+ 添加供货明细</button></td></tr>
+                  <tr>
+                    <td colSpan={7}>
+                      <div className="rowactions">
+                        <button type="button" className="btn mini" onClick={() => setNestedItems((prev) => [...prev, { supply_option: "", supply_type: "", name: "", model: "", qty: "1", unit: "台", actual_delivery_date: "" }])}>+ 添加供货明细</button>
+                        {nestedItems.length > 0 && (
+                          <button type="button" className="btn mini soft" onClick={() => setNestedItems((prev) => [...prev, { ...prev[prev.length - 1] }])}>复制上一条明细</button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
                 </tbody>
               </table>
             </div>
@@ -280,7 +289,7 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
 }
 
 export default function Performance() {
-  const { can, me } = useAuth();
+  const { can, isSalesRestricted } = useAuth();
   const { notify, fail } = useToast();
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
@@ -318,7 +327,7 @@ export default function Performance() {
   const seeAmt = can("performance.see_amount");
   return (
     <>
-      <PageHead k="PERFORMANCE LEDGER" title="业绩台账" sub={seeAmt ? "订单确认自动生成 + 历史项目联动补录（待核实→负责人确认）" : me!.role === "SALES" ? "我的业绩（按负责/参与归属授权，不含内部金额）" : "业绩安全视图（不含内部金额）"}>
+      <PageHead k="PERFORMANCE LEDGER" title="业绩台账" sub={seeAmt ? "订单确认自动生成 + 历史项目联动补录（待核实→负责人确认）" : isSalesRestricted ? "我的业绩（按负责/参与归属授权，不含内部金额）" : "业绩安全视图（不含内部金额）"}>
         {can("performance.export") && <a className="btn" href={"/api/performances/export/" + qs(filters)}>导出 Excel</a>}
         {can("performance.export") && (
           <span className="rowactions">

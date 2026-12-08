@@ -2,11 +2,12 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { dt, get, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
-import { EXECUTION_PHASES, PRESALE_PHASES } from "../options";
+import { EXECUTION_PHASES, PARTY_ROLES, PRESALE_PHASES } from "../options";
+import SearchSelect from "../SearchSelect";
 import { Chip, Field, Loading, Modal, PageHead, TrackStatusCell, useForm, useLoad, useToast } from "../ui";
 
 export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onClose: () => void; onSaved: (p: any) => void }) {
-  const { can, me } = useAuth();
+  const { can, me, isSalesRestricted } = useAuth();
   const { notify, fail } = useToast();
   const [users] = useLoad(() => get<any[]>("/user-options/"), []);
   const [dicts] = useLoad<any[]>(() => get("/business-options/"), []);
@@ -14,19 +15,34 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
   const f = useForm({
     name: initial?.name || "", industry: initial?.industry || "", machine_type: initial?.machine_type || "", region: initial?.region || "",
     location: initial?.location || "", investor: initial?.investor || "", description: initial?.description || "",
-    presale_phase: initial?.presale_phase || "线索发现", sales_owner: initial?.sales_owner ?? (me!.role === "SALES" ? me!.id : ""), delivery_due_on: initial?.delivery_due_on || "",
+    presale_phase: initial?.presale_phase || "线索发现", sales_owner: initial?.sales_owner ?? (isSalesRestricted ? me!.id : ""), delivery_due_on: initial?.delivery_due_on || "",
   });
   const [busy, setBusy] = useState(false);
   const [members, setMembers] = useState<number[]>(initial?.members || []);
+  const [parties, setParties] = useState<{ account: number; account_name: string; party_role: string; is_primary: boolean }[]>([]);
+  const [pickAcc, setPickAcc] = useState<{ id: number; name: string } | null>(null);
+  const [pickRole, setPickRole] = useState("主机厂");
+  const [pickPrimary, setPickPrimary] = useState(false);
+  const hasUserRole = (u: any, role: string) => (u.roles?.length ? u.roles : [u.role]).includes(role);
+  const addParty = () => {
+    if (!pickAcc) return;
+    if (parties.some((p) => p.account === pickAcc.id && p.party_role === pickRole)) return;
+    setParties((prev) => [...prev, { account: pickAcc.id, account_name: pickAcc.name, party_role: pickRole, is_primary: pickPrimary }]);
+    setPickAcc(null);
+    setPickPrimary(false);
+  };
   const save = async () => {
     setBusy(true);
     try {
       const body: any = { ...f.v, sales_owner: f.v.sales_owner || null, delivery_due_on: f.v.delivery_due_on || null };
       if (!can("delivery.write") || !initial?.sales_locked_at) delete body.delivery_due_on;
       if (can("project.edit_any")) body.members = members;
-      if (me!.role === "SALES") delete body.sales_owner;
+      if (isSalesRestricted) delete body.sales_owner;
+      if (!initial && parties.length) {
+        body.initial_parties = parties.map(({ account, party_role, is_primary }) => ({ account, party_role, is_primary }));
+      }
       const p = initial ? await patch(`/projects/${initial.id}/`, body) : await post("/projects/", body);
-      notify(initial ? "项目已更新" : `项目 ${p.code} 已创建，可继续关联参与方`);
+      notify(initial ? "项目已更新" : `项目 ${p.code} 已创建${parties.length ? `（已关联 ${parties.length} 个参与方）` : "，可继续关联参与方"}`);
       onSaved(p);
     } catch (e) {
       f.catchErr(e);
@@ -45,20 +61,46 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
         <Field label="区域"><input className="input" {...f.bind("region")} /></Field>
         <Field label="项目地点"><input className="input" {...f.bind("location")} /></Field>
         <Field label="投资方（文字）"><input className="input" {...f.bind("investor")} /></Field>
-        <Field label="售前阶段" hint={me!.role === "SALES" ? "“成交”由合同/订单确认自动产生" : undefined}>
-          <select className="select" {...f.bind("presale_phase")}>{PRESALE_PHASES.filter((x) => me!.role !== "SALES" || x !== "成交" || initial?.presale_phase === "成交").map((x) => <option key={x}>{x}</option>)}</select>
+        <Field label="售前阶段" hint={isSalesRestricted ? "“成交”由合同/订单确认自动产生" : undefined}>
+          <select className="select" {...f.bind("presale_phase")}>{PRESALE_PHASES.filter((x) => !isSalesRestricted || x !== "成交" || initial?.presale_phase === "成交").map((x) => <option key={x}>{x}</option>)}</select>
         </Field>
-        <Field label="销售负责人" hint={me!.role === "SALES" ? "销售不能变更负责人" : undefined}>
-          <select className="select" {...f.bind("sales_owner")} disabled={me!.role === "SALES"}>
+        <Field label="销售负责人" hint={isSalesRestricted ? "销售不能变更负责人" : undefined}>
+          <select className="select" {...f.bind("sales_owner")} disabled={isSalesRestricted}>
             <option value="">（未指定）</option>
-            {(users || []).filter((u) => u.role === "SALES" || u.role === "LEADER").map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+            {(users || []).filter((u) => hasUserRole(u, "SALES") || hasUserRole(u, "LEADER")).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
           </select>
         </Field>
         {can("project.edit_any") && (
           <Field label="参与成员（可编辑该项目、查看项目附件）" full hint="仅商务/负责人可指派；成员不扩大业绩可见范围">
-            <div className="tagline">{(users || []).filter((u) => u.role === "SALES").map((u) => (
+            <div className="tagline">{(users || []).filter((u) => hasUserRole(u, "SALES")).map((u) => (
               <label key={u.id} className="chk"><input type="checkbox" checked={members.includes(u.id)} onChange={(e) => setMembers(e.target.checked ? [...members, u.id] : members.filter((x) => x !== u.id))} />{u.name}</label>
             ))}</div>
+          </Field>
+        )}
+        {!initial && (
+          <Field label="关联参与方（可选：主机厂 / 业主 / 投资方 / 客户，随项目一次保存）" full>
+            <div style={{ display: "grid", gap: 6 }}>
+              <div className="inline-form">
+                <div style={{ flex: 2, minWidth: 180 }}>
+                  <SearchSelect endpoint="/accounts/options/" value={pickAcc?.id || ""} selected={pickAcc} onChange={(_id, o) => setPickAcc(o ? { id: o.id, name: o.name } : null)} rowLabel={(a) => a.name} placeholder="搜索客户组织…" />
+                </div>
+                <select className="select" value={pickRole} onChange={(e) => setPickRole(e.target.value)} style={{ width: 110 }}>
+                  {PARTY_ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+                <label className="chk"><input type="checkbox" checked={pickPrimary} onChange={(e) => setPickPrimary(e.target.checked)} />主参与方</label>
+                <button type="button" className="btn mini soft" disabled={!pickAcc} onClick={addParty}>+ 添加</button>
+              </div>
+              {parties.length > 0 && (
+                <div className="tagline">
+                  {parties.map((p, i) => (
+                    <span key={`${p.account}-${p.party_role}`} className="chip">
+                      {p.party_role}：{p.account_name}{p.is_primary ? " ★" : ""}
+                      <button type="button" onClick={() => setParties((prev) => prev.filter((_, j) => j !== i))} style={{ marginLeft: 4, border: 0, background: "none", cursor: "pointer" }}>×</button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </Field>
         )}
         {can("delivery.write") && initial?.sales_locked_at && <Field label="计划交付完结日期（逾期提醒）"><input className="input" type="date" {...f.bind("delivery_due_on")} /></Field>}

@@ -14,7 +14,7 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.money import apply_discount, rmb_upper
 from apps.common.params import int_param, str_param
-from apps.common.roles import HasCap, can, role_of
+from apps.common.roles import FINANCE, HasCap, can, has_role, role_of
 from apps.products.models import Product
 
 from . import services
@@ -312,7 +312,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
         if not can(request.user, "quote.access"):
             raise PermissionDenied()
         full = can(request.user, "product.write")
-        finance = role_of(request.user) == "FINANCE"
+        finance = has_role(request.user, FINANCE) and not full
         if not (full or finance):
             raise PermissionDenied()
         from apps.products.services import create_product

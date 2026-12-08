@@ -20,7 +20,20 @@ from apps.audit.models import AuditEvent
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.params import str_param
-from apps.common.roles import ADMIN, HasCap, effective_caps, role_of
+from apps.common.roles import (
+    ADMIN,
+    LEADER,
+    ROLE_LABELS,
+    ROLE_ORDER,
+    SALES,
+    VALID_ROLES,
+    HasCap,
+    assigned_roles,
+    assigned_roles_list,
+    effective_caps_for_user,
+    has_role,
+    role_of,
+)
 
 from .models import User
 
@@ -30,13 +43,17 @@ LOGIN_WINDOW = timedelta(minutes=15)
 
 def me_payload(user):
     role = role_of(user)
+    roles = assigned_roles_list(user)
+    labels = [ROLE_LABELS[r] for r in roles]
     return {
         "id": user.id,
         "username": user.username,
         "name": user.name,
         "role": role,
-        "role_label": user.get_role_display(),
-        "caps": effective_caps(role),
+        "roles": roles,
+        "role_label": " + ".join(labels) if labels else user.get_role_display(),
+        "role_labels": labels,
+        "caps": effective_caps_for_user(user),
         "flags": {
             "performance_confirm_mode": settings.PERFORMANCE_CONFIRM_MODE,
             "project_visibility": settings.PROJECT_VISIBILITY,
@@ -75,7 +92,7 @@ class PublicInfoView(APIView):
             "version": settings.APP_VERSION,
             "mode": settings.MODE,
             "https": settings.HTTPS_ENABLED,
-            "initialized": User.objects.filter(role=ADMIN, is_active=True).exists(),
+            "initialized": any(has_role(u, ADMIN) for u in User.objects.filter(is_active=True)),
             "maintenance": settings.MAINTENANCE_FLAG.exists(),
         })
 
@@ -140,12 +157,37 @@ class ChangePasswordView(APIView):
 
 class UserSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
-    role_label = serializers.CharField(source="get_role_display", read_only=True)
+    role_label = serializers.SerializerMethodField()
+    roles = serializers.ListField(child=serializers.CharField(), required=False)
+    role_labels = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "username", "display_name", "phone", "email", "role", "role_label", "is_active", "last_login", "password"]
+        fields = ["id", "username", "display_name", "phone", "email", "role", "roles", "role_label", "role_labels", "is_active", "last_login", "password"]
         read_only_fields = ["last_login"]
+
+    def get_role_label(self, obj):
+        labels = [ROLE_LABELS[r] for r in assigned_roles_list(obj)]
+        return " + ".join(labels) if labels else obj.get_role_display()
+
+    def get_role_labels(self, obj):
+        return [ROLE_LABELS[r] for r in assigned_roles_list(obj)]
+
+    def to_representation(self, obj):
+        d = super().to_representation(obj)
+        d["roles"] = assigned_roles_list(obj)
+        return d
+
+    def validate_roles(self, value):
+        if not isinstance(value, list) or not value:
+            raise serializers.ValidationError("至少选择一个角色")
+        cleaned = []
+        for r in value:
+            if r not in VALID_ROLES:
+                raise serializers.ValidationError(f"无效的角色：{r}")
+            if r not in cleaned:
+                cleaned.append(r)
+        return cleaned
 
     def validate(self, data):
         pwd = data.get("password")
@@ -157,12 +199,26 @@ class UserSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"password": list(e.messages)})
         if self.instance and "username" in data and data["username"] != self.instance.username:
             raise serializers.ValidationError({"username": "用户名创建后不可修改"})
+
+        # R03.1：规范化 role 与 additional_roles
+        if "roles" in data:
+            req_roles = data.pop("roles")
+            ordered = [r for r in ROLE_ORDER if r in req_roles]
+            req_primary = data.get("role")
+            primary = req_primary if req_primary in ordered else ordered[0]
+            data["role"] = primary
+            data["additional_roles"] = [r for r in ordered if r != primary]
+        elif "role" in data:
+            # 兼容旧单角色请求：清空附加角色，避免意外残留
+            data["additional_roles"] = []
         return data
 
     def create(self, data):
         pwd = data.pop("password", None)
         if not pwd:
             raise serializers.ValidationError({"password": "新建账号必须设置初始密码"})
+        data.setdefault("role", SALES)
+        data.setdefault("additional_roles", [])
         u = User(**data)
         u.set_password(pwd)
         u.save()
@@ -186,36 +242,52 @@ class UserViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, s):
         u = s.save()
-        audit(self.request, "create", "user", u.id, f"新建账号 {u.username}（{u.get_role_display()}）")
+        labels = " + ".join(ROLE_LABELS[r] for r in assigned_roles_list(u))
+        audit(self.request, "create", "user", u.id, f"新建账号 {u.username}（{labels}）")
 
     def perform_update(self, s):
-        # 固定锁顺序避免死锁：先按 id 顺序锁住全部启用管理员行，再锁目标行
-        admins = list(User.objects.select_for_update().filter(role=ADMIN, is_active=True).order_by("id").values_list("id", flat=True))
-        inst = User.objects.select_for_update().get(pk=s.instance.pk)
-        new_role = s.validated_data.get("role", inst.role)
-        new_active = s.validated_data.get("is_active", inst.is_active)
-        if inst.role == ADMIN and inst.is_active and (new_role != ADMIN or not new_active):
-            # 最后一个管理员保护
-            if len(admins) <= 1:
-                raise BusinessError("不能停用或降级最后一个管理员，请先创建另一个管理员。", code="last_admin")
-        role_changed = new_role != inst.role
-        s.instance = inst
-        u = s.save()
-        if not u.is_active or role_changed or s.validated_data.get("password"):
-            kill_sessions(u.id)  # 停用、改角色、重置密码后立即失效
-        changed = {k: v for k, v in s.validated_data.items() if k != "password"}
-        if s.validated_data.get("password"):
-            changed["password"] = "(已重置)"
-        audit(self.request, "update", "user", u.id, f"修改账号 {u.username}", changed)
+        # 固定锁顺序避免死锁：按 id 顺序锁住全部启用用户与目标行，保证并发下最后管理员/最后负责人保护严格生效
+        with transaction.atomic():
+            active_users = list(User.objects.select_for_update().filter(is_active=True).order_by("id"))
+            inst = User.objects.select_for_update().get(pk=s.instance.pk)
+            old_roles = assigned_roles(inst)
+            new_role = s.validated_data.get("role", inst.role)
+            new_extra = s.validated_data.get("additional_roles", inst.additional_roles)
+            new_roles = {r for r in ([new_role] + list(new_extra or [])) if r in VALID_ROLES}
+            new_active = s.validated_data.get("is_active", inst.is_active)
+
+            if inst.is_active and ADMIN in old_roles and (ADMIN not in new_roles or not new_active):
+                admin_count = sum(1 for u in active_users if has_role(u, ADMIN))
+                if admin_count <= 1:
+                    raise BusinessError("不能停用或降级最后一个管理员，请先创建另一个管理员。", code="last_admin")
+            if inst.is_active and LEADER in old_roles and (LEADER not in new_roles or not new_active):
+                leader_count = sum(1 for u in active_users if has_role(u, LEADER))
+                if leader_count <= 1:
+                    raise BusinessError("不能停用或降级最后一个部门负责人，请先创建另一个部门负责人。", code="last_leader")
+
+            role_changed = new_roles != old_roles or new_role != inst.role
+            s.instance = inst
+            u = s.save()
+            if not u.is_active or role_changed or s.validated_data.get("password"):
+                kill_sessions(u.id)  # 停用、改角色、重置密码后立即失效
+            changed = {k: v for k, v in s.validated_data.items() if k != "password"}
+            if role_changed:
+                changed["roles"] = assigned_roles_list(u)
+            if s.validated_data.get("password"):
+                changed["password"] = "(已重置)"
+            audit(self.request, "update", "user", u.id, f"修改账号 {u.username}", changed)
 
 
 class UserOptionsView(APIView):
-    """供负责人/成员下拉框使用，所有登录用户可读，仅返回姓名和角色。"""
+    """供负责人/成员下拉框使用，所有登录用户可读，返回姓名、主角色与完整角色列表。"""
 
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        return Response([{"id": u.id, "name": u.name, "role": u.role} for u in User.objects.filter(is_active=True)])
+        return Response([
+            {"id": u.id, "name": u.name, "role": u.role, "roles": assigned_roles_list(u)}
+            for u in User.objects.filter(is_active=True)
+        ])
 
 
 class SystemStatusView(APIView):
@@ -249,7 +321,12 @@ class SystemStatusView(APIView):
             "maintenance": settings.MAINTENANCE_FLAG.exists(),
             "backup": backup,
             "disk": {"total_gb": round(du.total / 2**30, 1), "free_gb": round(du.free / 2**30, 1)},
-            "users": {"total": User.objects.count(), "active": User.objects.filter(is_active=True).count(), "admins": User.objects.filter(role=ADMIN, is_active=True).count()},
+            "users": {
+                "total": User.objects.count(),
+                "active": User.objects.filter(is_active=True).count(),
+                "admins": sum(1 for u in User.objects.filter(is_active=True) if has_role(u, ADMIN)),
+                "leaders": sum(1 for u in User.objects.filter(is_active=True) if has_role(u, LEADER)),
+            },
         })
 
 

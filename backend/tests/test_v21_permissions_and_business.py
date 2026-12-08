@@ -542,7 +542,7 @@ def test_admin_cannot_browse_business_data(client_for, base, url):
 def test_admin_dashboard_has_no_business_numbers(client_for, base, make_quote):
     make_quote()
     d = client_for("admin").get("/api/dashboard/").json()
-    assert set(d) == {"role", "detail"}
+    assert set(d) == {"role", "roles", "detail"}
 
 
 # ======================= 第二轮复审回归 =======================

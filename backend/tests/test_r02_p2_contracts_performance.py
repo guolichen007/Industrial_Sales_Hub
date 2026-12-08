@@ -25,7 +25,7 @@ def pdf_text(pdf: bytes) -> str:
 
 def sign_contract_template(entity, leader):
     return TemplateSignoff.objects.create(entity=entity, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION,
-                                          config_sha256=entity.signoff_config_sha256(), config={}, note="测试：虚构批准（生产不默认签收）", signed_by=leader)
+                                          config_sha256=entity.contract_signoff_config_sha256(), config={}, note="合同模板核对后批准", signed_by=leader)
 
 
 def make_frozen_quote(make_quote, project=None, entity=None, lines=((0, "2", "0"),)):

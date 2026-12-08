@@ -134,18 +134,21 @@ function AdminHome() {
 }
 
 export default function Dashboard() {
-  const { me, can } = useAuth();
+  const { me, can, hasRole, isSalesRestricted } = useAuth();
   const nav = useNavigate();
-  const role = me!.role;
-  const [d, , loading, err, status] = useLoad(() => (role === "ADMIN" ? Promise.resolve(null) : get("/dashboard/")), [role], 30000);
-  const [projects] = useLoad(() => (role === "ADMIN" ? Promise.resolve([]) : get<any[]>("/projects/" + (role === "SALES" ? "?mine=1" : ""))), [role], 30000);
+  const pureAdmin = !can("project.read");
+  const pureFinance = hasRole("FINANCE") && !can("order.amount") && !can("performance.approve");
+  const leader = hasRole("LEADER") || can("performance.approve");
+  const roleKey = (me!.roles || [me!.role]).join(",");
+  const [d, , loading, err, status] = useLoad(() => (pureAdmin ? Promise.resolve(null) : get("/dashboard/")), [roleKey], 30000);
+  const [projects] = useLoad(() => (pureAdmin ? Promise.resolve([]) : get<any[]>("/projects/" + (isSalesRestricted ? "?mine=1" : ""))), [roleKey], 30000);
   // 5753b5f 审查 R76-P1-01：已中标/已签约且未完结的项目（含中标早于合同、只有交付/资金状态线的项目），不再依赖旧 execution_phase
-  const [team] = useLoad(() => (role === "SALES" ? get<any[]>("/projects/?tracking=1") : Promise.resolve([])), [role], 30000);
-  if (role === "ADMIN") return <AdminHome />;
+  const [team] = useLoad(() => (isSalesRestricted ? get<any[]>("/projects/?tracking=1") : Promise.resolve([])), [roleKey], 30000);
+  if (pureAdmin) return <AdminHome />;
   if (loading && !d) return <Loading err={err} status={status} />;
   if (!d) return <Loading err={err} status={status} />;
 
-  if (role === "SALES")
+  if (isSalesRestricted)
     return (
       <>
         <PageHead k="MY WORKSPACE" title="我的销售工作台" sub="我的项目与跟进、全团队执行进度、我的业绩与可公开案例。销售不处理报价与金额。">
@@ -166,13 +169,13 @@ export default function Dashboard() {
       </>
     );
 
-  if (role === "FINANCE")
+  if (pureFinance)
     return (
       <>
-        <PageHead k="CONTRACT & DELIVERY" title="合同确认与交付执行" sub="财务制作报价、确认合同/订单（不录合同金额）、维护交付与资金状态；本期不提供回款/开票/金额台账。">
+        <PageHead k="CONTRACT & DELIVERY" title="合同确认与交付执行" sub="财务制作报价、确认合同/订单（不录合同金额）、维护交付与资金状态及回款/开票/质保金执行记录。">
           {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes?new=1")}>+ 新建报价</button>}
         </PageHead>
-        <Kpis items={[["待确认合同/订单", d.orders_pending, "确认后自动建立执行节点"], ["执行中项目", d.executing_projects, "交付节点由商务/财务更新"], ["逾期/延期节点", d.milestone_alerts.length, "需跟进"], ["已确认业绩", d.performance_confirmed, "安全视图（无金额）"]]} />
+        <Kpis items={[["待确认合同/订单", d.orders_pending, "确认后自动建立执行节点"], ["质保金 7 天内到期/逾期", d.finance_retention_due ?? 0, "含逾期未收质保金"], ["收款/开票异常合同", d.finance_anomalies ?? 0, "超收或超开票需核查"], ["已确认业绩", d.performance_confirmed, "安全视图（无金额）"]]} />
         <div className="split">
           <div className="grid">
             <div className="card cardpad"><div className="sectionhead"><h2>待处理</h2></div><div className="actions"><Link className="btn primary" to="/execution">合同/订单确认与执行节点 →</Link>{/* R02-01：询价登记已移除 */}{can("quote.access") && <Link className="btn" to="/quotes">报价中心 →</Link>}</div></div>
@@ -183,10 +186,10 @@ export default function Dashboard() {
       </>
     );
 
-  const leader = role === "LEADER";
   return (
     <>
       <PageHead k={leader ? "MANAGEMENT OVERVIEW" : "BUSINESS ASSISTANT"} title={leader ? "经营与项目总览" : "商务协作工作台"} sub={leader ? "全部业务、异常项目、确认与撤销、业绩汇总、出具主体与公开案例管理" : "待报价与即将过期报价、合同确认、执行节点、业绩补录"}>
+        {can("user.manage") && <Link className="btn" to="/settings">系统管理与账号 →</Link>}
         {can("project.create") && <button className="btn" onClick={() => nav("/projects?new=1")}>+ 创建项目</button>}
         {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes?new=1")}>+ 新建报价</button>}
       </PageHead>
@@ -196,6 +199,38 @@ export default function Dashboard() {
         ["待确认合同/订单", d.orders_pending, "确认后生成唯一业绩"],
         leader ? ["待核实业绩", d.performance_pending ?? 0, "手工补录/导入需负责人确认"] : ["执行中项目", d.executing_projects, "执行节点维护"],
       ]} />
+      <div className="card cardpad" style={{ marginBottom: 18 }}>
+        <div className="sectionhead"><h2>业务待办任务</h2><small>按当前角色有效权限自动汇总</small></div>
+        <div className="tagline">
+          {can("template.signoff") && (d.unsigned_quote_templates || []).length > 0 && (
+            <Link className="btn mini soft" to="/settings">待签收报价模板：{(d.unsigned_quote_templates || []).length} 家</Link>
+          )}
+          {can("template.signoff") && (d.unsigned_contract_templates || []).length > 0 && (
+            <Link className="btn mini soft" to="/settings">待批准合同模板：{(d.unsigned_contract_templates || []).length} 家</Link>
+          )}
+          {can("order.access") && (d.orders_pending || 0) > 0 && (
+            <Link className="btn mini soft" to="/execution">待确认合同/订单：{d.orders_pending} 份</Link>
+          )}
+          {can("order.amount") && (d.orders_missing_amount || 0) > 0 && (
+            <Link className="btn mini soft" to="/execution">待补充合同金额：{d.orders_missing_amount} 份</Link>
+          )}
+          {can("performance.approve") && (d.performance_pending || 0) > 0 && (
+            <Link className="btn mini soft" to="/performance">待核实业绩：{d.performance_pending} 条</Link>
+          )}
+          {can("finance.read") && (d.finance_retention_due || 0) > 0 && (
+            <Link className="btn mini soft" to="/execution">质保金 7 天内到期/逾期：{d.finance_retention_due} 笔</Link>
+          )}
+          {can("finance.read") && (d.finance_anomalies || 0) > 0 && (
+            <Link className="btn mini warn" to="/execution">收款/开票异常合同：{d.finance_anomalies} 份</Link>
+          )}
+          {(d.milestone_alerts || []).length > 0 && (
+            <Link className="btn mini warn" to="/execution">逾期/延期节点：{(d.milestone_alerts || []).length} 个</Link>
+          )}
+          {!(d.unsigned_quote_templates || []).length && !(d.unsigned_contract_templates || []).length && !(d.orders_pending || 0) && !(d.orders_missing_amount || 0) && !(d.performance_pending || 0) && !(d.finance_retention_due || 0) && !(d.finance_anomalies || 0) && !(d.milestone_alerts || []).length && (
+            <span className="sub">当前无待处理异常或审批事项</span>
+          )}
+        </div>
+      </div>
       <div className="split">
         <ProjectTable projects={projects} title="项目与进度" empty="暂无项目" />
         <div className="grid" style={{ alignContent: "start" }}>

@@ -90,14 +90,25 @@ def test_frozen_revision_is_immutable_and_v2_reflects_changes(make_quote, base, 
     assert v1.total_gross == v1_total and v1.snapshot_sha256 == v1_snap_sha
     assert hashlib.sha256(c.get(f"/api/quote-revisions/{rid}/pdf/").content).hexdigest() == v1_pdf_sha
 
-    # V2：复制后加入新价格产品行，才发生变化
+    # V2：复制后加入新产品行（R03：产品库 base_price 不再自动带入，默认待确认价格，未确认前禁止生成正式 PDF）
     r = c.post(f"/api/quotations/{qid}/revisions/")
     assert r.status_code == 201
     v2 = r.json()
     assert v2["version"] == 2 and v2["status"] == "DRAFT"
     assert v2["lines"][0]["unit_price"] == "39000.00"  # 复制的是 V1 冻结价格，而非产品库新价
+    assert v2["lines"][0]["price_confirmed"] is True
     r = c.post(f"/api/quote-revisions/{v2['id']}/lines/", {"product": p.id, "qty": "1"}, format="json")
-    assert r.json()["lines"][-1]["unit_price"] == "45000.00"
+    assert r.status_code == 201
+    new_line = r.json()["lines"][-1]
+    assert new_line["price_confirmed"] is False
+    # 未确认价格不能生成正式 PDF
+    r_block = c.post(f"/api/quote-revisions/{v2['id']}/render/")
+    assert r_block.status_code == 400 and r_block.json()["code"] == "unconfirmed_price"
+    # 手工确认价格后再冻结，V2 发生变化且 V1 保持不变
+    r_upd = c.patch(f"/api/quote-revisions/{v2['id']}/lines/{new_line['id']}/", {"unit_price": "45000"}, format="json")
+    assert r_upd.status_code == 200
+    assert r_upd.json()["lines"][-1]["unit_price"] == "45000.00"
+    assert r_upd.json()["lines"][-1]["price_confirmed"] is True
     assert c.post(f"/api/quote-revisions/{v2['id']}/render/").status_code == 200
     v2r = QuoteRevision.objects.get(pk=v2["id"])
     assert v2r.pdf_sha256 != v1_pdf_sha

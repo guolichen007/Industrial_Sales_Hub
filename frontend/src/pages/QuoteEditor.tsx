@@ -13,8 +13,15 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
   const { can } = useAuth();
   const revId = rev.id;
   const grossFinal = rev.pricing_policy === "GROSS_FINAL_V1";
-  // R02-03：新口径行编辑只接收最终含税单价（折扣经批量折扣工具一次性改价）
-  const pick = (l: any) => ({ qty: l.qty, multiplier: l.multiplier, unit_price: l.unit_price, tax_rate: l.tax_rate, remark: l.remark, unit: l.unit });
+  // R02-03 / R03.1：未确认且为 0 的单价显示为空，避免误显示为已确认 0 元；空输入不得直接确认零价
+  const pick = (l: any) => ({
+    qty: l.qty,
+    multiplier: l.multiplier,
+    unit_price: l.price_confirmed === false && Number(l.unit_price || 0) === 0 ? "" : l.unit_price,
+    tax_rate: l.tax_rate,
+    remark: l.remark,
+    unit: l.unit,
+  });
   const [v, setV] = useState(pick(line));
   useEffect(() => setV(pick(line)), [line]);
   const save = async (body: any) => {
@@ -26,6 +33,14 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
     }
   };
   const commit = (k: keyof typeof v) => {
+    if (k === "unit_price") {
+      const trimmed = String(v.unit_price ?? "").trim();
+      if (trimmed === "") return; // 空值不自动提交为 0
+      if (trimmed !== String(line.unit_price) || line.price_confirmed === false) {
+        save({ unit_price: trimmed, price_confirmed: true });
+      }
+      return;
+    }
     if (String(v[k]) !== String(line[k])) save({ [k]: v[k] });
   };
   const toggleParam = (key: string) => {
@@ -54,9 +69,25 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
           {line.price_confirmed === false && <span className="chip amber" style={{ marginLeft: 6 }}>单价待确认</span>}
         </div>
         <div className="rowactions">
-          <span className="num" style={{ fontWeight: 700 }}>{money(line.line_gross)}</span>
+          <span className="num" style={{ fontWeight: 700 }}>{line.price_confirmed === false ? "待确认" : money(line.line_gross)}</span>
           {editable && line.price_confirmed === false && (
-            <button className="btn mini soft" onClick={() => save({ unit_price: v.unit_price || "0", price_confirmed: true })} title="明确确认当前单价（含零价）">确认当前单价</button>
+            <>
+              <button
+                className="btn mini soft"
+                disabled={String(v.unit_price ?? "").trim() === ""}
+                onClick={() => save({ unit_price: String(v.unit_price).trim(), price_confirmed: true })}
+                title={String(v.unit_price ?? "").trim() === "" ? "请先填写单价；若确需零价请点击“确认零价”" : "确认已输入的单价"}
+              >
+                确认单价
+              </button>
+              <button
+                className="btn mini"
+                onClick={() => confirm(`确认将「${line.name}」的含税单价明确设为 0 元？`) && save({ unit_price: "0", price_confirmed: true })}
+                title="仅在赠品/免收项等明确零价场景使用"
+              >
+                确认零价
+              </button>
+            </>
           )}
           {!line.product && can("product.write") && <button className="btn mini" onClick={() => onSaveProduct(line)} title="把这条手工新增的产品存入产品库，不影响本报价">存入产品库</button>}
           {editable && <button className="btn mini" onClick={remove}>删除</button>}

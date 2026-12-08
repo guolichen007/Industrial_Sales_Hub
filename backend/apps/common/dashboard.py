@@ -5,23 +5,27 @@ from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.common.roles import can, role_of
+from apps.common.roles import assigned_roles_list, can, is_sales_restricted, role_of
 from apps.projects.models import ExecutionMilestone, ProjectUpdate
 from apps.projects.scope import editable_projects, performances_for, visible_projects
 
 
 class DashboardView(APIView):
-    """按角色裁剪的工作台。销售视图不含任何金额；财务（RC3 D-2）含报价提醒，不含合同/业绩金额。"""
+    """按角色裁剪的工作台。销售视图不含任何金额；财务（RC3 D-2）含报价提醒，不含合同/业绩金额；
+    ADMIN+LEADER 双角色同时具备业务工作台与系统状态入口。"""
 
     def get(self, request):
         u = request.user
-        if role_of(u) == "ADMIN":
-            return Response({"role": "ADMIN", "detail": "管理员请使用系统状态接口 /api/system/status/"})
+        roles = assigned_roles_list(u)
+        if not can(u, "project.read"):
+            return Response({"role": role_of(u), "roles": roles, "detail": "管理员请使用系统状态接口 /api/system/status/"})
         projects = visible_projects(u)
-        mine = editable_projects(u) if role_of(u) == "SALES" else projects
+        mine = editable_projects(u) if is_sales_restricted(u) else projects
         today = timezone.localdate()
         data = {
             "role": role_of(u),
+            "roles": roles,
+            "has_system_status": can(u, "system.status"),
             "active_projects": projects.exclude(presale_phase__in=["失标", "成交"]).count(),
             "executing_projects": projects.filter(execution_phase="执行中").count(),
             # 5753b5f 审查 R76-P1-01：已中标/已签约且两条状态线未全部完结（含中标早于合同、尚未建执行节点的项目）
@@ -64,12 +68,42 @@ class DashboardView(APIView):
             data["quotes_overdue"] = sorted(overdue, key=lambda x: x["valid_until"])[:8]
         from apps.performances.models import Performance
 
-        if role_of(u) == "SALES":
+        if is_sales_restricted(u):
             data["my_projects"] = mine.exclude(presale_phase__in=["失标"]).count()
         if can(u, "order.access"):
             from apps.contracts.models import OrderConfirmation
 
             data["orders_pending"] = OrderConfirmation.objects.filter(status="DRAFT", project__in=projects).count()
+            if can(u, "order.amount"):
+                data["orders_missing_amount"] = OrderConfirmation.objects.filter(status="CONFIRMED", contract_amount__isnull=True, project__in=projects).count()
+
+        if can(u, "template.signoff") or can(u, "legal_entity.write"):
+            from apps.organizations.models import LegalEntity
+
+            active_ents = list(LegalEntity.objects.filter(active=True))
+            data["unsigned_quote_templates"] = [
+                {"id": e.id, "short_name": e.short_name, "status": e.quote_signoff_status()["status"]}
+                for e in active_ents if e.current_signoff() is None
+            ]
+            data["unsigned_contract_templates"] = [
+                {"id": e.id, "short_name": e.short_name, "status": e.contract_signoff_status()["status"]}
+                for e in active_ents if e.current_contract_signoff() is None
+            ]
+
+        if can(u, "finance.read"):
+            from apps.contracts.finance import finance_summary as _order_finance_summary
+            from apps.contracts.models import OrderConfirmation, RetentionPlan
+
+            ret_due = RetentionPlan.objects.filter(
+                status="ACTIVE", due_on__lte=today + timedelta(days=7), order__status="CONFIRMED"
+            ).count()
+            over_count = 0
+            for o in OrderConfirmation.objects.filter(status="CONFIRMED", project__in=projects):
+                fs = _order_finance_summary(o)
+                if fs.get("over_received") or fs.get("over_invoiced"):
+                    over_count += 1
+            data["finance_retention_due"] = ret_due
+            data["finance_anomalies"] = over_count
 
         data["performance_confirmed"] = performances_for(u).filter(status="CONFIRMED").count()
         data["performance_pending"] = Performance.objects.filter(status="PENDING").count() if can(u, "performance.approve") else None
