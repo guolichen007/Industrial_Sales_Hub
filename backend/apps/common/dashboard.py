@@ -105,6 +105,20 @@ class DashboardView(APIView):
             data["finance_retention_due"] = ret_due
             data["finance_anomalies"] = over_count
 
+        if can(u, "template.publish") or can(u, "template.propose"):
+            from apps.organizations.models import LegalEntityChangeRequest
+            from apps.quotations.models import QuotePreset, QuotePresetVersion
+
+            if can(u, "template.publish"):
+                data["template_approvals_pending"] = (
+                    QuotePresetVersion.objects.filter(preset__scope=QuotePreset.SHARED, status=QuotePresetVersion.PENDING).count()
+                    + LegalEntityChangeRequest.objects.filter(status=LegalEntityChangeRequest.PENDING).count()
+                )
+            data["my_template_submissions_pending"] = (
+                QuotePresetVersion.objects.filter(preset__scope=QuotePreset.SHARED, status=QuotePresetVersion.PENDING).filter(Q(submitted_by=u) | Q(created_by=u)).count()
+                + LegalEntityChangeRequest.objects.filter(status=LegalEntityChangeRequest.PENDING).filter(Q(submitted_by=u) | Q(created_by=u)).count()
+            )
+
         data["performance_confirmed"] = performances_for(u).filter(status="CONFIRMED").count()
         data["performance_pending"] = Performance.objects.filter(status="PENDING").count() if can(u, "performance.approve") else None
         return Response(data)

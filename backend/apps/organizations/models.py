@@ -53,6 +53,49 @@ def normalize_name(name: str) -> str:
     return s
 
 
+LAYOUT_THEMES = ("blue", "navy", "teal", "slate")
+LAYOUT_DENSITIES = ("normal", "compact")
+LAYOUT_TITLE_ALIGNS = ("left", "center")
+DEFAULT_LAYOUT_CONFIG = {
+    "theme": "blue",
+    "density": "normal",
+    "title_align": "center",
+    "show_logo": True,
+}
+
+
+def validate_layout_config(raw) -> dict:
+    """R03.2：严格校验受限 PDF 版式配置。拒绝未知字段、非法枚举、错误类型或任意 HTML/代码。"""
+    from apps.common.errors import BusinessError
+
+    if raw is None or raw == {}:
+        return {}
+    if not isinstance(raw, dict):
+        raise BusinessError("版式配置必须为 JSON 对象。", code="bad_layout_config", http_status=400)
+    allowed = {"theme", "density", "title_align", "show_logo"}
+    unknown = sorted(set(raw.keys()) - allowed)
+    if unknown:
+        raise BusinessError(f"版式配置包含不支持的字段：{', '.join(unknown)}", code="bad_layout_config", http_status=400)
+    out = {}
+    if "theme" in raw:
+        if not isinstance(raw["theme"], str) or raw["theme"] not in LAYOUT_THEMES:
+            raise BusinessError(f"theme 仅支持：{', '.join(LAYOUT_THEMES)}", code="bad_layout_config", http_status=400)
+        out["theme"] = raw["theme"]
+    if "density" in raw:
+        if not isinstance(raw["density"], str) or raw["density"] not in LAYOUT_DENSITIES:
+            raise BusinessError(f"density 仅支持：{', '.join(LAYOUT_DENSITIES)}", code="bad_layout_config", http_status=400)
+        out["density"] = raw["density"]
+    if "title_align" in raw:
+        if not isinstance(raw["title_align"], str) or raw["title_align"] not in LAYOUT_TITLE_ALIGNS:
+            raise BusinessError(f"title_align 仅支持：{', '.join(LAYOUT_TITLE_ALIGNS)}", code="bad_layout_config", http_status=400)
+        out["title_align"] = raw["title_align"]
+    if "show_logo" in raw:
+        if not isinstance(raw["show_logo"], bool):
+            raise BusinessError("show_logo 必须为布尔值（true/false）。", code="bad_layout_config", http_status=400)
+        out["show_logo"] = raw["show_logo"]
+    return out
+
+
 class LegalEntity(models.Model):
     """三家报价出具主体。数据共享，仅模板与抬头区分；报价必须显式绑定主体。"""
 
@@ -87,6 +130,7 @@ class LegalEntity(models.Model):
     default_sender_name = models.CharField("默认发件人姓名", max_length=50, blank=True)
     default_sender_phone = models.CharField("默认发件人电话", max_length=60, blank=True)
     default_sender_email = models.CharField("默认发件人邮箱", max_length=100, blank=True)
+    layout_config = models.JSONField("PDF版式受限配置", default=dict, blank=True)
     active = models.BooleanField(default=True)
 
     class Meta:
@@ -122,6 +166,7 @@ class LegalEntity(models.Model):
         "default_sender_name",
         "default_sender_phone",
         "default_sender_email",
+        "layout_config",
     )
 
     # 合同签收绑定的主体配置（独立于报价签收，覆盖 contracts/pdf.py 及主体签署/开票信息）
@@ -296,9 +341,62 @@ class TemplateSignoff(models.Model):
     revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="+")
     revoked_at = models.DateTimeField(null=True, blank=True)
     revoke_reason = models.CharField(max_length=300, blank=True)
+    change_request = models.ForeignKey("LegalEntityChangeRequest", null=True, blank=True, on_delete=models.SET_NULL, related_name="signoffs", verbose_name="来源变更申请")
 
     class Meta:
         ordering = ["-signed_at", "-id"]
+
+
+class LegalEntityChangeRequest(models.Model):
+    """R03.2：公司正式模板与主体配置变更申请。草稿→提交→候选PDF预览→负责人审批→原子更新主体并自动形成有效签收。"""
+
+    DRAFT = "DRAFT"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    WITHDRAWN = "WITHDRAWN"
+    STALE = "STALE"
+    STATUSES = [
+        (DRAFT, "草稿"),
+        (PENDING, "待审核"),
+        (APPROVED, "已批准"),
+        (REJECTED, "已退回"),
+        (WITHDRAWN, "已撤回"),
+        (STALE, "已过期冲突"),
+    ]
+
+    legal_entity = models.ForeignKey(LegalEntity, on_delete=models.PROTECT, related_name="change_requests")
+    version = models.PositiveIntegerField("申请版本号")
+    payload = models.JSONField("候选配置快照", default=dict)
+    change_note = models.CharField("修改说明", max_length=300, blank=True)
+    base_quote_config_sha256 = models.CharField("基础报价配置哈希", max_length=64)
+    base_contract_config_sha256 = models.CharField("基础合同配置哈希", max_length=64)
+    payload_sha256 = models.CharField("候选配置哈希", max_length=64)
+    status = models.CharField("状态", max_length=16, choices=STATUSES, default=DRAFT, db_index=True)
+
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    submitted_at = models.DateTimeField(null=True, blank=True)
+
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField("审核意见", max_length=300, blank=True)
+
+    preview_payload_sha256 = models.CharField("已预览候选哈希", max_length=64, blank=True)
+    preview_pdf_sha256 = models.CharField("预览PDF哈希", max_length=64, blank=True)
+    preview_source_revision = models.ForeignKey("quotations.QuoteRevision", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    previewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    previewed_at = models.DateTimeField(null=True, blank=True)
+
+    approved_quote_signoff = models.ForeignKey(TemplateSignoff, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    approved_contract_signoff = models.ForeignKey(TemplateSignoff, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [models.UniqueConstraint(fields=["legal_entity", "version"], name="uniq_le_change_request_version")]
 
 
 class AccountCategory(models.Model):

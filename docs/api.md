@@ -107,6 +107,15 @@
 | PATCH/POST | `order-confirmations/{id}/` `…/shipping/` | LE AS FI | LE AS / FI（shipping） | DRAFT 合同乐观锁编辑；发货日期与备货单号登记；支持 `legal_entity/customer/q/signed_from/signed_to/supply_type_ids` 筛选 |
 | GET | `performances/project-prefill/?project=` | LE AS（FI 随商务口径） | — | 按项目自动带入历史业绩基础资料（不伪造客户名与日期） |
 
+## R03.2 新增（业务模板中心、版本发布与轻量审批闭环）
+
+| 方法 | 路径 | 读 | 写 | 说明 |
+|---|---|---|---|---|
+| PATCH/POST | `quote-presets/{id}/versions/{v}/` `…/submit/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS（个人模板仅创建者） | 提交/编辑草稿：LE AS；审批/退回/停用共享：LE | 个人模板 PRIVATE 立即可用；团队模板 DRAFT→PENDING→APPROVED/REJECTED/WITHDRAWN；`apply/` 严格走 `published_version` |
+| GET/POST | `legal-entities/{id}/change-requests/` | LE AS | LE AS | 发起或查看公司正式模板/主体配置变更候选申请（直接 PATCH 签收字段与旧 Logo 接口返回 409 `change_request_required`） |
+| GET/PATCH/POST | `legal-entity-change-requests/{id}/` `…/logo/` `…/submit/` `…/preview/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS | 提案/预览：LE AS；审批/退回：LE | 候选编辑（含受限 `layout_config`）→ 候选 PDF 预览（带审核水印）→ 负责人审批后原子更新主体并自动生成报价/合同有效签收；基线冲突标记 `STALE` 返回 409 |
+| GET | `template-approvals/?scope=pending\|mine\|processed` | LE AS | — | 只读统一模板审批中心（聚合团队报价模板版本与公司配置变更申请） |
+
 | POST | `import-batches/preview/` `import-batches/{id}/commit/` | — | LE AS | |
 | GET | `audit-events/` | AD LE | — | 只读 |
 | GET | `/healthz` | 匿名 | — | 版本、模式、维护状态 |

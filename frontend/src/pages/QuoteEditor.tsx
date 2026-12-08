@@ -187,15 +187,25 @@ function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }
 /** R03-02：另存为常用模板弹窗。 */
 function SavePresetModal({ rev, onClose }: { rev: any; onClose: () => void }) {
   const { notify, fail } = useToast();
+  const { can } = useAuth();
   const [name, setName] = useState("");
   const [kind, setKind] = useState<"FULL" | "TERMS_ONLY">("FULL");
+  const [scope, setScope] = useState<"PERSONAL" | "SHARED">("PERSONAL");
+  const [changeNote, setChangeNote] = useState("");
   const [busy, setBusy] = useState(false);
   const save = async () => {
     if (busy || !name.trim()) return;
     setBusy(true);
     try {
-      await post("/quote-presets/", { name: name.trim(), kind, source_quote_revision: rev.id });
-      notify("已另存为常用模板（不含客户、项目与发件人信息）");
+      await post("/quote-presets/", {
+        name: name.trim(),
+        kind,
+        scope,
+        source_quote_revision: rev.id,
+        change_note: changeNote.trim(),
+        submit_now: scope === "SHARED",
+      });
+      notify(scope === "SHARED" ? "已提交团队共享模板审核，部门负责人批准后全团队可用" : "已保存为我的个人模板，立即可用");
       onClose();
     } catch (e) {
       fail(e);
@@ -204,15 +214,28 @@ function SavePresetModal({ rev, onClose }: { rev: any; onClose: () => void }) {
     }
   };
   return (
-    <Modal title="另存为常用模板" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !name.trim()} onClick={save}>{busy ? "保存中…" : "保存模板"}</button></>}>
+    <Modal title="另存为报价模板" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !name.trim()} onClick={save}>{busy ? "保存中…" : scope === "SHARED" ? "保存并提交团队审核" : "保存个人模板"}</button></>}>
       <div className="fieldset">
         <Field label="模板名称 *" full><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：港口门机电缆卷筒标准报价" autoFocus /></Field>
-        <Field label="保存范围" full>
+        <Field label="内容范围" full>
           <select className="select" value={kind} onChange={(e) => setKind(e.target.value as any)}>
             <option value="FULL">完整报价模板（含产品明细、参数与商务条款）</option>
             <option value="TERMS_ONLY">仅商务条款模板（不含产品行）</option>
           </select>
         </Field>
+        <Field label="可见范围" full>
+          <div className="tagline">
+            <label className="chk"><input type="radio" name="preset-scope" checked={scope === "PERSONAL"} onChange={() => setScope("PERSONAL")} />仅个人使用（立即可用，无需审批）</label>
+            {can("template.propose") && (
+              <label className="chk"><input type="radio" name="preset-scope" checked={scope === "SHARED"} onChange={() => setScope("SHARED")} />提交团队共享（需部门负责人审核发布）</label>
+            )}
+          </div>
+        </Field>
+        {scope === "SHARED" && (
+          <Field label="提交说明" full hint="供负责人审核时了解适用场景与变更要点">
+            <input className="input" value={changeNote} onChange={(e) => setChangeNote(e.target.value)} placeholder="例如：2026 标准港口润滑系统含税报价模板" />
+          </Field>
+        )}
       </div>
       <div className="micro" style={{ marginTop: 8 }}>仅保存可复用字段，绝不保存客户、联系人、项目、报价编号、银行账号或发件人信息。</div>
     </Modal>

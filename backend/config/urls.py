@@ -19,6 +19,7 @@ from apps.quotations import views as quo
 router = DefaultRouter(trailing_slash=True)
 router.register("users", acc.UserViewSet, basename="user")
 router.register("legal-entities", org.LegalEntityViewSet, basename="legal-entity")
+router.register("legal-entity-change-requests", org.LegalEntityChangeRequestViewSet, basename="legal-entity-change-request")
 router.register("account-categories", org.AccountCategoryViewSet, basename="account-category")
 router.register("accounts", org.AccountViewSet, basename="account")
 router.register("contacts", org.ContactViewSet, basename="contact")
@@ -78,6 +79,7 @@ api = [
     path("auth/password/", acc.ChangePasswordView.as_view()),
     path("user-options/", acc.UserOptionsView.as_view()),
     path("dashboard/", DashboardView.as_view()),
+    path("template-approvals/", org.TemplateApprovalInboxView.as_view()),
     path("case-preview/", perf.CasePreviewView.as_view()),
     # R02-06：客户业绩六字段导出（preview/pdf/xlsx；权限与授权在视图内复核）
     # R02-08：财务执行明细（受控财务视图/登记/冲销/质保金到期工作台）

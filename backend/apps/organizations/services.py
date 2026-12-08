@@ -1,0 +1,515 @@
+"""R03.2：公司正式报价/主体配置变更申请服务（候选草稿→提交→真实PDF预览→原子审批自动签收）。"""
+import copy
+import io
+
+from django.db import transaction
+from django.db.models import Max
+from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
+
+from apps.common.errors import BusinessError
+from apps.common.pdfkit import canonical_json, sha256_bytes, store_private
+from apps.common.roles import can
+
+from .models import LegalEntity, LegalEntityChangeRequest, TemplateSignoff, validate_layout_config
+
+# 允许在变更申请中编辑的主体字段（以 SIGNOFF_FIELDS 与 CONTRACT_SIGNOFF_FIELDS 为权威来源，排除不可变的 code 与需专用接口上传的 logo 字段）
+DIRECT_SIGN_PROTECTED_FIELDS = (set(LegalEntity.SIGNOFF_FIELDS) | set(LegalEntity.CONTRACT_SIGNOFF_FIELDS) | {"layout_config"}) - {"code"}
+EDITABLE_CHANGE_FIELDS = DIRECT_SIGN_PROTECTED_FIELDS - {"logo_sha256"}
+SNAPSHOT_CHANGE_FIELDS = sorted(EDITABLE_CHANGE_FIELDS | {"logo_key", "logo_sha256"})
+
+FIELD_LABELS = {
+    "template_key": "报价模板版式",
+    "price_basis": "单价口径",
+    "show_tax_columns": "显示税率/税额列",
+    "name": "公司全称（中文）",
+    "short_name": "简称",
+    "name_en": "英文全称",
+    "address": "地址（中文）",
+    "address_en": "英文地址",
+    "phone": "电话",
+    "fax": "传真",
+    "email": "邮箱",
+    "website": "网址",
+    "tax_no": "税号",
+    "bank_name": "开户行",
+    "bank_account": "银行账号",
+    "currency_label": "币种说明",
+    "quote_title": "报价单标题",
+    "intro_text": "开头语",
+    "default_terms": "默认商务条款",
+    "footer_note": "页脚说明",
+    "quote_prefix": "报价编号前缀",
+    "default_sender_name": "默认发件人姓名",
+    "default_sender_phone": "默认发件人电话",
+    "default_sender_email": "默认发件人邮箱",
+    "layout_config": "PDF版式配置",
+    "logo_sha256": "公司Logo",
+}
+
+TEMPLATE_KEY_CHOICES = {"A", "B", "C"}
+PRICE_BASIS_CHOICES = {"NET", "GROSS"}
+
+
+def entity_snapshot_payload(entity: LegalEntity) -> dict:
+    """将当前正式 LegalEntity 配置提取为候选快照 dict。"""
+    out = {}
+    for k in SNAPSHOT_CHANGE_FIELDS:
+        val = getattr(entity, k)
+        if k == "layout_config":
+            val = copy.deepcopy(val or {})
+        out[k] = val
+    return out
+
+
+def change_request_payload_sha256(payload: dict) -> str:
+    return sha256_bytes(canonical_json(payload or {}))
+
+
+def validate_change_updates(updates: dict, entity: LegalEntity) -> dict:
+    """校验变更申请中的字段更新，拒绝非白名单字段、非法枚举与 Logo 字段直接注入。"""
+    if not isinstance(updates, dict):
+        raise BusinessError("候选配置格式错误。", code="bad_payload", http_status=400)
+    forbidden = sorted(set(updates.keys()) - EDITABLE_CHANGE_FIELDS)
+    if forbidden:
+        raise BusinessError(f"包含不允许直接变更的字段：{', '.join(forbidden)}", code="forbidden_fields", http_status=400)
+    clean = {}
+    for k, v in updates.items():
+        if k == "layout_config":
+            clean[k] = validate_layout_config(v)
+        elif k == "template_key":
+            if v not in TEMPLATE_KEY_CHOICES:
+                raise BusinessError("template_key 仅支持 A / B / C。", code="bad_field", http_status=400)
+            clean[k] = v
+        elif k == "price_basis":
+            if v not in PRICE_BASIS_CHOICES:
+                raise BusinessError("price_basis 仅支持 NET / GROSS。", code="bad_field", http_status=400)
+            clean[k] = v
+        elif k == "show_tax_columns":
+            if not isinstance(v, bool):
+                raise BusinessError("show_tax_columns 必须为布尔值。", code="bad_field", http_status=400)
+            clean[k] = v
+        elif k == "quote_prefix":
+            s = (str(v).strip() if v is not None else "")
+            if s == "":
+                clean[k] = None
+            else:
+                if len(s) > 10:
+                    raise BusinessError("报价编号前缀最多 10 个字符。", code="bad_field", http_status=400)
+                if LegalEntity.objects.filter(quote_prefix=s).exclude(pk=entity.pk).exists():
+                    raise BusinessError("该报价编号前缀已被其他主体使用。", code="duplicate_prefix", http_status=400)
+                clean[k] = s
+        else:
+            if v is None:
+                clean[k] = ""
+            elif not isinstance(v, str):
+                raise BusinessError(f"字段 {k} 必须为文本。", code="bad_field", http_status=400)
+            else:
+                field_obj = LegalEntity._meta.get_field(k)
+                max_len = getattr(field_obj, "max_length", None)
+                if max_len and len(v) > max_len:
+                    raise BusinessError(f"字段 {FIELD_LABELS.get(k, k)} 超过最大长度 {max_len}。", code="bad_field", http_status=400)
+                clean[k] = v
+    return clean
+
+
+def compute_entity_diff(entity: LegalEntity, payload: dict) -> list[dict]:
+    """计算当前正式主体与候选 payload 的逐字段差异（不暴露内部 storage key）。"""
+    diffs = []
+    cur = entity_snapshot_payload(entity)
+    for k in sorted(DIRECT_SIGN_PROTECTED_FIELDS):
+        old_v = cur.get(k)
+        new_v = payload.get(k, old_v)
+        if old_v != new_v:
+            diffs.append({
+                "field": k,
+                "label": FIELD_LABELS.get(k, k),
+                "before": old_v,
+                "after": new_v,
+                "affects_contract": k in LegalEntity.CONTRACT_SIGNOFF_FIELDS,
+            })
+    return diffs
+
+
+@transaction.atomic
+def create_change_request(entity_id: int, user, initial_updates: dict = None, change_note: str = "") -> LegalEntityChangeRequest:
+    if not can(user, "template.propose"):
+        raise PermissionDenied("无权发起公司模板配置变更申请")
+    entity = LegalEntity.objects.select_for_update().get(pk=entity_id)
+    payload = entity_snapshot_payload(entity)
+    if initial_updates:
+        payload.update(validate_change_updates(initial_updates, entity))
+    max_ver = LegalEntityChangeRequest.objects.select_for_update().filter(legal_entity=entity).aggregate(m=Max("version"))["m"] or 0
+    return LegalEntityChangeRequest.objects.create(
+        legal_entity=entity,
+        version=max_ver + 1,
+        payload=payload,
+        change_note=(change_note or "").strip()[:300],
+        base_quote_config_sha256=entity.signoff_config_sha256(),
+        base_contract_config_sha256=entity.contract_signoff_config_sha256(),
+        payload_sha256=change_request_payload_sha256(payload),
+        status=LegalEntityChangeRequest.DRAFT,
+        created_by=user,
+    )
+
+
+@transaction.atomic
+def update_change_request(cr_id: int, updates: dict, user, change_note=None) -> LegalEntityChangeRequest:
+    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.DRAFT:
+        raise BusinessError("仅草稿状态的变更申请允许修改；提交后内容已冻结。", code="not_draft", http_status=409)
+    if cr.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅申请创建人或部门负责人可编辑该草稿")
+    payload = copy.deepcopy(cr.payload or {})
+    if updates:
+        payload.update(validate_change_updates(updates, cr.legal_entity))
+    cr.payload = payload
+    cr.payload_sha256 = change_request_payload_sha256(payload)
+    if change_note is not None:
+        cr.change_note = str(change_note).strip()[:300]
+    # 修改候选内容后强制清空旧预览，要求负责人重新预览
+    cr.preview_payload_sha256 = ""
+    cr.preview_pdf_sha256 = ""
+    cr.preview_source_revision = None
+    cr.previewed_by = None
+    cr.previewed_at = None
+    cr.save(update_fields=[
+        "payload", "payload_sha256", "change_note",
+        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
+        "previewed_by", "previewed_at", "updated_at",
+    ])
+    return cr
+
+
+@transaction.atomic
+def upload_change_request_logo(cr_id: int, file_obj, user) -> LegalEntityChangeRequest:
+    """上传候选 Logo 到变更申请（Pillow 校验 + PNG 重编码存私有存储，绝不覆盖正式 Logo）。"""
+    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.DRAFT:
+        raise BusinessError("仅草稿状态的变更申请可上传候选 Logo。", code="not_draft", http_status=409)
+    if cr.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅申请创建人或部门负责人可上传候选 Logo")
+    if not file_obj or file_obj.size > 1024 * 1024:
+        raise BusinessError("请选择不超过 1 MB 的 PNG/JPG 图片", code="bad_logo", http_status=400)
+    try:
+        from PIL import Image
+
+        im = Image.open(file_obj)
+        if im.format not in ("PNG", "JPEG"):
+            raise ValueError(im.format)
+        im.load()
+        out = io.BytesIO()
+        (im.convert("RGBA") if im.mode in ("P", "LA") else im).save(out, "PNG")
+        data = out.getvalue()
+    except Exception:  # noqa: BLE001
+        raise BusinessError("图片无法识别，请使用 PNG 或 JPG", code="bad_logo", http_status=400)
+    key = store_private("logos", data, ".png")
+    sha = sha256_bytes(data)
+    payload = copy.deepcopy(cr.payload or {})
+    payload["logo_key"] = key
+    payload["logo_sha256"] = sha
+    cr.payload = payload
+    cr.payload_sha256 = change_request_payload_sha256(payload)
+    cr.preview_payload_sha256 = ""
+    cr.preview_pdf_sha256 = ""
+    cr.preview_source_revision = None
+    cr.previewed_by = None
+    cr.previewed_at = None
+    cr.save(update_fields=[
+        "payload", "payload_sha256",
+        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
+        "previewed_by", "previewed_at", "updated_at",
+    ])
+    return cr
+
+
+@transaction.atomic
+def submit_change_request(cr_id: int, user, change_note: str = "") -> LegalEntityChangeRequest:
+    if not can(user, "template.propose"):
+        raise PermissionDenied("无权提交公司配置变更申请")
+    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    entity = LegalEntity.objects.select_for_update().get(pk=cr.legal_entity_id)
+    if cr.status != LegalEntityChangeRequest.DRAFT:
+        raise BusinessError("仅草稿状态的变更申请可以提交审核。", code="invalid_status", http_status=409)
+    if cr.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅申请创建人或部门负责人可提交该草稿")
+    if LegalEntityChangeRequest.objects.select_for_update().filter(
+        legal_entity=entity, status=LegalEntityChangeRequest.PENDING
+    ).exclude(pk=cr.pk).exists():
+        raise BusinessError("该公司已有一个待审核的变更申请，请待审批完成或撤回后再提交。", code="pending_exists", http_status=409)
+    if change_note:
+        cr.change_note = change_note.strip()[:300]
+    cr.payload_sha256 = change_request_payload_sha256(cr.payload)
+    cr.status = LegalEntityChangeRequest.PENDING
+    cr.submitted_by = user
+    cr.submitted_at = timezone.now()
+    cr.save(update_fields=["change_note", "payload_sha256", "status", "submitted_by", "submitted_at", "updated_at"])
+    return cr
+
+
+def _sample_snapshot_for_entity(entity: LegalEntity) -> dict:
+    """当公司尚无已冻结非试用历史报价时，构造固定审批样张快照（明确标注模板审批样张，非正式报价）。"""
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
+    return {
+        "schema": 4,
+        "code": f"{entity.quote_prefix or entity.code}-SAMPLE-001",
+        "version": 1,
+        "template_key": entity.template_key,
+        "template_version": TEMPLATE_VERSION,
+        "trial": False,
+        "signoff": None,
+        "price_basis": entity.price_basis,
+        "pricing_policy": "GROSS_FINAL_V1",
+        "show_tax_breakdown": bool(entity.show_tax_columns),
+        "legal_entity": {
+            k: getattr(entity, k)
+            for k in [
+                "code", "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax",
+                "email", "tax_no", "bank_name", "bank_account", "footer_note", "quote_title", "intro_text",
+                "show_tax_columns", "currency_label", "logo_key", "logo_sha256",
+            ]
+        },
+        "layout_config": copy.deepcopy(entity.layout_config or {}),
+        "recipient": {"id": 0, "name": "模板审批样张客户（非正式报价）"},
+        "recipient_contact": {"name": "张工", "position": "采购工程师", "mobile": "13800000000", "phone": "", "email": "sample@example.com"},
+        "sender": {
+            "name": entity.default_sender_name or "业务代表",
+            "phone": entity.default_sender_phone or entity.phone or "",
+            "mobile": entity.default_sender_phone or entity.phone or "",
+            "email": entity.default_sender_email or entity.email or "",
+        },
+        "project": {"id": None, "code": "SAMPLE", "name": "模板审批样张项目（非正式报价）"},
+        "title": "模板审批样张（非正式报价）",
+        "quote_date": timezone.localdate().isoformat(),
+        "valid_days": 30,
+        "delivery_terms": "合同生效后 30 天",
+        "payment_terms": "预付 30%，发货前付清",
+        "warranty": "质保 12 个月",
+        "terms": entity.default_terms or "1. 本页仅作模板审批样张预览，非正式报价。",
+        "remark": "",
+        "reference": {"copper": "", "fx": "", "valid_until": "", "note": ""},
+        "brand_summary": "Bolenteck",
+        "host_qty": 1,
+        "host_label": "台",
+        "show_upper_amount": True,
+        "prepared_by": "系统样张",
+        "lines": [
+            {
+                "model": "LUB-320",
+                "name": "集中润滑系统（模板审批样张）",
+                "brand": "Bolenteck",
+                "description": "模板审批样张，非正式报价",
+                "supply_type": "润滑系统",
+                "price_confirmed": True,
+                "params_shown": [{"key": "p1", "label": "工作压力", "value": "25", "unit": "MPa"}],
+                "unit": "套",
+                "qty": "2.000",
+                "multiplier": "1.000",
+                "qty_total": "2",
+                "unit_price": "38000.00",
+                "tax_rate": "0.1300",
+                "discount_rate": "0.0000",
+                "line_net": "67256.64",
+                "line_tax": "8743.36",
+                "line_gross": "76000.00",
+                "amount": "76000.00",
+                "remark": "审批样张",
+                "note": "审批样张",
+                "product_id": None,
+            }
+        ],
+        "totals": {
+            "set_net": "67256.64",
+            "set_tax": "8743.36",
+            "set_gross": "76000.00",
+            "net": "67256.64",
+            "tax": "8743.36",
+            "gross": "76000.00",
+        },
+    }
+
+
+@transaction.atomic
+def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tuple[bytes, LegalEntityChangeRequest]:
+    """生成候选配置 PDF 预览（带模板审核水印），不改写任何 QuoteRevision，记录当前候选哈希与预览人。"""
+    from apps.quotations.models import QuoteRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION, render_quote_pdf
+
+    if not (can(user, "template.propose") or can(user, "template.publish") or can(user, "legal_entity.write")):
+        raise PermissionDenied("无权预览公司模板变更候选 PDF")
+
+    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    entity = cr.legal_entity
+    src_rev = None
+    if source_revision_id is not None:
+        src_rev = QuoteRevision.objects.select_related("quote").filter(pk=source_revision_id).first()
+        if not src_rev or src_rev.quote.legal_entity_id != entity.id:
+            raise BusinessError("指定的历史报价版本不存在或不属于当前公司主体。", code="bad_source_revision", http_status=400)
+        if src_rev.status != QuoteRevision.GENERATED or src_rev.is_trial or not src_rev.snapshot:
+            raise BusinessError("预览样张必须选择已冻结且非试用的正式历史报价版本。", code="bad_source_revision", http_status=400)
+        snap = copy.deepcopy(src_rev.snapshot)
+    else:
+        src_rev = (
+            QuoteRevision.objects.select_related("quote")
+            .filter(quote__legal_entity=entity, status=QuoteRevision.GENERATED, is_trial=False)
+            .exclude(snapshot={})
+            .order_by("-generated_at", "-id")
+            .first()
+        )
+        snap = copy.deepcopy(src_rev.snapshot) if (src_rev and src_rev.snapshot) else _sample_snapshot_for_entity(entity)
+
+    payload = cr.payload or {}
+    snap["template_key"] = payload.get("template_key", entity.template_key)
+    snap["template_version"] = TEMPLATE_VERSION
+    snap["watermark"] = "CHANGE_PREVIEW"
+    snap["layout_config"] = copy.deepcopy(payload.get("layout_config") or {})
+    if "show_tax_columns" in payload:
+        gross_basis = snap.get("pricing_policy") == "GROSS_FINAL_V1" or payload.get("price_basis", entity.price_basis) == "GROSS"
+        snap["show_tax_breakdown"] = (not gross_basis) or bool(payload["show_tax_columns"])
+    le_snap = dict(snap.get("legal_entity") or {})
+    for k in [
+        "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax",
+        "email", "tax_no", "bank_name", "bank_account", "footer_note", "quote_title", "intro_text",
+        "show_tax_columns", "currency_label", "logo_key", "logo_sha256",
+    ]:
+        if k in payload:
+            le_snap[k] = payload[k]
+    le_snap["layout_config"] = snap["layout_config"]
+    snap["legal_entity"] = le_snap
+
+    pdf_bytes = render_quote_pdf(snap)
+    cr.preview_payload_sha256 = cr.payload_sha256
+    cr.preview_pdf_sha256 = sha256_bytes(pdf_bytes)
+    cr.preview_source_revision = src_rev
+    cr.previewed_by = user
+    cr.previewed_at = timezone.now()
+    cr.save(update_fields=[
+        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
+        "previewed_by", "previewed_at", "updated_at",
+    ])
+    return pdf_bytes, cr
+
+
+def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> LegalEntityChangeRequest:
+    """R03.2：原子审批公司配置变更申请：锁主体与申请→校验状态/基线哈希/预览/字段→更新主体→自动形成报价/合同签收。"""
+    from apps.contracts.models import ContractRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可审批公司正式配置变更申请")
+    note = (review_note or "").strip()
+    if len(note) < 6:
+        raise BusinessError("审批意见必填，且至少 6 个有效字符。", code="note_required", http_status=400)
+
+    stale_hit = False
+    with transaction.atomic():
+        cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+        entity = LegalEntity.objects.select_for_update().get(pk=cr.legal_entity_id)
+        if cr.status != LegalEntityChangeRequest.PENDING:
+            raise BusinessError("仅待审核状态的变更申请可以批准。", code="invalid_status", http_status=409)
+        if entity.signoff_config_sha256() != cr.base_quote_config_sha256 or entity.contract_signoff_config_sha256() != cr.base_contract_config_sha256:
+            cr.status = LegalEntityChangeRequest.STALE
+            cr.save(update_fields=["status", "updated_at"])
+            stale_hit = True
+        else:
+            if cr.payload_sha256 != change_request_payload_sha256(cr.payload):
+                raise BusinessError("候选配置内容哈希校验失败，禁止批准。", code="hash_mismatch", http_status=409)
+            if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256 or cr.previewed_by_id != user.id:
+                raise BusinessError("请先由当前审批负责人打开并核对当前候选版本的 PDF 预览，再执行批准。", code="preview_required", http_status=409)
+
+            payload = cr.payload or {}
+            # 校验所有非 Logo 字段合法性
+            non_logo = {k: v for k, v in payload.items() if k in EDITABLE_CHANGE_FIELDS}
+            clean = validate_change_updates(non_logo, entity)
+
+            before_q_sha = entity.signoff_config_sha256()
+            before_c_sha = entity.contract_signoff_config_sha256()
+            had_quote_signoff = entity.current_signoff(TEMPLATE_VERSION) is not None
+            had_contract_signoff = entity.current_contract_signoff(ContractRevision.TEMPLATE_VERSION) is not None
+
+            for k, v in clean.items():
+                setattr(entity, k, v)
+            if "logo_key" in payload and "logo_sha256" in payload:
+                entity.logo_key = payload["logo_key"] or ""
+                entity.logo_sha256 = payload["logo_sha256"] or ""
+            entity.save()
+
+            after_q_sha = entity.signoff_config_sha256()
+            after_c_sha = entity.contract_signoff_config_sha256()
+
+            q_so = None
+            if after_q_sha != before_q_sha or not had_quote_signoff:
+                q_cfg = {k: getattr(entity, k) for k in entity.SIGNOFF_FIELDS}
+                q_so = TemplateSignoff.objects.create(
+                    entity=entity,
+                    template_key=entity.template_key,
+                    template_version=TEMPLATE_VERSION,
+                    config_sha256=after_q_sha,
+                    config=q_cfg,
+                    note=f"变更申请 V{cr.version} 审批通过自动签收：{note}"[:300],
+                    signed_by=user,
+                    change_request=cr,
+                )
+
+            c_so = None
+            if after_c_sha != before_c_sha or (not had_contract_signoff and after_c_sha != before_c_sha):
+                c_cfg = {k: getattr(entity, k) for k in entity.CONTRACT_SIGNOFF_FIELDS}
+                c_so = TemplateSignoff.objects.create(
+                    entity=entity,
+                    template_key="CONTRACT",
+                    template_version=ContractRevision.TEMPLATE_VERSION,
+                    config_sha256=after_c_sha,
+                    config=c_cfg,
+                    note=f"变更申请 V{cr.version} 审批通过自动批准合同主体：{note}"[:300],
+                    signed_by=user,
+                    change_request=cr,
+                )
+
+            cr.approved_quote_signoff = q_so
+            cr.approved_contract_signoff = c_so
+            cr.status = LegalEntityChangeRequest.APPROVED
+            cr.reviewed_by = user
+            cr.reviewed_at = timezone.now()
+            cr.review_note = note[:300]
+            cr.save(update_fields=[
+                "approved_quote_signoff", "approved_contract_signoff",
+                "status", "reviewed_by", "reviewed_at", "review_note", "updated_at",
+            ])
+            return cr, False
+
+    if stale_hit:
+        return cr, True
+    return cr, False
+
+
+@transaction.atomic
+def reject_change_request(cr_id: int, user, review_note: str) -> LegalEntityChangeRequest:
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可退回公司配置变更申请")
+    note = (review_note or "").strip()
+    if len(note) < 6:
+        raise BusinessError("退回原因必填，且至少 6 个有效字符。", code="note_required", http_status=400)
+    cr = LegalEntityChangeRequest.objects.select_for_update().get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.PENDING:
+        raise BusinessError("仅待审核状态的变更申请可以退回。", code="invalid_status", http_status=409)
+    cr.status = LegalEntityChangeRequest.REJECTED
+    cr.reviewed_by = user
+    cr.reviewed_at = timezone.now()
+    cr.review_note = note[:300]
+    cr.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_note", "updated_at"])
+    return cr
+
+
+@transaction.atomic
+def withdraw_change_request(cr_id: int, user, note: str = "") -> LegalEntityChangeRequest:
+    cr = LegalEntityChangeRequest.objects.select_for_update().get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.PENDING:
+        raise BusinessError("仅待审核状态的变更申请可以撤回。", code="invalid_status", http_status=409)
+    if cr.submitted_by_id != user.id and cr.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅提交人或部门负责人可撤回该申请")
+    cr.status = LegalEntityChangeRequest.WITHDRAWN
+    if note:
+        cr.review_note = str(note).strip()[:300]
+    cr.save(update_fields=["status", "review_note", "updated_at"])
+    return cr

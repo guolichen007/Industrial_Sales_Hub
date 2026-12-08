@@ -781,18 +781,60 @@ class PriceHistoryView(APIView):
 
 
 class QuotePresetViewSet(viewsets.GenericViewSet):
-    """R03-02：报价常用模板库（完整报价模板 / 仅商务条款模板）。版本不可变，停用代替删除。"""
+    """R03-02 / R03.2：报价模板中心（个人模板 PERSONAL / 团队共享模板 SHARED + 版本审批发布）。"""
 
     permission_classes = [HasCap.of("quote.access")]
     http_method_names = ["get", "post", "patch"]
 
     def get_queryset(self):
-        return QuotePreset.objects.select_related("legal_entity", "created_by").prefetch_related("versions")
+        u = self.request.user
+        qs = QuotePreset.objects.select_related(
+            "legal_entity", "created_by", "published_version"
+        ).prefetch_related(
+            "versions__created_by", "versions__submitted_by", "versions__reviewed_by", "versions__base_version"
+        )
+        # PERSONAL 模板仅创建者可见；SHARED 模板对有发布/提案权者可见全部，其他报价用户仅见已发布版本
+        if can(u, "template.publish") or can(u, "template.propose"):
+            return qs.filter(Q(scope=QuotePreset.SHARED) | Q(scope=QuotePreset.PERSONAL, created_by=u))
+        return qs.filter(
+            Q(scope=QuotePreset.PERSONAL, created_by=u)
+            | Q(scope=QuotePreset.SHARED, published_version__isnull=False)
+        )
+
+    def _serialize_version(self, v):
+        return {
+            "id": v.id,
+            "version": v.version,
+            "schema_version": v.schema_version,
+            "status": v.status,
+            "status_label": v.get_status_display(),
+            "base_version": v.base_version.version if v.base_version_id else None,
+            "content_sha256": v.content_sha256,
+            "change_note": v.change_note,
+            "source_quote_revision": v.source_quote_revision_id,
+            "created_by": v.created_by_id,
+            "created_by_name": v.created_by.name if v.created_by else "",
+            "created_at": v.created_at,
+            "submitted_by_name": v.submitted_by.name if v.submitted_by else "",
+            "submitted_at": v.submitted_at,
+            "reviewed_by_name": v.reviewed_by.name if v.reviewed_by else "",
+            "reviewed_at": v.reviewed_at,
+            "review_note": v.review_note,
+            "payload": v.payload,
+        }
 
     def _serialize(self, preset, include_versions=False):
-        latest = next((v for v in preset.versions.all() if v.version == preset.current_version), None)
-        payload = latest.payload if latest else {}
+        versions = list(preset.versions.all())
+        pub = preset.published_version
+        latest = next((v for v in versions if v.version == preset.current_version), None) or (versions[0] if versions else None)
+        pending = next((v for v in versions if v.status == QuotePresetVersion.PENDING), None)
+        active_ver = latest if preset.scope == QuotePreset.PERSONAL else (pub or latest)
+        payload = active_ver.payload if active_ver else {}
         lines = payload.get("lines") or []
+        usable = bool(preset.active and (
+            (preset.scope == QuotePreset.PERSONAL and latest and latest.status == QuotePresetVersion.PRIVATE)
+            or (preset.scope == QuotePreset.SHARED and pub and pub.status in QuotePresetVersion.PUBLISHED_STATUSES)
+        ))
         out = {
             "id": preset.id,
             "name": preset.name,
@@ -800,10 +842,22 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             "legal_entity_name": preset.legal_entity.short_name,
             "kind": preset.kind,
             "kind_label": preset.get_kind_display(),
+            "scope": preset.scope,
+            "scope_label": preset.get_scope_display(),
             "active": preset.active,
+            "usable": usable,
             "current_version": preset.current_version,
+            "published_version": pub.version if pub else None,
+            "published_status": pub.status if pub else None,
+            "latest_version": latest.version if latest else None,
+            "latest_status": latest.status if latest else None,
+            "latest_status_label": latest.get_status_display() if latest else "",
+            "latest_review_note": latest.review_note if latest else "",
+            "latest_change_note": latest.change_note if latest else "",
+            "pending_version": pending.version if pending else None,
             "usage_count": preset.usage_count,
             "last_used_at": preset.last_used_at,
+            "created_by": preset.created_by_id,
             "created_by_name": preset.created_by.name if preset.created_by else "",
             "created_at": preset.created_at,
             "updated_at": preset.updated_at,
@@ -814,23 +868,14 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             "payload": payload,
         }
         if include_versions:
-            out["versions"] = [
-                {
-                    "id": v.id,
-                    "version": v.version,
-                    "schema_version": v.schema_version,
-                    "source_quote_revision": v.source_quote_revision_id,
-                    "created_by_name": v.created_by.name if v.created_by else "",
-                    "created_at": v.created_at,
-                    "payload": v.payload,
-                }
-                for v in preset.versions.all()
-            ]
+            out["versions"] = [self._serialize_version(v) for v in versions]
         return out
 
     def list(self, request):
         qs = self.get_queryset()
         p = request.query_params
+        if (sc := p.get("scope")) in (QuotePreset.PERSONAL, QuotePreset.SHARED):
+            qs = qs.filter(scope=sc)
         if (v := int_param(p.get("legal_entity"), "legal_entity")) is not None:
             qs = qs.filter(legal_entity_id=v)
         if (k := p.get("kind")) in (QuotePreset.FULL, QuotePreset.TERMS_ONLY):
@@ -848,12 +893,25 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
                     qs = qs.filter(**{lookup: timezone.datetime.fromisoformat(d).date()})
                 except ValueError:
                     raise serializers.ValidationError({f: "日期格式应为 YYYY-MM-DD"})
-        qs = qs.order_by("-usage_count", F("last_used_at").desc(nulls_last=True), "-updated_at")
+        sort_by = p.get("sort") or "usage"
+        if sort_by == "recent":
+            qs = qs.order_by(F("last_used_at").desc(nulls_last=True), "-updated_at")
+        elif sort_by == "created":
+            qs = qs.order_by("-created_at", "-id")
+        else:
+            qs = qs.order_by("-usage_count", F("last_used_at").desc(nulls_last=True), "-updated_at")
         q_kw = (str_param(p.get("q"), "q", 100) or "").lower()
         st_kw = (str_param(p.get("supply_type"), "supply_type", 60) or "").lower()
+        status_filter = (p.get("status") or "").strip().upper()
         out = []
         for preset in qs[:300]:
             item = self._serialize(preset)
+            if status_filter == "PUBLISHED":
+                if not item["published_version"] and item["scope"] == QuotePreset.SHARED:
+                    continue
+            elif status_filter in (QuotePresetVersion.PENDING, QuotePresetVersion.REJECTED, QuotePresetVersion.DRAFT, QuotePresetVersion.PRIVATE):
+                if item["latest_status"] != status_filter and not (status_filter == QuotePresetVersion.PENDING and item["pending_version"]):
+                    continue
             lines = (item.get("payload") or {}).get("lines") or []
             if st_kw:
                 if not any(st_kw in (ln.get("supply_type") or "").lower() for ln in lines):
@@ -878,6 +936,11 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
         kind = str(request.data.get("kind") or QuotePreset.FULL)
         if kind not in (QuotePreset.FULL, QuotePreset.TERMS_ONLY):
             raise BusinessError("模板类型仅支持 FULL 或 TERMS_ONLY。", code="bad_kind", http_status=400)
+        scope = str(request.data.get("scope") or QuotePreset.PERSONAL).upper()
+        if scope not in (QuotePreset.PERSONAL, QuotePreset.SHARED):
+            raise BusinessError("模板范围仅支持 PERSONAL 或 SHARED。", code="bad_scope", http_status=400)
+        if scope == QuotePreset.SHARED and not can(request.user, "template.propose"):
+            raise PermissionDenied("无权创建团队共享模板")
         src_rev_id = int_param(request.data.get("source_quote_revision"), "source_quote_revision")
         src_rev = None
         if src_rev_id is not None:
@@ -892,14 +955,26 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             if not ent:
                 raise BusinessError("出具公司不存在或已停用。", code="entity_required", http_status=400)
             payload = services.validate_preset_payload(request.data.get("payload") or {}, kind)
-        preset = QuotePreset.objects.create(name=name, legal_entity=ent, kind=kind, created_by=request.user)
-        services.create_preset_version(preset, payload, request.user, source_rev=src_rev)
+        change_note = str_param(request.data.get("change_note"), "change_note", 300)
+        submit_now = request.data.get("submit_now") in (True, "true", "1", 1)
+        preset = QuotePreset.objects.create(name=name, legal_entity=ent, kind=kind, scope=scope, created_by=request.user)
+        pv = services.create_preset_version(preset, payload, request.user, source_rev=src_rev, change_note=change_note)
+        if scope == QuotePreset.SHARED and submit_now:
+            services.submit_preset_version(preset.id, pv.version, request.user, change_note=change_note)
         preset.refresh_from_db()
-        audit(request, "create_preset", "quote_preset", preset.id, f"新建报价模板 {preset.name}（{preset.get_kind_display()}）")
+        audit(request, "create_preset", "quote_preset", preset.id, f"新建{preset.get_scope_display()} {preset.name}（{preset.get_kind_display()}）")
         return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True), status=201)
 
     def partial_update(self, request, pk=None):
         preset = QuotePreset.objects.select_for_update().get(pk=self.get_object().pk)
+        if preset.scope == QuotePreset.PERSONAL:
+            if preset.created_by_id != request.user.id:
+                raise PermissionDenied("个人模板仅创建者可以修改")
+        else:
+            if "active" in request.data and not can(request.user, "template.publish"):
+                raise PermissionDenied("仅部门负责人可停用或启用团队共享模板")
+            if "name" in request.data and not can(request.user, "template.propose"):
+                raise PermissionDenied("无权修改团队共享模板名称")
         changed = []
         if "name" in request.data:
             preset.name = str_param(request.data.get("name"), "name", 120, required=True)
@@ -914,20 +989,71 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
 
     @action(detail=True, methods=["post"], url_path="versions")
     def add_version(self, request, pk=None):
-        """修改模板内容必须生成新版本；历史版本不可修改。"""
+        """新增版本（PERSONAL → PRIVATE；SHARED → DRAFT，可从历史/被退回版本复制内容生成新草稿）。"""
         preset = self.get_object()
         src_rev_id = int_param(request.data.get("source_quote_revision"), "source_quote_revision")
+        src_ver_num = int_param(request.data.get("copy_from_version"), "copy_from_version")
         src_rev = None
         if src_rev_id is not None:
             src_rev = QuoteRevision.objects.select_related("quote__legal_entity").filter(pk=src_rev_id).first()
             if not src_rev:
                 raise BusinessError("来源报价版本不存在。", code="not_found", http_status=404)
             payload = services.build_preset_payload_from_revision(src_rev, preset.kind)
+        elif src_ver_num is not None:
+            src_pv = QuotePresetVersion.objects.filter(preset=preset, version=src_ver_num).first()
+            if not src_pv:
+                raise BusinessError("来源模板版本不存在。", code="not_found", http_status=404)
+            payload = services.validate_preset_payload(request.data.get("payload") or src_pv.payload, preset.kind)
         else:
             payload = services.validate_preset_payload(request.data.get("payload") or {}, preset.kind)
-        pv = services.create_preset_version(preset, payload, request.user, source_rev=src_rev)
-        audit(request, "new_preset_version", "quote_preset", preset.id, f"报价模板 {preset.name} 新增版本 V{pv.version}")
+        change_note = str_param(request.data.get("change_note"), "change_note", 300)
+        pv = services.create_preset_version(preset, payload, request.user, source_rev=src_rev, change_note=change_note)
+        audit(request, "new_preset_version", "quote_preset", preset.id, f"报价模板 {preset.name} 新增版本 V{pv.version}（{pv.get_status_display()}）")
         return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True), status=201)
+
+    @action(detail=True, methods=["patch"], url_path=r"versions/(?P<version>\d+)")
+    def edit_version(self, request, pk=None, version=None):
+        preset = self.get_object()
+        payload = request.data.get("payload")
+        if payload is None:
+            pv0 = QuotePresetVersion.objects.filter(preset=preset, version=int(version)).first()
+            payload = pv0.payload if pv0 else {}
+        change_note = request.data.get("change_note")
+        pv = services.update_preset_draft_version(preset.id, int(version), payload, request.user, change_note=change_note)
+        audit(request, "edit_preset_version", "quote_preset", preset.id, f"修改团队模板 {preset.name} 草稿 V{pv.version}")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
+
+    @action(detail=True, methods=["post"], url_path=r"versions/(?P<version>\d+)/submit")
+    def submit_version(self, request, pk=None, version=None):
+        preset = self.get_object()
+        change_note = str_param(request.data.get("change_note"), "change_note", 300)
+        pv = services.submit_preset_version(preset.id, int(version), request.user, change_note=change_note)
+        audit(request, "submit_preset_version", "quote_preset", preset.id, f"提交团队模板 {preset.name} V{pv.version} 审核")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
+
+    @action(detail=True, methods=["post"], url_path=r"versions/(?P<version>\d+)/approve")
+    def approve_version(self, request, pk=None, version=None):
+        preset = self.get_object()
+        review_note = str_param(request.data.get("review_note") or request.data.get("note"), "review_note", 300)
+        pv = services.approve_preset_version(preset.id, int(version), request.user, review_note=review_note)
+        audit(request, "approve_preset_version", "quote_preset", preset.id, f"审批通过并发布团队模板 {preset.name} V{pv.version}", {"review_note": pv.review_note})
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
+
+    @action(detail=True, methods=["post"], url_path=r"versions/(?P<version>\d+)/reject")
+    def reject_version(self, request, pk=None, version=None):
+        preset = self.get_object()
+        review_note = str_param(request.data.get("review_note") or request.data.get("note"), "review_note", 300)
+        pv = services.reject_preset_version(preset.id, int(version), request.user, review_note=review_note)
+        audit(request, "reject_preset_version", "quote_preset", preset.id, f"退回团队模板 {preset.name} V{pv.version}", {"review_note": pv.review_note})
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
+
+    @action(detail=True, methods=["post"], url_path=r"versions/(?P<version>\d+)/withdraw")
+    def withdraw_version(self, request, pk=None, version=None):
+        preset = self.get_object()
+        note = str_param(request.data.get("note") or request.data.get("reason"), "note", 300)
+        pv = services.withdraw_preset_version(preset.id, int(version), request.user, note=note)
+        audit(request, "withdraw_preset_version", "quote_preset", preset.id, f"撤回团队模板 {preset.name} V{pv.version}")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
 
     @action(detail=True, methods=["post"], url_path="apply")
     def apply(self, request, pk=None):

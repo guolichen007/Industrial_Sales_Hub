@@ -96,13 +96,12 @@ with sync_playwright() as pw:
     pa.wait_for_selector("text=账号与角色")
     pa.screenshot(path=f"{OUT}/02_admin_users.png", full_page=True)
 
-    # ---------- 负责人：维护出具主体 ----------
+    # ---------- 负责人：验证直接 PATCH 主体受保护字段被 409 拦截，首次安装后三家模板均未签收 ----------
     cl = new()
     pl = login(cl, "leader", PW)
     ents = api(pl, "GET", "/legal-entities/")[1]
-    for e, nm in zip(ents, ["验收甲机电设备有限公司", "验收乙工业技术有限公司", "验收丙电气科技有限公司"]):
-        s, _ = api(pl, "PATCH", f"/legal-entities/{e['id']}/", {"name": nm, "short_name": nm[2:4] + "公司", "address": "验收地址", "phone": "000-0000000"})
-    check("负责人维护三家出具主体", s == 200)
+    s_direct, d_direct = api(pl, "PATCH", f"/legal-entities/{ents[0]['id']}/", {"address": "直接修改应被拒绝"})
+    check("R03.2 禁止直接 PATCH 主体签收受保护字段（409 change_request_required）", s_direct == 409 and (d_direct or {}).get("code") == "change_request_required", (s_direct, d_direct))
     # RC2：首次安装后模板未签收 → 只能生成试用报价；签收仅负责人，按模板版本记录
     check("首次安装后三家模板均未签收", all(e.get("signoff") is None for e in api(pl, "GET", "/legal-entities/")[1]))
     for n in ["北方重工设备有限公司", "南方港机制造股份有限公司", "华东港口产业集团"]:
@@ -528,6 +527,35 @@ with sync_playwright() as pw:
     s_cs, cs_d = api(p_dual, "POST", f"/legal-entities/{ents[0]['id']}/signoff-contract/", {"note": "E2E：双角色负责人核对合同主体与条款后批准"})
     check("R03.1 双角色批准合同模板后接口立即返回已签收", s_cs == 201 and cs_d.get("contract_template_signed") is True and cs_d.get("contract_signoff_status", {}).get("status") == "SIGNED", (s_cs, cs_d))
     p_dual.screenshot(path=f"{OUT}/16_r031_dual_role_settings.png", full_page=True)
+
+    # ---------- R03.2：Assistant 提交团队模板 + 公司配置变更 → 双角色负责人审批中心预览 PDF 并批准 → Assistant 使用新模板 ----------
+    s_pr, pr_d = api(pas, "POST", "/quote-presets/", {
+        "name": "E2E团队标准润滑模板",
+        "kind": "FULL",
+        "scope": "SHARED",
+        "source_quote_revision": v1["id"],
+        "change_note": "E2E 首次提交团队共享模板",
+        "submit_now": True,
+    })
+    check("R03.2 商务助理提交团队共享模板待审", s_pr == 201 and pr_d.get("latest_status") == "PENDING" and pr_d.get("usable") is False, (s_pr, pr_d))
+    s_cr, cr_d = api(pas, "POST", f"/legal-entities/{ents[0]['id']}/change-requests/", {
+        "payload": {"address": "E2E 审批通过新地址 99 号", "layout_config": {"theme": "navy", "density": "compact", "title_align": "center", "show_logo": True}},
+        "change_note": "E2E 申请更新主体地址与海军蓝版式",
+    })
+    s_sub, _ = api(pas, "POST", f"/legal-entity-change-requests/{cr_d['id']}/submit/", {})
+    check("R03.2 商务助理发起并提交公司配置变更申请", s_cr == 201 and s_sub == 200, (s_cr, s_sub))
+    p_dual.goto(BASE + "/template-approvals")
+    p_dual.wait_for_selector("text=模板审批中心", timeout=15000)
+    p_dual.wait_for_selector("text=E2E团队标准润滑模板", timeout=15000)
+    s_ap_p, ap_p = api(p_dual, "POST", f"/quote-presets/{pr_d['id']}/versions/1/approve/", {"review_note": "E2E 负责人核对团队模板无误批准发布"})
+    check("R03.2 负责人审批发布团队模板", s_ap_p == 200 and ap_p.get("published_version") == 1 and ap_p.get("usable") is True, (s_ap_p, ap_p))
+    r_prev = p_dual.request.post(f"{BASE}/api/legal-entity-change-requests/{cr_d['id']}/preview/", headers={"X-CSRFToken": p_dual.evaluate("() => (document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||''")}, data=json.dumps({}))
+    check("R03.2 负责人预览候选变更 PDF 成功", r_prev.status == 200 and r_prev.body().startswith(b"%PDF"), r_prev.status)
+    s_ap_c, ap_c = api(p_dual, "POST", f"/legal-entity-change-requests/{cr_d['id']}/approve/", {"review_note": "E2E 负责人预览候选PDF后批准生效并自动签收"})
+    check("R03.2 负责人批准公司配置变更并自动形成有效签收", s_ap_c == 200 and ap_c.get("status") == "APPROVED" and ap_c.get("approved_quote_signoff") is not None, (s_ap_c, ap_c))
+    p_dual.screenshot(path=f"{OUT}/17_r032_template_approvals.png", full_page=True)
+    s_use, used_q = api(pas, "POST", f"/quote-presets/{pr_d['id']}/apply/", {"legal_entity": ents[0]["id"], "recipient": acc["北方重工设备有限公司"]})
+    check("R03.2 审批发布后商务助理立即使用新团队模板创建报价", s_use == 201 and used_q.get("code"), (s_use, used_q))
     c_dual.close()
 
     # ---------- 匿名 ----------

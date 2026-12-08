@@ -122,53 +122,211 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
 function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSaved: () => void }) {
   const { notify, fail } = useToast();
   const { can } = useAuth();
-  const keys = ["name", "short_name", "name_en", "address", "address_en", "phone", "fax", "email", "website", "tax_no", "bank_name", "bank_account", "currency_label", "quote_title", "intro_text", "footer_note", "default_terms"] as const;
-  const f = useForm(Object.fromEntries(keys.map((k) => [k, e[k] || ""])) as Record<(typeof keys)[number], string>);
-  const [basis, setBasis] = useState(e.price_basis);
+  const keys = ["name", "short_name", "name_en", "address", "address_en", "phone", "fax", "email", "website", "tax_no", "bank_name", "bank_account", "currency_label", "quote_title", "intro_text", "footer_note", "default_terms", "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email"] as const;
+  const [reqs, reloadReqs] = useLoad(() => get<any[]>(`/legal-entities/${e.id}/change-requests/`), [e.id]);
+  const [activeCr, setActiveCr] = useState<any>(null);
+  const [fvals, setFvals] = useState<Record<string, string>>(Object.fromEntries(keys.map((k) => [k, e[k] || ""])));
+  const [basis, setBasis] = useState(e.price_basis || "NET");
   const [taxCols, setTaxCols] = useState(!!e.show_tax_columns);
-  const [tpl, setTpl] = useState(e.template_key);
-  const save = async () => {
+  const [tpl, setTpl] = useState(e.template_key || "A");
+  const [layout, setLayout] = useState<{ theme: string; density: string; title_align: string; show_logo: boolean }>({
+    theme: e.layout_config?.theme || "blue",
+    density: e.layout_config?.density || "normal",
+    title_align: e.layout_config?.title_align || "center",
+    show_logo: e.layout_config?.show_logo !== false,
+  });
+  const [changeNote, setChangeNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const loadDraftIntoForm = (cr: any) => {
+    setActiveCr(cr);
+    const pl = cr.payload || {};
+    setFvals(Object.fromEntries(keys.map((k) => [k, pl[k] ?? e[k] ?? ""])));
+    setBasis(pl.price_basis || e.price_basis || "NET");
+    setTaxCols(pl.show_tax_columns !== undefined ? !!pl.show_tax_columns : !!e.show_tax_columns);
+    setTpl(pl.template_key || e.template_key || "A");
+    setLayout({
+      theme: pl.layout_config?.theme || "blue",
+      density: pl.layout_config?.density || "normal",
+      title_align: pl.layout_config?.title_align || "center",
+      show_logo: pl.layout_config?.show_logo !== false,
+    });
+    setChangeNote(cr.change_note || "");
+  };
+
+  const buildPayload = () => ({
+    ...fvals,
+    price_basis: basis,
+    show_tax_columns: taxCols,
+    template_key: tpl,
+    layout_config: layout,
+  });
+
+  const saveDraft = async (): Promise<any | null> => {
+    setBusy(true);
     try {
-      await patch(`/legal-entities/${e.id}/`, { ...f.v, price_basis: basis, show_tax_columns: taxCols, template_key: tpl });
-      notify("已保存。新生成的报价使用新信息，历史报价不变。如修改了全称/英文名/标题/模板/价税口径/Logo，原签收自动失效，需负责人重新签收。");
-      onSaved();
+      let cr;
+      if (activeCr && activeCr.status === "DRAFT") {
+        cr = await patch(`/legal-entity-change-requests/${activeCr.id}/`, { payload: buildPayload(), change_note: changeNote });
+      } else {
+        cr = await post(`/legal-entities/${e.id}/change-requests/`, { payload: buildPayload(), change_note: changeNote });
+      }
+      setActiveCr(cr);
+      reloadReqs();
+      notify(`候选变更草稿 V${cr.version} 已保存（未影响正式配置）`);
+      return cr;
     } catch (x) {
       fail(x);
+      return null;
+    } finally {
+      setBusy(false);
     }
   };
+
   const uploadLogo = async (file: File | undefined) => {
     if (!file) return;
+    const cr = activeCr && activeCr.status === "DRAFT" ? activeCr : await saveDraft();
+    if (!cr) return;
     const fd = new FormData();
     fd.append("file", file);
+    setBusy(true);
     try {
-      await api(`/legal-entities/${e.id}/logo/`, { form: fd });
-      notify("Logo 已更新（签收需重新确认）");
+      const updated = await api(`/legal-entity-change-requests/${cr.id}/logo/`, { form: fd });
+      setActiveCr(updated);
+      reloadReqs();
+      notify("候选 Logo 已上传到变更申请（审批通过后才替换正式 Logo）");
+    } catch (x) {
+      fail(x);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const previewDraft = async () => {
+    const cr = activeCr && activeCr.status === "DRAFT" ? await saveDraft() : activeCr;
+    if (!cr) return;
+    setBusy(true);
+    try {
+      const m = document.cookie.match(/csrftoken=([^;]+)/);
+      const r = await fetch(`/api/legal-entity-change-requests/${cr.id}/preview/`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": m ? decodeURIComponent(m[1]) : "" },
+        body: JSON.stringify({}),
+      });
+      if (!r.ok) throw new Error("候选 PDF 预览生成失败");
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank", "noopener");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      reloadReqs();
+    } catch (x) {
+      fail(x);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitForApproval = async () => {
+    const cr = activeCr && activeCr.status === "DRAFT" ? await saveDraft() : activeCr;
+    if (!cr) return;
+    setBusy(true);
+    try {
+      const submitted = await post(`/legal-entity-change-requests/${cr.id}/submit/`, { change_note: changeNote });
+      setActiveCr(submitted);
+      reloadReqs();
+      notify(`候选变更 V${submitted.version} 已提交部门负责人审核（请前往「模板审批」查看进度）`);
       onSaved();
     } catch (x) {
       fail(x);
+    } finally {
+      setBusy(false);
     }
   };
+
   const L: Record<string, string> = { name: "公司全称（中文）", short_name: "简称", name_en: "英文全称", address: "地址（中文，可多行）", address_en: "英文地址（可多行）", phone: "电话", fax: "传真", email: "邮箱", website: "网址",
-    tax_no: "税号", bank_name: "开户行", bank_account: "账号", currency_label: "币种说明", quote_title: "报价单标题", intro_text: "开头语", footer_note: "页脚说明", default_terms: "默认商务条款（每行一条）" };
+    tax_no: "税号", bank_name: "开户行", bank_account: "账号", currency_label: "币种说明", quote_title: "报价单标题", intro_text: "开头语", footer_note: "页脚说明", default_terms: "默认商务条款（每行一条）",
+    quote_prefix: "报价编号前缀", default_sender_name: "默认发件人姓名", default_sender_phone: "默认发件人电话", default_sender_email: "默认发件人邮箱" };
   const multi = new Set(["default_terms", "address", "address_en"]);
+  const editable = !activeCr || activeCr.status === "DRAFT";
+
   return (
-    <Modal wide title={`出具主体 · ${e.short_name}`} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" onClick={save}>保存</button></>}>
+    <Modal wide title={`出具主体候选变更申请 · ${e.short_name}${activeCr ? `（V${activeCr.version} · ${activeCr.status_label}）` : "（新建候选草稿）"}`} onClose={onClose}
+      foot={<>
+        <button className="btn" onClick={onClose}>关闭</button>
+        {can("template.propose") && editable && <button className="btn" disabled={busy} onClick={saveDraft}>保存候选草稿</button>}
+        <button className="btn soft" disabled={busy} onClick={previewDraft}>预览候选 PDF</button>
+        {can("template.propose") && editable && <button className="btn primary" disabled={busy} onClick={submitForApproval}>提交负责人审核</button>}
+      </>}>
+      <div className="notice" style={{ marginBottom: 12 }}>
+        R03.2 审批机制：修改公司抬头、条款、Logo 或 PDF 版式不会直接覆盖当前正式配置；须先保存候选草稿、预览样张并提交部门负责人审批，批准后自动生效并更新签收。
+      </div>
+      {(reqs || []).length > 0 && (
+        <div style={{ marginBottom: 12 }}>
+          <div className="micro" style={{ marginBottom: 4 }}>已有变更申请记录（点击可切换查看/继续编辑草稿）：</div>
+          <div className="tagline">
+            <button type="button" className={"btn mini" + (!activeCr ? " primary" : "")} onClick={() => setActiveCr(null)}>+ 基于当前正式配置新建</button>
+            {(reqs || []).slice(0, 8).map((r) => (
+              <button key={r.id} type="button" className={"btn mini" + (activeCr?.id === r.id ? " primary" : "")} onClick={() => loadDraftIntoForm(r)}>
+                V{r.version} · {r.status_label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="fieldset">
-        <Field label="报价模板版式" full hint="三套固定版式依据三份真实样张设计；更换版式会使签收失效">
-          <select className="select" value={tpl} onChange={(x) => setTpl(x.target.value)}>
+        <Field label="修改说明（供负责人审核）" full>
+          <input className="input" disabled={!editable} value={changeNote} onChange={(x) => setChangeNote(x.target.value)} placeholder="例如：更新公司开户行、联系方式及采用海军蓝紧凑版式" />
+        </Field>
+        <Field label="报价模板版式" full hint="三套固定版式依据三份真实样张设计">
+          <select className="select" disabled={!editable} value={tpl} onChange={(x) => setTpl(x.target.value)}>
             <option value="A">A · 双语规格表（型号/描述/米数，铜价参考，英文条款）</option>
             <option value="B">B · 中英抬头 + 参数子行（如制动力矩）+ 大写</option>
             <option value="C">C · 双语抬头 + 部位/点数 + 多台总计</option>
           </select>
         </Field>
-        {keys.map((k) => <Field key={k} label={L[k]} full={multi.has(k) || k === "name" || k === "name_en"}>{multi.has(k) ? <textarea className="input textarea" style={{ minHeight: k === "default_terms" ? 120 : 60 }} {...f.bind(k)} /> : <input className="input" {...f.bind(k)} />}</Field>)}
-        <Field label="单价口径" hint="须按真实样张与财务确认；修改只影响之后新建/未冻结的报价，并使签收失效">
-          <select className="select" value={basis} onChange={(x) => setBasis(x.target.value)}><option value="NET">未税单价，逐行计税</option><option value="GROSS">含税单价，倒算税额</option></select>
+        <Field label="PDF 主题色（受限版式配置）">
+          <select className="select" disabled={!editable} value={layout.theme} onChange={(x) => setLayout({ ...layout, theme: x.target.value })}>
+            <option value="blue">标准蓝（blue）</option>
+            <option value="navy">深海蓝（navy）</option>
+            <option value="teal">青绿色（teal）</option>
+            <option value="slate">石板灰（slate）</option>
+          </select>
         </Field>
-        <Field label="合计区"><label className="chk"><input type="checkbox" checked={taxCols} onChange={(x) => setTaxCols(x.target.checked)} />含税口径下也列出未税合计与税额</label></Field>
-        {can("legal_entity.write") && (
-          <Field label="Logo（PNG/JPG，≤1 MB）" full hint="上传后重新编码为 PNG 并去除元数据；仅打印在报价单上">
-            <div className="rowactions">{e.logo_key && <img src={`/api/legal-entities/${e.id}/logo/image/`} alt="logo" style={{ maxHeight: 40 }} />}<input type="file" accept="image/png,image/jpeg" onChange={(x) => uploadLogo(x.target.files?.[0])} /></div>
+        <Field label="PDF 表格密度">
+          <select className="select" disabled={!editable} value={layout.density} onChange={(x) => setLayout({ ...layout, density: x.target.value })}>
+            <option value="normal">标准行距（normal）</option>
+            <option value="compact">紧凑行距（compact）</option>
+          </select>
+        </Field>
+        <Field label="标题对齐（模板 A/C）">
+          <select className="select" disabled={!editable || tpl === "B"} value={layout.title_align} onChange={(x) => setLayout({ ...layout, title_align: x.target.value })}>
+            <option value="center">居中（center）</option>
+            <option value="left">左对齐（left）</option>
+          </select>
+        </Field>
+        <Field label="Logo 显示">
+          <label className="chk"><input type="checkbox" disabled={!editable} checked={layout.show_logo} onChange={(x) => setLayout({ ...layout, show_logo: x.target.checked })} />在报价单抬头显示公司 Logo</label>
+        </Field>
+        {keys.map((k) => (
+          <Field key={k} label={L[k]} full={multi.has(k) || k === "name" || k === "name_en"}>
+            {multi.has(k) ? (
+              <textarea className="input textarea" disabled={!editable} style={{ minHeight: k === "default_terms" ? 110 : 56 }} value={fvals[k] || ""} onChange={(x) => setFvals({ ...fvals, [k]: x.target.value })} />
+            ) : (
+              <input className="input" disabled={!editable} value={fvals[k] || ""} onChange={(x) => setFvals({ ...fvals, [k]: x.target.value })} />
+            )}
+          </Field>
+        ))}
+        <Field label="单价口径">
+          <select className="select" disabled={!editable} value={basis} onChange={(x) => setBasis(x.target.value)}><option value="NET">未税单价，逐行计税</option><option value="GROSS">含税单价，倒算税额</option></select>
+        </Field>
+        <Field label="合计区"><label className="chk"><input type="checkbox" disabled={!editable} checked={taxCols} onChange={(x) => setTaxCols(x.target.checked)} />含税口径下也列出未税合计与税额</label></Field>
+        {can("template.propose") && editable && (
+          <Field label="候选 Logo（PNG/JPG，≤1 MB）" full hint="上传至当前变更申请，审批通过后才替换正式 Logo">
+            <div className="rowactions">
+              {activeCr?.payload?.has_logo ? <img src={`/api/legal-entity-change-requests/${activeCr.id}/logo/image/`} alt="candidate-logo" style={{ maxHeight: 40 }} /> : e.logo_key && <img src={`/api/legal-entities/${e.id}/logo/image/`} alt="logo" style={{ maxHeight: 40 }} />}
+              <input type="file" accept="image/png,image/jpeg" onChange={(x) => uploadLogo(x.target.files?.[0])} />
+            </div>
           </Field>
         )}
       </div>

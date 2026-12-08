@@ -151,16 +151,22 @@ class Inquiry(models.Model):
 
 
 class QuotePreset(models.Model):
-    """R03-02：常用报价模板（完整报价模板 / 仅商务条款模板）。停用代替删除。"""
+    """R03-02 / R03.2：常用报价模板（个人私有 PERSONAL / 团队共享 SHARED）。停用代替删除。"""
 
     FULL, TERMS_ONLY = "FULL", "TERMS_ONLY"
     KINDS = [(FULL, "完整报价模板"), (TERMS_ONLY, "仅商务条款模板")]
+    PERSONAL, SHARED = "PERSONAL", "SHARED"
+    SCOPES = [(PERSONAL, "个人模板"), (SHARED, "团队共享")]
 
     name = models.CharField("模板名称", max_length=120)
     legal_entity = models.ForeignKey("organizations.LegalEntity", on_delete=models.PROTECT, related_name="quote_presets")
     kind = models.CharField("模板类型", max_length=16, choices=KINDS, default=FULL)
+    scope = models.CharField("可见范围", max_length=16, choices=SCOPES, default=PERSONAL, db_index=True)
     active = models.BooleanField("启用", default=True)
-    current_version = models.PositiveIntegerField("当前版本号", default=0)
+    current_version = models.PositiveIntegerField("已创建最高版本号", default=0)
+    published_version = models.ForeignKey(
+        "QuotePresetVersion", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="正式发布版本"
+    )
     usage_count = models.PositiveIntegerField("使用次数", default=0)
     last_used_at = models.DateTimeField("最近使用时间", null=True, blank=True)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
@@ -172,15 +178,42 @@ class QuotePreset(models.Model):
 
 
 class QuotePresetVersion(models.Model):
-    """R03-02：报价模板不可变版本快照。修改模板内容必须生成新版本。"""
+    """R03-02 / R03.2：报价模板版本快照。个人模板为 PRIVATE；团队模板走 DRAFT→PENDING→APPROVED/REJECTED/WITHDRAWN。"""
+
+    PRIVATE = "PRIVATE"
+    DRAFT = "DRAFT"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    WITHDRAWN = "WITHDRAWN"
+    LEGACY_PUBLISHED = "LEGACY_PUBLISHED"
+    STATUSES = [
+        (PRIVATE, "个人私有"),
+        (DRAFT, "草稿"),
+        (PENDING, "待审核"),
+        (APPROVED, "已发布"),
+        (REJECTED, "已退回"),
+        (WITHDRAWN, "已撤回"),
+        (LEGACY_PUBLISHED, "历史已发布"),
+    ]
+    PUBLISHED_STATUSES = (APPROVED, LEGACY_PUBLISHED)
 
     preset = models.ForeignKey(QuotePreset, on_delete=models.CASCADE, related_name="versions")
     version = models.PositiveIntegerField("版本号")
     schema_version = models.PositiveIntegerField("结构版本", default=1)
+    status = models.CharField("版本状态", max_length=20, choices=STATUSES, default=DRAFT, db_index=True)
+    base_version = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="基于发布版本")
+    content_sha256 = models.CharField("内容哈希", max_length=64, blank=True)
+    change_note = models.CharField("变更说明", max_length=300, blank=True)
     payload = models.JSONField("模板快照", default=dict)
     source_quote_revision = models.ForeignKey(QuoteRevision, null=True, blank=True, on_delete=models.SET_NULL, related_name="preset_versions")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
+    submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_note = models.CharField("审核意见", max_length=300, blank=True)
 
     class Meta:
         ordering = ["preset_id", "-version"]

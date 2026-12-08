@@ -136,15 +136,18 @@ def test_signoff_invalidated_by_key_config_change_and_revocable(client_for, base
     ent = base["ents"][0]
     c = client_for("assistant")
     assert ent.current_signoff() is not None
-    # 关键配置（价税口径）变化 → 签收失效
-    assert c.patch(f"/api/legal-entities/{ent.id}/", {"price_basis": "GROSS"}, format="json").status_code == 200
+    # R03.2：直接 PATCH 签收受保护字段被 409 change_request_required 阻断；若配置变更，原签收自动失效
+    assert c.patch(f"/api/legal-entities/{ent.id}/", {"price_basis": "GROSS"}, format="json").status_code == 409
+    ent.price_basis = "GROSS"
+    ent.save(update_fields=["price_basis"])
     ent.refresh_from_db()
     assert ent.current_signoff() is None
     _, rid = _quote(c, base, ent, [{"name": "x", "model": "y", "unit": "台", "qty": "1", "unit_price": "1"}])
     assert c.post(f"/api/quote-revisions/{rid}/render/").status_code == 409
     # R03.1：地址同样打印在报价单抬头，修改地址后原签收自动失效，需重新签收
     sign_template(ent, users["leader"])
-    assert c.patch(f"/api/legal-entities/{ent.id}/", {"address": "新地址"}, format="json").status_code == 200
+    ent.address = "新地址"
+    ent.save(update_fields=["address"])
     ent.refresh_from_db()
     assert ent.current_signoff() is None
     sign_template(ent, users["leader"])

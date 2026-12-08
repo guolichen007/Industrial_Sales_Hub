@@ -187,7 +187,8 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
         "pricing_policy": rev.pricing_policy,
         "show_tax_breakdown": (not gross_basis) or bool(ent.show_tax_columns),
         "legal_entity": {k: getattr(ent, k) for k in ["code", "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax", "email", "tax_no", "bank_name", "bank_account",
-                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256"]},
+                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "layout_config"]},
+        "layout_config": dict(ent.layout_config or {}),
         "recipient": {"id": q.recipient_id, "name": q.recipient.name},
         "recipient_contact": {"name": c.name, "position": c.position, "mobile": c.mobile, "phone": c.phone, "email": c.email} if c else None,
         # R02-03：对外发件人 = 本版本覆盖值 → 主体默认 → （历史兼容）创建者；与实际操作者审计字段分离
@@ -504,22 +505,186 @@ def build_preset_payload_from_revision(rev: QuoteRevision, kind: str) -> dict:
     return validate_preset_payload({"commercial": commercial, "lines": lines}, kind)
 
 
+def _preset_content_sha256(payload: dict) -> str:
+    return sha256_bytes(canonical_json(payload or {}))
+
+
 @transaction.atomic
-def create_preset_version(preset: QuotePreset, payload: dict, user, source_rev=None) -> QuotePresetVersion:
-    """为模板新增不可变版本并推进 current_version。"""
+def create_preset_version(preset: QuotePreset, payload: dict, user, source_rev=None, change_note: str = "") -> QuotePresetVersion:
+    """R03.2：在行锁下为模板分配新版本号。
+    - PERSONAL：仅创建者可建版本，状态为 PRIVATE，立即生效；
+    - SHARED：需 template.propose 权限，状态为 DRAFT，绑定当前 published_version 作为 base_version。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
     locked = QuotePreset.objects.select_for_update().get(pk=preset.pk)
+    if locked.scope == QuotePreset.PERSONAL:
+        if locked.created_by_id != user.id:
+            raise PermissionDenied("个人模板仅创建者可以修改")
+        status = QuotePresetVersion.PRIVATE
+        base_ver = None
+    else:
+        if not can(user, "template.propose"):
+            raise PermissionDenied("无权维护团队共享模板")
+        status = QuotePresetVersion.DRAFT
+        base_ver = locked.published_version
+
     clean = validate_preset_payload(payload, locked.kind)
     ver = locked.current_version + 1
     pv = QuotePresetVersion.objects.create(
         preset=locked,
         version=ver,
         schema_version=clean.get("schema_version", 1),
+        status=status,
+        base_version=base_ver,
+        content_sha256=_preset_content_sha256(clean),
+        change_note=(change_note or "").strip()[:300],
         payload=clean,
         source_quote_revision=source_rev,
         created_by=user,
     )
     locked.current_version = ver
     locked.save(update_fields=["current_version", "updated_at"])
+    return pv
+
+
+@transaction.atomic
+def update_preset_draft_version(preset_id: int, version_num: int, payload: dict, user, change_note=None) -> QuotePresetVersion:
+    """R03.2：仅允许修改 SHARED 模板的 DRAFT 版本；已提交/已发布/已退回/已撤回版本一律不可原地修改。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    pv = QuotePresetVersion.objects.select_for_update().filter(preset=preset, version=version_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if preset.scope != QuotePreset.SHARED or pv.status != QuotePresetVersion.DRAFT:
+        raise BusinessError("仅团队共享模板的草稿版本允许原地修改；已提交、已发布或已退回版本请新建草稿。", code="version_immutable", http_status=409)
+    if pv.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅草稿创建人或部门负责人可编辑该草稿")
+    clean = validate_preset_payload(payload, preset.kind)
+    pv.payload = clean
+    pv.content_sha256 = _preset_content_sha256(clean)
+    if change_note is not None:
+        pv.change_note = str(change_note).strip()[:300]
+    pv.save(update_fields=["payload", "content_sha256", "change_note"])
+    preset.save(update_fields=["updated_at"])
+    return pv
+
+
+@transaction.atomic
+def submit_preset_version(preset_id: int, version_num: int, user, change_note: str = "") -> QuotePresetVersion:
+    """R03.2：提交团队模板 DRAFT 进入 PENDING 审核。提交后内容冻结。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
+    if not can(user, "template.propose"):
+        raise PermissionDenied("无权提交团队模板审核")
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    if preset.scope != QuotePreset.SHARED:
+        raise BusinessError("个人模板无需提交审批。", code="personal_no_approval", http_status=400)
+    pv = QuotePresetVersion.objects.select_for_update().filter(preset=preset, version=version_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if pv.status != QuotePresetVersion.DRAFT:
+        raise BusinessError("只有草稿版本可以提交审核。", code="invalid_status", http_status=409)
+    if pv.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅草稿创建人或部门负责人可提交该草稿")
+    if QuotePresetVersion.objects.select_for_update().filter(preset=preset, status=QuotePresetVersion.PENDING).exclude(pk=pv.pk).exists():
+        raise BusinessError("该模板已有待审核版本，请等待审核完成或撤回后再提交。", code="pending_exists", http_status=409)
+    if change_note:
+        pv.change_note = change_note.strip()[:300]
+    pv.content_sha256 = _preset_content_sha256(pv.payload)
+    pv.status = QuotePresetVersion.PENDING
+    pv.submitted_by = user
+    pv.submitted_at = timezone.now()
+    pv.save(update_fields=["change_note", "content_sha256", "status", "submitted_by", "submitted_at"])
+    preset.save(update_fields=["updated_at"])
+    return pv
+
+
+@transaction.atomic
+def approve_preset_version(preset_id: int, version_num: int, user, review_note: str) -> QuotePresetVersion:
+    """R03.2：负责人审批通过团队模板版本并原子切换 published_version。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可审批发布团队模板")
+    note = (review_note or "").strip()
+    if len(note) < 6:
+        raise BusinessError("审核意见必填，且至少 6 个有效字符。", code="note_required", http_status=400)
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    pv = QuotePresetVersion.objects.select_for_update().filter(preset=preset, version=version_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if pv.status != QuotePresetVersion.PENDING:
+        raise BusinessError("仅待审核状态的版本可以审批通过。", code="invalid_status", http_status=409)
+    if pv.content_sha256 != _preset_content_sha256(pv.payload):
+        raise BusinessError("模板内容哈希校验失败，禁止发布。", code="hash_mismatch", http_status=409)
+    if pv.base_version_id != preset.published_version_id:
+        raise BusinessError("该申请基于旧的正式发布版本，当前已有更新版本发布，请基于最新正式版本重新创建草稿。", code="base_version_conflict", http_status=409)
+    pv.status = QuotePresetVersion.APPROVED
+    pv.reviewed_by = user
+    pv.reviewed_at = timezone.now()
+    pv.review_note = note[:300]
+    pv.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_note"])
+    preset.published_version = pv
+    preset.save(update_fields=["published_version", "updated_at"])
+    return pv
+
+
+@transaction.atomic
+def reject_preset_version(preset_id: int, version_num: int, user, review_note: str) -> QuotePresetVersion:
+    """R03.2：负责人退回团队模板版本（必须填写审核意见；退回后不可原地修改，需新建草稿）。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可退回团队模板")
+    note = (review_note or "").strip()
+    if len(note) < 6:
+        raise BusinessError("退回原因必填，且至少 6 个有效字符。", code="note_required", http_status=400)
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    pv = QuotePresetVersion.objects.select_for_update().filter(preset=preset, version=version_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if pv.status != QuotePresetVersion.PENDING:
+        raise BusinessError("仅待审核状态的版本可以退回。", code="invalid_status", http_status=409)
+    pv.status = QuotePresetVersion.REJECTED
+    pv.reviewed_by = user
+    pv.reviewed_at = timezone.now()
+    pv.review_note = note[:300]
+    pv.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_note"])
+    preset.save(update_fields=["updated_at"])
+    return pv
+
+
+@transaction.atomic
+def withdraw_preset_version(preset_id: int, version_num: int, user, note: str = "") -> QuotePresetVersion:
+    """R03.2：提交人（或负责人）撤回待审核团队模板版本；撤回后不可继续审批。"""
+    from rest_framework.exceptions import PermissionDenied
+
+    from apps.common.roles import can
+
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    pv = QuotePresetVersion.objects.select_for_update().filter(preset=preset, version=version_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if pv.status != QuotePresetVersion.PENDING:
+        raise BusinessError("仅待审核状态的版本可以撤回。", code="invalid_status", http_status=409)
+    if pv.submitted_by_id != user.id and pv.created_by_id != user.id and not can(user, "template.publish"):
+        raise PermissionDenied("仅提交人或部门负责人可撤回该申请")
+    pv.status = QuotePresetVersion.WITHDRAWN
+    if note:
+        pv.review_note = str(note).strip()[:300]
+    pv.save(update_fields=["status", "review_note"])
+    preset.save(update_fields=["updated_at"])
     return pv
 
 
@@ -551,16 +716,29 @@ def _validate_target_quote_parties(data: dict):
 
 @transaction.atomic
 def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quote:
-    """使用模板创建全新报价（V1 草稿）并原子累计使用次数。"""
+    """使用模板创建全新报价（V1 草稿）并原子累计使用次数。
+    - PERSONAL：仅创建者可使用自己的最新 PRIVATE 版本；
+    - SHARED：严格使用已发布版本 published_version（APPROVED / LEGACY_PUBLISHED），不允许传入历史版本绕过。"""
+    from rest_framework.exceptions import PermissionDenied
+
     from apps.common.retry import create_with_code
 
-    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    preset = QuotePreset.objects.select_for_update().select_related("published_version").get(pk=preset_id)
     if not preset.active:
         raise BusinessError("该报价模板已停用，不能使用。", code="preset_inactive", http_status=400)
-    ver_num = data.get("version") or preset.current_version
-    pv = QuotePresetVersion.objects.filter(preset=preset, version=ver_num).first()
-    if not pv:
-        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+    if preset.scope == QuotePreset.PERSONAL:
+        if preset.created_by_id != user.id:
+            raise PermissionDenied("个人模板仅创建者可以使用")
+        pv = QuotePresetVersion.objects.filter(preset=preset, status=QuotePresetVersion.PRIVATE).order_by("-version").first()
+        if not pv:
+            raise BusinessError("个人模板尚无可用版本。", code="not_found", http_status=404)
+    else:
+        pv = preset.published_version
+        if not pv or pv.status not in QuotePresetVersion.PUBLISHED_STATUSES:
+            raise BusinessError("该团队模板尚未审批发布，暂不能使用。", code="preset_unpublished", http_status=409)
+        req_ver = data.get("version")
+        if req_ver is not None and str(req_ver) != "" and int(req_ver) != pv.version:
+            raise BusinessError("团队共享模板只能使用当前正式发布版本，不允许指定历史或未发布版本。", code="cannot_bypass_published_version", http_status=409)
 
     ent, rec, contact, proj, title = _validate_target_quote_parties(data)
     same_entity = ent.id == preset.legal_entity_id
@@ -572,7 +750,7 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
 
     payload = pv.payload or {}
     comm = payload.get("commercial") or {}
-    terms_text = comm.get("terms") if same_entity else (ent.default_terms or comm.get("terms") or "")
+    terms_text = (comm.get("terms") or "") if same_entity else (ent.default_terms or comm.get("terms") or "")
 
     def _create(code):
         q = Quote.objects.create(

@@ -15,6 +15,7 @@ import Contracts from "./pages/Contracts";
 import Performance from "./pages/Performance";
 import Cases from "./pages/Cases";
 import Settings from "./pages/Settings";
+import TemplateApprovals from "./pages/TemplateApprovals";
 
 type NavItem = { to: string; label: string; glyph: string; cap?: string };
 // RC3-G0：首层只有两个业务工作区（商务 / 销售）；同一页面按角色能力出现在对应工作区，技术设置放在页尾
@@ -28,6 +29,7 @@ const BUSINESS_NAV: NavItem[] = [
   { to: "/performance", label: "业绩台账", glyph: "▥", cap: "performance.write" },
   { to: "/customers", label: "客户资料库", glyph: "♧", cap: "project.edit_any" },
   { to: "/products", label: "产品型号库", glyph: "▤", cap: "product.write" },
+  { to: "/template-approvals", label: "模板审批", glyph: "☑", cap: "template.propose" },
   { to: "/cases", label: "对外案例", glyph: "▧", cap: "case.withdraw" },
 ];
 const SALES_NAV: NavItem[] = [
@@ -203,6 +205,7 @@ export default function App() {
             <Route path="/contracts" element={<Guard cap="contract.doc"><Contracts /></Guard>} />
             <Route path="/performance" element={<Guard cap="performance.read"><Performance /></Guard>} />
             <Route path="/cases" element={<Guard cap="case.read"><Cases /></Guard>} />
+            <Route path="/template-approvals" element={<Guard cap="template.propose"><TemplateApprovals /></Guard>} />
             <Route path="/settings" element={<Settings />} />
             <Route path="*" element={<div className="warnnote">页面不存在。<a href="/">返回工作台</a></div>} />
           </Routes>

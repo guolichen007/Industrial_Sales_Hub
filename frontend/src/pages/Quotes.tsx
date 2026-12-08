@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { dt, get, money, patch, post, qs } from "../api";
+import { useAuth } from "../auth";
 import { QUOTE_STATUS } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, useLoad, useToast } from "../ui";
 import SearchSelect from "../SearchSelect";
@@ -214,16 +215,95 @@ function NewQuote({
   );
 }
 
+function PresetVersionsModal({ presetId, onClose, onChanged }: { presetId: number; onClose: () => void; onChanged: () => void }) {
+  const { notify, fail } = useToast();
+  const { can } = useAuth();
+  const [detail, reload, loading, err] = useLoad(() => get<any>(`/quote-presets/${presetId}/`), [presetId]);
+  const [busy, setBusy] = useState(false);
+
+  const submitVer = async (ver: number) => {
+    const note = prompt("请输入提交审核说明（选填）：") || "";
+    setBusy(true);
+    try {
+      await post(`/quote-presets/${presetId}/versions/${ver}/submit/`, { change_note: note });
+      notify(`V${ver} 已提交部门负责人审核`);
+      reload();
+      onChanged();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cloneToDraft = async (ver: number) => {
+    const note = prompt("请输入新草稿修改说明（选填）：") || "";
+    setBusy(true);
+    try {
+      await post(`/quote-presets/${presetId}/versions/`, { copy_from_version: ver, change_note: note });
+      notify(`已基于 V${ver} 生成新草稿版本`);
+      reload();
+      onChanged();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal wide title={detail ? `模板版本历史 · ${detail.name}` : "模板版本历史"} onClose={onClose} foot={<button className="btn" onClick={onClose}>关闭</button>}>
+      {loading && !detail ? <Loading err={err} /> : detail && (
+        <>
+          <div className="notice" style={{ marginBottom: 12 }}>
+            范围：<b>{detail.scope_label}</b> · 当前正式发布版本：<b>{detail.published_version ? `V${detail.published_version}` : detail.scope === "PERSONAL" ? `V${detail.current_version}（个人私有）` : "尚未发布"}</b>
+          </div>
+          <div className="tablewrap">
+            <table className="data">
+              <thead><tr><th>版本</th><th>状态</th><th>基于</th><th>创建/提交人</th><th>修改说明</th><th>审核意见</th><th /></tr></thead>
+              <tbody>
+                {(detail.versions || []).map((v: any) => (
+                  <tr key={v.id}>
+                    <td><b>V{v.version}</b></td>
+                    <td><Chip s={v.status_label} cls={v.status === "APPROVED" || v.status === "LEGACY_PUBLISHED" || v.status === "PRIVATE" ? "" : v.status === "REJECTED" ? "red" : "amber"} /></td>
+                    <td className="micro">{v.base_version ? `V${v.base_version}` : "—"}</td>
+                    <td className="micro">{v.submitted_by_name || v.created_by_name}<br />{dt(v.submitted_at || v.created_at, true)}</td>
+                    <td className="micro" style={{ whiteSpace: "normal", maxWidth: 200 }}>{v.change_note || "—"}</td>
+                    <td className="micro" style={{ whiteSpace: "normal", maxWidth: 220 }}>{v.review_note ? `${v.reviewed_by_name}：${v.review_note}` : "—"}</td>
+                    <td className="rowactions">
+                      {detail.scope === "SHARED" && v.status === "DRAFT" && can("template.propose") && (
+                        <button className="btn mini primary" disabled={busy} onClick={() => submitVer(v.version)}>提交审核</button>
+                      )}
+                      {detail.scope === "SHARED" && v.status === "REJECTED" && can("template.propose") && (
+                        <button className="btn mini soft" disabled={busy} onClick={() => cloneToDraft(v.version)}>复制为新草稿</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+}
+
 function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) => void }) {
   const { notify, fail } = useToast();
+  const { can, me } = useAuth();
   const [q, setQ] = useState("");
+  const [scope, setScope] = useState("");
+  const [status, setStatus] = useState("");
+  const [sort, setSort] = useState("usage");
   const [entity, setEntity] = useState("");
   const [supplyType, setSupplyType] = useState("");
   const [active, setActive] = useState("1");
+  const [viewId, setViewId] = useState<number | null>(null);
   const [supplyTypes] = useLoad(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
   const [list, reload, loading, err] = useLoad(
-    () => get<any[]>("/quote-presets/" + qs({ q, legal_entity: entity, supply_type: supplyType, active })),
-    [q, entity, supplyType, active],
+    () => get<any[]>("/quote-presets/" + qs({ q, scope, status, sort, legal_entity: entity, supply_type: supplyType, active })),
+    [q, scope, status, sort, entity, supplyType, active],
   );
   const toggleActive = async (p: any) => {
     try {
@@ -238,6 +318,23 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
     <>
       <div className="toolbar">
         <input className="input" placeholder="搜索模板名称、产品名、型号、品牌…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <select className="select" value={scope} onChange={(e) => setScope(e.target.value)}>
+          <option value="">全部范围（个人 + 团队）</option>
+          <option value="PERSONAL">我的个人模板</option>
+          <option value="SHARED">团队共享模板</option>
+        </select>
+        <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <option value="">全部审批状态</option>
+          <option value="PUBLISHED">已正式发布</option>
+          <option value="PENDING">待审核</option>
+          <option value="REJECTED">已退回</option>
+          <option value="DRAFT">草稿</option>
+        </select>
+        <select className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
+          <option value="usage">按使用次数排序</option>
+          <option value="recent">按最近使用排序</option>
+          <option value="created">按创建时间排序</option>
+        </select>
         <select className="select" value={entity} onChange={(e) => setEntity(e.target.value)}><option value="">全部公司</option>{ents.map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
         <select className="select" value={supplyType} onChange={(e) => setSupplyType(e.target.value)}><option value="">全部产品类型</option>{(supplyTypes || []).map((o: any) => <option key={o.id} value={o.name}>{o.name}</option>)}</select>
         <select className="select" value={active} onChange={(e) => setActive(e.target.value)}><option value="1">启用中</option><option value="0">已停用</option><option value="">全部</option></select>
@@ -246,32 +343,54 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
         {loading && !list ? <Loading err={err} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>模板名称</th><th>类型</th><th>所属公司</th><th>产品/型号概览</th><th>版本</th><th className="right">使用次数</th><th>最近使用</th><th>状态</th><th /></tr></thead>
+              <thead><tr><th>模板名称</th><th>范围 / 类型</th><th>所属公司</th><th>产品/型号概览</th><th>发布 / 候选版本</th><th className="right">使用次数</th><th>最近使用</th><th /></tr></thead>
               <tbody>
-                {(list || []).map((p) => (
-                  <tr key={p.id}>
-                    <td><b>{p.name}</b></td>
-                    <td><Chip s={p.kind_label} cls={p.kind === "FULL" ? "" : "gray"} /></td>
-                    <td>{p.legal_entity_name}</td>
-                    <td className="micro" style={{ whiteSpace: "normal", maxWidth: 280 }}>
-                      {p.kind === "TERMS_ONLY" ? "仅商务条款" : `${p.line_count} 行${p.supply_types?.length ? ` · ${p.supply_types.join("、")}` : ""}${p.models?.length ? `（${p.models.join(", ")}）` : ""}`}
-                    </td>
-                    <td>V{p.current_version}</td>
-                    <td className="right num">{p.usage_count}</td>
-                    <td className="micro">{dt(p.last_used_at, true)}</td>
-                    <td><Chip s={p.active ? "启用" : "停用"} cls={p.active ? "" : "gray"} /></td>
-                    <td className="rowactions">
-                      {p.active && <button className="btn mini primary" onClick={() => onApply(p)}>用此模板新建</button>}
-                      <button className="btn mini" onClick={() => toggleActive(p)}>{p.active ? "停用" : "启用"}</button>
-                    </td>
-                  </tr>
-                ))}
-                {list && list.length === 0 && <tr><td colSpan={9} className="empty-cell">暂无常用模板。可在任意报价编辑页点击“另存为常用模板”创建。</td></tr>}
+                {(list || []).map((p) => {
+                  const canToggle = p.scope === "PERSONAL" ? p.created_by === me?.id : can("template.publish");
+                  return (
+                    <tr key={p.id}>
+                      <td>
+                        <b>{p.name}</b>
+                        {!p.active && <span className="chip gray" style={{ marginLeft: 6 }}>已停用</span>}
+                        {p.latest_review_note && p.latest_status === "REJECTED" && <div className="micro" style={{ color: "#b4453f" }}>退回原因：{p.latest_review_note}</div>}
+                      </td>
+                      <td>
+                        <Chip s={p.scope_label} cls={p.scope === "PERSONAL" ? "gray" : ""} />{" "}
+                        <Chip s={p.kind_label} cls={p.kind === "FULL" ? "" : "gray"} />
+                      </td>
+                      <td>{p.legal_entity_name}</td>
+                      <td className="micro" style={{ whiteSpace: "normal", maxWidth: 260 }}>
+                        {p.kind === "TERMS_ONLY" ? "仅商务条款" : `${p.line_count} 行${p.supply_types?.length ? ` · ${p.supply_types.join("、")}` : ""}${p.models?.length ? `（${p.models.join(", ")}）` : ""}`}
+                      </td>
+                      <td className="micro">
+                        {p.scope === "PERSONAL" ? (
+                          <span>个人 V{p.current_version}</span>
+                        ) : (
+                          <>
+                            <div>正式：{p.published_version ? `V${p.published_version}` : <span style={{ color: "#a96336" }}>未发布</span>}</div>
+                            {p.latest_version !== p.published_version && (
+                              <div>最新：V{p.latest_version}（{p.latest_status_label}）</div>
+                            )}
+                          </>
+                        )}
+                      </td>
+                      <td className="right num">{p.usage_count}</td>
+                      <td className="micro">{dt(p.last_used_at, true)}</td>
+                      <td className="rowactions">
+                        {p.usable && <button className="btn mini primary" onClick={() => onApply(p)}>用此模板新建</button>}
+                        <button className="btn mini" onClick={() => setViewId(p.id)}>版本</button>
+                        {canToggle && <button className="btn mini" onClick={() => toggleActive(p)}>{p.active ? "停用" : "启用"}</button>}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {list && list.length === 0 && <tr><td colSpan={8} className="empty-cell">暂无符合条件的报价模板。可在任意报价编辑页点击“另存为常用模板”创建。</td></tr>}
               </tbody>
             </table>
           </div>
         )}
       </div>
+      {viewId !== null && <PresetVersionsModal presetId={viewId} onClose={() => setViewId(null)} onChanged={reload} />}
     </>
   );
 }

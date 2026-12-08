@@ -26,7 +26,9 @@ CAP = {
     "system.status": {ADMIN, LEADER},
     "audit.read": {ADMIN, LEADER},
     "legal_entity.write": {ADMIN, LEADER, ASSISTANT},
-    "template.signoff": {LEADER},  # RC2：报价模板签收仅部门负责人
+    "template.signoff": {LEADER},  # RC2：报价/合同模板签收仅部门负责人
+    "template.propose": {LEADER, ASSISTANT},  # R03.2：团队模板提案与公司配置变更申请
+    "template.publish": {LEADER},  # R03.2：团队模板审批发布、停用及公司配置变更审批
     # ---- 主数据 ----
     "product.write": {LEADER, ASSISTANT},
     "product.see_price": {LEADER, ASSISTANT},

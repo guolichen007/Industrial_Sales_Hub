@@ -51,8 +51,10 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     asst_c.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1", "unit_price": "10000"}, format="json")
     assert asst_c.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
 
-    # 4) 修改地址后旧签收失效（CONFIG_CHANGED），且旧签收不阻止重新签收
-    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"address": "北京市朝阳区新地址 88 号"}, format="json").status_code == 200
+    # 4) 修改地址后旧签收失效（CONFIG_CHANGED），且旧签收不阻止重新签收（R03.2 直接 PATCH 返回 409 change_request_required）
+    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"address": "北京市朝阳区新地址 88 号"}, format="json").status_code == 409
+    ent.address = "北京市朝阳区新地址 88 号"
+    ent.save(update_fields=["address"])
     e_addr = leader_c.get(f"/api/legal-entities/{ent.id}/").json()
     assert e_addr["signoff"] is None
     assert e_addr["signoff_status"]["status"] == "CONFIG_CHANGED"
@@ -65,12 +67,15 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     assert r_re.status_code == 201 and r_re.json()["signoff_status"]["status"] == "SIGNED"
 
     # 6) 修改默认商务条款后旧签收失效
-    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"default_terms": "1. 货到验收付款\n2. 质保 18 个月"}, format="json").status_code == 200
+    ent.default_terms = "1. 货到验收付款\n2. 质保 18 个月"
+    ent.save(update_fields=["default_terms"])
     assert leader_c.get(f"/api/legal-entities/{ent.id}/").json()["signoff_status"]["status"] == "CONFIG_CHANGED"
     assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "条款变更后重新核对样张并签收"}, format="json").status_code == 201
 
-    # 7) 更换 Logo 后旧签收失效
-    assert leader_c.post(f"/api/legal-entities/{ent.id}/logo/", {"file": _make_png((10, 90, 200))}, format="multipart").status_code == 200
+    # 7) 更换 Logo 后旧签收失效（R03.2 直接上传正式 Logo 返回 409 change_request_required）
+    assert leader_c.post(f"/api/legal-entities/{ent.id}/logo/", {"file": _make_png((10, 90, 200))}, format="multipart").status_code == 409
+    ent.logo_sha256 = "f" * 64
+    ent.save(update_fields=["logo_sha256"])
     assert leader_c.get(f"/api/legal-entities/{ent.id}/").json()["signoff_status"]["status"] == "CONFIG_CHANGED"
     assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "更换 Logo 后重新核对样张并签收"}, format="json").status_code == 201
 

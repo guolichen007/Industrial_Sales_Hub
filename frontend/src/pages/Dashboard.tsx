@@ -202,6 +202,12 @@ export default function Dashboard() {
       <div className="card cardpad" style={{ marginBottom: 18 }}>
         <div className="sectionhead"><h2>业务待办任务</h2><small>按当前角色有效权限自动汇总</small></div>
         <div className="tagline">
+          {can("template.publish") && (d.template_approvals_pending || 0) > 0 && (
+            <Link className="btn mini primary" to="/template-approvals">待审批模板申请：{d.template_approvals_pending} 项</Link>
+          )}
+          {can("template.propose") && !can("template.publish") && (d.my_template_submissions_pending || 0) > 0 && (
+            <Link className="btn mini soft" to="/template-approvals">我提交的待审模板：{d.my_template_submissions_pending} 项</Link>
+          )}
           {can("template.signoff") && (d.unsigned_quote_templates || []).length > 0 && (
             <Link className="btn mini soft" to="/settings">待签收报价模板：{(d.unsigned_quote_templates || []).length} 家</Link>
           )}

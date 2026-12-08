@@ -1,13 +1,16 @@
 from django.db.models import Count, Q
+from django.utils import timezone
 from rest_framework import serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.audit.service import audit
 from apps.common.params import int_param, str_param
 from apps.common.roles import HasCap, can
 
-from .models import Account, AccountCategory, BusinessOption, Contact, LegalEntity, normalize_name
+from .models import Account, AccountCategory, BusinessOption, Contact, LegalEntity, LegalEntityChangeRequest, normalize_name
+from . import services as org_services
 
 
 class LegalEntitySerializer(serializers.ModelSerializer):
@@ -130,19 +133,41 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
     permission_classes = [HasCap.of("legal_entity.write", read_cap="*")]
     http_method_names = ["get", "post", "patch"]
 
+    def partial_update(self, request, *args, **kwargs):
+        """R03.2：禁止绕过变更申请直接修改签收受保护字段（SIGNOFF_FIELDS / CONTRACT_SIGNOFF_FIELDS / layout_config）。"""
+        from apps.common.errors import BusinessError
+
+        touched = set(request.data.keys()) & org_services.DIRECT_SIGN_PROTECTED_FIELDS
+        if touched:
+            raise BusinessError(
+                "公司正式模板与主体配置变更须通过变更申请（change-requests）预览并经部门负责人审批生效，不允许直接修改。",
+                code="change_request_required",
+                http_status=409,
+            )
+        return super().partial_update(request, *args, **kwargs)
+
     def perform_update(self, s):
-        before_q = s.instance.signoff_config_sha256()
-        before_c = s.instance.contract_signoff_config_sha256()
         e = s.save()
-        changed_q = e.signoff_config_sha256() != before_q
-        changed_c = e.contract_signoff_config_sha256() != before_c
-        notes = []
-        if changed_q:
-            notes.append("报价模板配置变化：原报价签收失效")
-        if changed_c:
-            notes.append("合同主体配置变化：原合同批准失效")
-        suffix = f"（{'；'.join(notes)}，需负责人重新签收）" if notes else ""
-        audit(self.request, "update", "legal_entity", e.id, f"修改出具主体 {e.short_name}{suffix}")
+        audit(self.request, "update", "legal_entity", e.id, f"修改出具主体 {e.short_name}")
+
+    @action(detail=True, methods=["get", "post"], url_path="change-requests")
+    def change_requests(self, request, pk=None):
+        """R03.2：获取某公司主体的配置变更申请列表，或发起新的候选变更草稿。"""
+        entity = self.get_object()
+        if request.method == "GET":
+            if not (can(request.user, "template.propose") or can(request.user, "template.publish") or can(request.user, "legal_entity.write")):
+                from rest_framework.exceptions import PermissionDenied
+
+                raise PermissionDenied()
+            qs = LegalEntityChangeRequest.objects.filter(legal_entity=entity).select_related(
+                "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by", "preview_source_revision__quote"
+            )
+            return Response([_serialize_change_request(x, request.user) for x in qs[:100]])
+        updates = request.data.get("payload") if isinstance(request.data.get("payload"), dict) else None
+        change_note = str_param(request.data.get("change_note"), "change_note", 300)
+        cr = org_services.create_change_request(entity.id, request.user, initial_updates=updates, change_note=change_note)
+        audit(request, "create_change_request", "legal_entity_change_request", cr.id, f"发起 {entity.short_name} 配置变更申请 V{cr.version}")
+        return Response(_serialize_change_request(cr, request.user), status=201)
 
     @action(detail=True, methods=["post"])
     def signoff(self, request, pk=None):
@@ -252,36 +277,14 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="logo")
     def logo(self, request, pk=None):
-        """上传主体 Logo（PNG/JPG，≤1 MB）；用 Pillow 重新编码为 PNG（去除元数据）。更换 Logo 会使签收失效。"""
-        import io
-
+        """R03.2：禁止直接覆盖正式 Logo；须通过变更申请上传候选 Logo 并经负责人预览审批生效。"""
         from apps.common.errors import BusinessError
-        from apps.common.pdfkit import sha256_bytes, store_private
 
-        if not can(request.user, "legal_entity.write"):
-            from rest_framework.exceptions import PermissionDenied
-
-            raise PermissionDenied()
-        e = self.get_object()
-        f = request.FILES.get("file")
-        if not f or f.size > 1024 * 1024:
-            raise BusinessError("请选择不超过 1 MB 的 PNG/JPG 图片", code="bad_logo", http_status=400)
-        try:
-            from PIL import Image
-
-            im = Image.open(f)
-            if im.format not in ("PNG", "JPEG"):
-                raise ValueError(im.format)
-            im.load()
-            out = io.BytesIO()
-            (im.convert("RGBA") if im.mode in ("P", "LA") else im).save(out, "PNG")
-            data = out.getvalue()
-        except Exception:  # noqa: BLE001
-            raise BusinessError("图片无法识别，请使用 PNG 或 JPG", code="bad_logo", http_status=400)
-        e.logo_key, e.logo_sha256 = store_private("logos", data, ".png"), sha256_bytes(data)
-        e.save(update_fields=["logo_key", "logo_sha256"])
-        audit(request, "update", "legal_entity", e.id, f"更换出具主体 Logo {e.short_name}（签收需重新确认）")
-        return Response(LegalEntitySerializer(e, context={"request": request}).data)
+        raise BusinessError(
+            "公司正式 Logo 须通过变更申请（POST /api/legal-entity-change-requests/{id}/logo/）上传候选文件并经部门负责人预览审批生效。",
+            code="change_request_required",
+            http_status=409,
+        )
 
     @action(detail=True, methods=["get"], url_path="logo/image")
     def logo_image(self, request, pk=None):
@@ -471,3 +474,262 @@ class ContactViewSet(viewsets.ModelViewSet):
         obj = self.get_object()
         audit(request, "delete", "contact", obj.id, f"删除联系人 {obj.name}")
         return super().destroy(request, *a, **kw)
+
+
+# ============================================================ R03.2 公司配置变更申请与统一模板审批中心
+def _serialize_change_request(cr: LegalEntityChangeRequest, user) -> dict:
+    payload_public = {k: v for k, v in (cr.payload or {}).items() if k != "logo_key"}
+    payload_public["has_logo"] = bool((cr.payload or {}).get("logo_key"))
+    diffs = org_services.compute_entity_diff(cr.legal_entity, cr.payload or {})
+    preview_valid = bool(
+        cr.preview_pdf_sha256
+        and cr.preview_payload_sha256 == cr.payload_sha256
+        and cr.previewed_by_id == user.id
+    )
+    return {
+        "id": cr.id,
+        "legal_entity": cr.legal_entity_id,
+        "legal_entity_name": cr.legal_entity.short_name,
+        "version": cr.version,
+        "status": cr.status,
+        "status_label": cr.get_status_display(),
+        "change_note": cr.change_note,
+        "payload": payload_public,
+        "diffs": diffs,
+        "payload_sha256": cr.payload_sha256,
+        "base_quote_config_sha256": cr.base_quote_config_sha256,
+        "base_contract_config_sha256": cr.base_contract_config_sha256,
+        "created_by": cr.created_by_id,
+        "created_by_name": cr.created_by.name if cr.created_by else "",
+        "submitted_by_name": cr.submitted_by.name if cr.submitted_by else "",
+        "submitted_at": cr.submitted_at,
+        "reviewed_by_name": cr.reviewed_by.name if cr.reviewed_by else "",
+        "reviewed_at": cr.reviewed_at,
+        "review_note": cr.review_note,
+        "preview_payload_sha256": cr.preview_payload_sha256,
+        "preview_pdf_sha256": cr.preview_pdf_sha256,
+        "preview_source_revision": cr.preview_source_revision_id,
+        "preview_source_code": cr.preview_source_revision.code if cr.preview_source_revision_id else "",
+        "previewed_by": cr.previewed_by_id,
+        "previewed_by_name": cr.previewed_by.name if cr.previewed_by else "",
+        "previewed_at": cr.previewed_at,
+        "preview_valid_for_me": preview_valid,
+        "approved_quote_signoff": cr.approved_quote_signoff_id,
+        "approved_contract_signoff": cr.approved_contract_signoff_id,
+        "created_at": cr.created_at,
+        "updated_at": cr.updated_at,
+    }
+
+
+class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
+    """R03.2：公司正式模板与主体配置变更申请（编辑草稿/上传候选Logo/提交/真实PDF预览/审批/退回/撤回）。"""
+
+    permission_classes = [HasCap.of("template.propose", read_cap="template.propose")]
+    http_method_names = ["get", "patch", "post"]
+
+    def get_queryset(self):
+        return LegalEntityChangeRequest.objects.select_related(
+            "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by", "preview_source_revision__quote"
+        )
+
+    def retrieve(self, request, pk=None):
+        return Response(_serialize_change_request(self.get_object(), request.user))
+
+    def partial_update(self, request, pk=None):
+        cr = self.get_object()
+        updates = request.data.get("payload") if isinstance(request.data.get("payload"), dict) else {
+            k: v for k, v in request.data.items() if k != "change_note"
+        }
+        change_note = request.data.get("change_note")
+        cr = org_services.update_change_request(cr.id, updates, request.user, change_note=change_note)
+        audit(request, "update_change_request", "legal_entity_change_request", cr.id, f"修改 {cr.legal_entity.short_name} 配置变更草稿 V{cr.version}")
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["post"], url_path="logo")
+    def upload_logo(self, request, pk=None):
+        cr = self.get_object()
+        cr = org_services.upload_change_request_logo(cr.id, request.FILES.get("file"), request.user)
+        audit(request, "upload_change_request_logo", "legal_entity_change_request", cr.id, f"上传 {cr.legal_entity.short_name} 变更申请 V{cr.version} 候选 Logo")
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["get"], url_path="logo/image")
+    def logo_image(self, request, pk=None):
+        from django.http import HttpResponse
+        from rest_framework.exceptions import NotFound
+
+        from apps.common.pdfkit import read_private
+
+        cr = self.get_object()
+        key = (cr.payload or {}).get("logo_key")
+        if not key:
+            raise NotFound()
+        return HttpResponse(read_private(key), content_type="image/png")
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        cr = self.get_object()
+        change_note = str_param(request.data.get("change_note"), "change_note", 300)
+        cr = org_services.submit_change_request(cr.id, request.user, change_note=change_note)
+        audit(request, "submit_change_request", "legal_entity_change_request", cr.id, f"提交 {cr.legal_entity.short_name} 配置变更申请 V{cr.version} 审核")
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["post"])
+    def preview(self, request, pk=None):
+        from django.http import HttpResponse
+
+        cr = self.get_object()
+        src_rev_id = int_param(request.data.get("source_revision_id"), "source_revision_id")
+        pdf_bytes, cr = org_services.preview_change_request_pdf(cr.id, request.user, source_revision_id=src_rev_id)
+        audit(request, "preview_change_request", "legal_entity_change_request", cr.id, f"预览 {cr.legal_entity.short_name} 配置变更 V{cr.version} PDF", {"pdf_sha256": cr.preview_pdf_sha256})
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'inline; filename="change-request-{cr.legal_entity.code}-V{cr.version}-preview.pdf"'
+        resp["X-Preview-Payload-Sha256"] = cr.preview_payload_sha256
+        resp["X-Preview-Pdf-Sha256"] = cr.preview_pdf_sha256
+        return resp
+
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        cr = self.get_object()
+        review_note = str_param(request.data.get("review_note") or request.data.get("note"), "review_note", 300)
+        cr, stale = org_services.approve_legal_entity_change_request(cr.id, request.user, review_note=review_note)
+        if stale:
+            audit(request, "stale_change_request", "legal_entity_change_request", cr.id, f"{cr.legal_entity.short_name} 配置变更 V{cr.version} 基线冲突，已标记 STALE")
+            resp = Response(
+                {
+                    "code": "stale_base_config",
+                    "message": "基础正式配置已被其他变更更新，当前申请已标记为 STALE（过期冲突），请基于最新配置重新发起申请。",
+                    "field_errors": {},
+                    "request_id": getattr(request, "request_id", ""),
+                },
+                status=409,
+            )
+            resp._ish_commit = True
+            return resp
+        audit(request, "approve_change_request", "legal_entity_change_request", cr.id, f"批准 {cr.legal_entity.short_name} 配置变更 V{cr.version} 并自动更新签收", {"review_note": cr.review_note})
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["post"])
+    def reject(self, request, pk=None):
+        cr = self.get_object()
+        review_note = str_param(request.data.get("review_note") or request.data.get("note"), "review_note", 300)
+        cr = org_services.reject_change_request(cr.id, request.user, review_note=review_note)
+        audit(request, "reject_change_request", "legal_entity_change_request", cr.id, f"退回 {cr.legal_entity.short_name} 配置变更 V{cr.version}", {"review_note": cr.review_note})
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["post"])
+    def withdraw(self, request, pk=None):
+        cr = self.get_object()
+        note = str_param(request.data.get("note") or request.data.get("reason"), "note", 300)
+        cr = org_services.withdraw_change_request(cr.id, request.user, note=note)
+        audit(request, "withdraw_change_request", "legal_entity_change_request", cr.id, f"撤回 {cr.legal_entity.short_name} 配置变更 V{cr.version}")
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+
+class TemplateApprovalInboxView(APIView):
+    """R03.2：统一只读模板审批中心（聚合 QuotePresetVersion 与 LegalEntityChangeRequest，无通用写入接口）。"""
+
+    permission_classes = [HasCap.of("template.propose", read_cap="template.propose")]
+
+    def get(self, request):
+        from apps.quotations.models import QuotePreset, QuotePresetVersion
+
+        scope = (request.query_params.get("scope") or "pending").strip().lower()
+        if scope not in ("pending", "mine", "processed"):
+            from apps.common.errors import BusinessError
+
+            raise BusinessError("scope 仅支持 pending / mine / processed。", code="bad_scope", http_status=400)
+        user = request.user
+        is_pub = can(user, "template.publish")
+        rows = []
+
+        # 1) 团队报价模板版本审批项
+        pv_qs = QuotePresetVersion.objects.filter(preset__scope=QuotePreset.SHARED).select_related(
+            "preset__legal_entity", "preset__published_version", "base_version", "created_by", "submitted_by", "reviewed_by"
+        )
+        if scope == "pending":
+            pv_qs = pv_qs.filter(status=QuotePresetVersion.PENDING)
+            if not is_pub:
+                pv_qs = pv_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+        elif scope == "mine":
+            pv_qs = pv_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+        else:
+            pv_qs = pv_qs.filter(status__in=[QuotePresetVersion.APPROVED, QuotePresetVersion.REJECTED, QuotePresetVersion.WITHDRAWN])
+            if not is_pub:
+                pv_qs = pv_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+
+        for pv in pv_qs.order_by("-submitted_at", "-created_at")[:150]:
+            actions = []
+            if pv.status == QuotePresetVersion.PENDING:
+                if is_pub:
+                    actions.extend(["approve", "reject"])
+                if pv.submitted_by_id == user.id or pv.created_by_id == user.id or is_pub:
+                    actions.append("withdraw")
+            rows.append({
+                "id": pv.id,
+                "preset_id": pv.preset_id,
+                "type": "QUOTE_PRESET_VERSION",
+                "type_label": "团队报价模板",
+                "name": pv.preset.name,
+                "legal_entity": pv.preset.legal_entity_id,
+                "legal_entity_name": pv.preset.legal_entity.short_name,
+                "submitter": pv.submitted_by.name if pv.submitted_by else (pv.created_by.name if pv.created_by else ""),
+                "submitted_at": pv.submitted_at or pv.created_at,
+                "status": pv.status,
+                "status_label": pv.get_status_display(),
+                "base_version": pv.base_version.version if pv.base_version_id else None,
+                "candidate_version": pv.version,
+                "summary": pv.change_note or f"{pv.preset.get_kind_display()} · {len((pv.payload or {}).get('lines') or [])} 条明细",
+                "review_note": pv.review_note,
+                "reviewed_by": pv.reviewed_by.name if pv.reviewed_by else "",
+                "reviewed_at": pv.reviewed_at,
+                "available_actions": actions,
+            })
+
+        # 2) 公司正式配置变更申请项
+        cr_qs = LegalEntityChangeRequest.objects.select_related(
+            "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by"
+        )
+        if scope == "pending":
+            cr_qs = cr_qs.filter(status=LegalEntityChangeRequest.PENDING)
+            if not is_pub:
+                cr_qs = cr_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+        elif scope == "mine":
+            cr_qs = cr_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+        else:
+            cr_qs = cr_qs.filter(status__in=[LegalEntityChangeRequest.APPROVED, LegalEntityChangeRequest.REJECTED, LegalEntityChangeRequest.WITHDRAWN, LegalEntityChangeRequest.STALE])
+            if not is_pub:
+                cr_qs = cr_qs.filter(Q(submitted_by=user) | Q(created_by=user))
+
+        for cr in cr_qs.order_by("-submitted_at", "-created_at")[:150]:
+            diffs = org_services.compute_entity_diff(cr.legal_entity, cr.payload or {})
+            actions = []
+            if cr.status == LegalEntityChangeRequest.PENDING:
+                actions.append("preview")
+                if is_pub:
+                    actions.extend(["approve", "reject"])
+                if cr.submitted_by_id == user.id or cr.created_by_id == user.id or is_pub:
+                    actions.append("withdraw")
+            diff_labels = "、".join(d["label"] for d in diffs[:4]) + ("等" if len(diffs) > 4 else "")
+            rows.append({
+                "id": cr.id,
+                "type": "LEGAL_ENTITY_CHANGE",
+                "type_label": "公司正式配置变更",
+                "name": f"{cr.legal_entity.short_name} · 正式模板与主体配置",
+                "legal_entity": cr.legal_entity_id,
+                "legal_entity_name": cr.legal_entity.short_name,
+                "submitter": cr.submitted_by.name if cr.submitted_by else (cr.created_by.name if cr.created_by else ""),
+                "submitted_at": cr.submitted_at or cr.created_at,
+                "status": cr.status,
+                "status_label": cr.get_status_display(),
+                "base_version": None,
+                "candidate_version": cr.version,
+                "summary": cr.change_note or (f"变更字段：{diff_labels}" if diff_labels else "配置核对与签收"),
+                "review_note": cr.review_note,
+                "reviewed_by": cr.reviewed_by.name if cr.reviewed_by else "",
+                "reviewed_at": cr.reviewed_at,
+                "preview_valid_for_me": bool(cr.preview_pdf_sha256 and cr.preview_payload_sha256 == cr.payload_sha256 and cr.previewed_by_id == user.id),
+                "available_actions": actions,
+            })
+
+        rows.sort(key=lambda x: x["submitted_at"] or timezone.now(), reverse=True)
+        return Response(rows)

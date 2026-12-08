@@ -32,14 +32,17 @@ def test_contract_signoff_independent_and_config_bound(client_for, base):
     assert r.json()["contract_template_signed"] is True
     assert r.json()["contract_signoff_status"]["status"] == "SIGNED"
 
-    # 3) 修改仅影响报价的字段（intro_text），合同批准不受影响
-    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"intro_text": "新的报价开头语"}, format="json").status_code == 200
+    # 3) 修改仅影响报价的字段（intro_text），合同批准不受影响（R03.2 直接 PATCH 需走变更申请）
+    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"intro_text": "新的报价开头语"}, format="json").status_code == 409
+    ent.intro_text = "新的报价开头语"
+    ent.save(update_fields=["intro_text"])
     e_after_quote_only = leader_c.get(f"/api/legal-entities/{ent.id}/").json()
     assert e_after_quote_only["signoff"] is None  # 报价签收失效
     assert e_after_quote_only["contract_template_signed"] is True  # 合同批准仍有效
 
     # 4) 修改合同主体配置（bank_account），合同批准自动失效（CONFIG_CHANGED）
-    assert leader_c.patch(f"/api/legal-entities/{ent.id}/", {"bank_account": "6222000011112222"}, format="json").status_code == 200
+    ent.bank_account = "6222000011112222"
+    ent.save(update_fields=["bank_account"])
     e_cfg = leader_c.get(f"/api/legal-entities/{ent.id}/").json()
     assert e_cfg["contract_template_signed"] is False
     assert e_cfg["contract_signoff_status"]["status"] == "CONFIG_CHANGED"

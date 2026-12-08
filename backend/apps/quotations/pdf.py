@@ -43,6 +43,7 @@ from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fo
 TEMPLATE_VERSION = "2026.12-r6"  # R03-03：三家公司字体层级与视觉区分优化（旧 r5 快照/PDF 保持原存档字节；新版本需三公司重新签收）
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
+CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
 
 INK = colors.HexColor("#1b1f24")
 GREY = colors.HexColor("#5b6470")
@@ -51,6 +52,13 @@ BLUE_A = colors.HexColor("#2f6db5")      # 样张 A：公司名蓝色
 BAND_A = colors.HexColor("#dfe9f5")      # 样张 A：明细隔行底色
 BLUE_B = colors.HexColor("#3f6fd8")      # 样张 B：公司名/网址蓝色
 BLUE_C = colors.HexColor("#1e6fd0")      # 样张 C：抬头分隔线
+
+THEME_PALETTES = {
+    "blue": {"a": BLUE_A, "band_a": BAND_A, "head_a": colors.HexColor("#e8f1fb"), "b": BLUE_B, "c": BLUE_C},
+    "navy": {"a": colors.HexColor("#1b365d"), "band_a": colors.HexColor("#dde4ee"), "head_a": colors.HexColor("#e6ecf4"), "b": colors.HexColor("#1b365d"), "c": colors.HexColor("#1b365d")},
+    "teal": {"a": colors.HexColor("#0f6e6e"), "band_a": colors.HexColor("#d9efef"), "head_a": colors.HexColor("#e4f5f5"), "b": colors.HexColor("#0f6e6e"), "c": colors.HexColor("#0f6e6e")},
+    "slate": {"a": colors.HexColor("#334155"), "band_a": colors.HexColor("#e2e8f0"), "head_a": colors.HexColor("#edf2f7"), "b": colors.HexColor("#334155"), "c": colors.HexColor("#334155")},
+}
 
 
 def money_fmt(v, places=2):
@@ -161,21 +169,30 @@ class _Ctx:
         self.F, self.FB = f["font"], f["bold"]
         self.trial = bool(snap.get("trial"))
         self.watermark = snap.get("watermark") or ("TRIAL" if self.trial else None)
-        s = lambda name, **kw: ParagraphStyle(name, **{"fontName": self.F, "fontSize": 8.6, "leading": 11.6, "textColor": INK, **kw})
+        lc = snap.get("layout_config") or (self.ent.get("layout_config") if isinstance(self.ent, dict) else None) or {}
+        theme_key = lc.get("theme") if lc.get("theme") in THEME_PALETTES else "blue"
+        self.palette = THEME_PALETTES[theme_key]
+        self.compact = lc.get("density") == "compact"
+        self.title_align = TA_LEFT if lc.get("title_align") == "left" else TA_CENTER
+        self.show_logo = lc.get("show_logo", True) is not False
+        lead_delta = -1.2 if self.compact else 0.0
+        s = lambda name, **kw: ParagraphStyle(name, **{"fontName": self.F, "fontSize": 8.6, "leading": 11.6 + lead_delta, "textColor": INK, **kw})
         self.base = s("base")
-        self.small = s("small", fontSize=7.8, leading=10.4, textColor=GREY)
-        self.cell = s("cell", fontSize=8.4, leading=11)
-        self.cell_c = s("cellc", fontSize=8.4, leading=11, alignment=TA_CENTER)
-        self.cell_r = s("cellr", fontSize=8.4, leading=11, alignment=TA_RIGHT)
-        self.head = s("head", fontSize=8.2, leading=10.4, alignment=TA_CENTER, fontName=self.FB)
-        self.bold_r = s("boldr", fontSize=9, leading=12, alignment=TA_RIGHT, fontName=self.FB)
-        self.bold = s("bold", fontSize=9, leading=12, fontName=self.FB)
+        self.small = s("small", fontSize=7.8, leading=10.4 + lead_delta, textColor=GREY)
+        self.cell = s("cell", fontSize=8.4, leading=11 + lead_delta)
+        self.cell_c = s("cellc", fontSize=8.4, leading=11 + lead_delta, alignment=TA_CENTER)
+        self.cell_r = s("cellr", fontSize=8.4, leading=11 + lead_delta, alignment=TA_RIGHT)
+        self.head = s("head", fontSize=8.2, leading=10.4 + lead_delta, alignment=TA_CENTER, fontName=self.FB)
+        self.bold_r = s("boldr", fontSize=9, leading=12 + lead_delta, alignment=TA_RIGHT, fontName=self.FB)
+        self.bold = s("bold", fontSize=9, leading=12 + lead_delta, fontName=self.FB)
 
     def p(self, text, style=None, bold=False):
         style = style or self.base
         return Paragraph(mx(text, bold=bold or style.fontName == self.FB), style)
 
     def logo(self, max_w, max_h):
+        if not self.show_logo:
+            return None
         key, sha = self.ent.get("logo_key"), self.ent.get("logo_sha256")
         if not key:
             return None
@@ -192,10 +209,10 @@ class _Ctx:
 
 def _title(ctx, zh, en=None, size=17):
     t = ("【试用】" if ctx.trial else "") + zh
-    st = ParagraphStyle("t", fontName=ctx.FB, fontSize=size, leading=size + 4, alignment=TA_CENTER, textColor=INK)
+    st = ParagraphStyle("t", fontName=ctx.FB, fontSize=size, leading=size + 4, alignment=ctx.title_align, textColor=INK)
     out = [Paragraph(mx(t, bold=True), st)]
     if en:
-        out.append(Paragraph(mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=size - 4, leading=size, alignment=TA_CENTER, textColor=INK)))
+        out.append(Paragraph(mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=size - 4, leading=size, alignment=ctx.title_align, textColor=INK)))
     return out
 
 
@@ -243,7 +260,7 @@ def _sender(snap):
 def _build_a(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
-    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=15.5, leading=20, textColor=BLUE_A)
+    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=15.5, leading=20, textColor=ctx.palette["a"])
     logo = ctx.logo(40 * mm, 16 * mm)
     head = Table([[Paragraph(mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
     head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
@@ -263,9 +280,9 @@ def _build_a(ctx, W):
     ]
     data = [[ctx.p(a, lab), ctx.p(b, ctx.cell), ctx.p(c, lab), ctx.p(d, ctx.cell)] for a, b, c, d in rows]
     it = Table(data, colWidths=[W * 0.24, W * 0.26, W * 0.30, W * 0.20])
-    it.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 0.8, BLUE_A), ("LINEBELOW", (0, -1), (-1, -1), 0.8, BLUE_A),
+    it.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 0.8, ctx.palette["a"]), ("LINEBELOW", (0, -1), (-1, -1), 0.8, ctx.palette["a"]),
                             ("LINEBELOW", (0, 0), (-1, -2), 0.25, colors.HexColor("#d5dbe2")),
-                            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2), ("LEFTPADDING", (0, 0), (-1, -1), 1)]))
+                            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 1.4 if ctx.compact else 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.4 if ctx.compact else 2.2), ("LEFTPADDING", (0, 0), (-1, -1), 1)]))
     story += [it, Spacer(1, 2 * mm)] + _reference_line(ctx, include_copper=False) + [Spacer(1, 2 * mm)]
     gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     hdr = ["项号\nItem", "产品名称\nProduct", "规格型号\nSpecification  Model", "描述说明\nDescription", "数量\nQty.", "单位\nUnit",
@@ -284,10 +301,11 @@ def _build_a(ctx, W):
                      _fit_para(ctx, money_fmt(ln["unit_price"]), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
                      _fit_para(ctx, money_fmt(ln["amount"]), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8f1fb")), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.8), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+    pad_a = 1.6 if ctx.compact else 2.8
+    st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_a), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_a),
           ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
     for r in range(1, len(rows), 2):
-        st.append(("BACKGROUND", (0, r), (-1, r), BAND_A))
+        st.append(("BACKGROUND", (0, r), (-1, r), ctx.palette["band_a"]))
     lt.setStyle(TableStyle(st))
     story.append(lt)
     story += _totals_block(ctx, W, label_total="总价：", show_upper=snap.get("show_upper_amount"))
@@ -310,8 +328,8 @@ def _build_b(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
     logo = ctx.logo(42 * mm, 17 * mm)
-    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=14.5, leading=18.5, textColor=BLUE_B, alignment=TA_RIGHT)
-    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=9.0, leading=11.5, textColor=BLUE_B, alignment=TA_RIGHT)
+    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=14.5, leading=18.5, textColor=ctx.palette["b"], alignment=TA_RIGHT)
+    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=9.0, leading=11.5, textColor=ctx.palette["b"], alignment=TA_RIGHT)
     right = [Paragraph(mx(ent["name"], bold=True), nm)]
     if ent.get("name_en"):
         right.append(Paragraph(mx(ent["name_en"], bold=True), en))
@@ -323,7 +341,7 @@ def _build_b(ctx, W):
     rc = _contact(snap)
     sname, sphone, smobile, semail = _sender(snap)
     lab = ParagraphStyle("lb", parent=ctx.cell, textColor=INK)
-    link = ParagraphStyle("lk", parent=ctx.cell, textColor=BLUE_B)
+    link = ParagraphStyle("lk", parent=ctx.cell, textColor=ctx.palette["b"])
     left = [("To:", snap["recipient"]["name"]), ("Sub:", snap["project"]["name"]), ("Email:", rc.get("email") or ""), ("Attn:", " ".join(x for x in [rc.get("name"), rc.get("position")] if x)), ("Tel:", rc.get("mobile") or rc.get("phone") or "")]
     rightc = [("Add:", ent.get("address") or ""), ("Web.:", ent.get("website") or ""), ("Email:", ent.get("email") or semail), ("From:", sname), ("Tel.:", smobile or sphone or ent.get("phone") or ""), ("Date:", snap["quote_date"])]
     n = max(len(left), len(rightc))
@@ -362,8 +380,9 @@ def _build_b(ctx, W):
             continue
         final.append(row)
     lt = Table(final, colWidths=cols, repeatRows=1)
+    pad_b = 1.4 if ctx.compact else 2.4
     st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f3f5f7")), ("LINEABOVE", (0, 0), (-1, 0), 0.9, INK), ("LINEBELOW", (0, 0), (-1, 0), 0.9, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-          ("TOPPADDING", (0, 0), (-1, -1), 2.4), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.4), ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
+          ("TOPPADDING", (0, 0), (-1, -1), pad_b), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_b), ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
     for s_ in seps:
         st.append(("LINEBELOW", (0, s_), (-1, s_), 0.5, INK))
     lt.setStyle(TableStyle(st))
@@ -396,7 +415,7 @@ def _build_c(ctx, W):
     if ent.get("fax"):
         right.append(Paragraph(mx("Fax: " + ent["fax"]), sm))
     head = Table([[left, right]], colWidths=[W * 0.6, W * 0.4])
-    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 1.8, BLUE_C), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 1.8, ctx.palette["c"]), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
     story += [head, Spacer(1, 2 * mm)] + _title(ctx, ent.get("quote_title") or "报 价 单", size=16) + [Spacer(1, 2 * mm)]
     rc = _contact(snap)
     sname, sphone, smobile, semail = _sender(snap)
@@ -436,7 +455,8 @@ def _build_c(ctx, W):
             start = r
         prev = ln["name"]
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef3f8")), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]
+    pad_c = 2.6 if ctx.compact else 5
+    st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_c), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_c)]
     merged = {}
     for a, b in spans:
         merged[a] = max(merged.get(a, a), b)
@@ -521,9 +541,15 @@ BUILDERS = {"A": _build_a, "B": _build_b, "C": _build_c}
 
 
 def _mark_canvas(base_cls, font, kind):
-    mark = TRIAL_MARK if kind == "TRIAL" else DRAFT_MARK
-    top = ("【试用报价】模板未经负责人签收，仅供内部试用与样张比对，不得作为正式报价发送。" if kind == "TRIAL"
-           else "【草稿预览】尚未生成冻结版本，内容可能变化，不得发送给客户。")
+    if kind == "TRIAL":
+        mark = TRIAL_MARK
+        top = "【试用报价】模板未经负责人签收，仅供内部试用与样张比对，不得作为正式报价发送。"
+    elif kind == "CHANGE_PREVIEW":
+        mark = CHANGE_PREVIEW_MARK
+        top = "【模板变更审批预览】候选配置样张预览，未生效，不得作为正式报价发送。"
+    else:
+        mark = DRAFT_MARK
+        top = "【草稿预览】尚未生成冻结版本，内容可能变化，不得发送给客户。"
 
     class MarkCanvas(base_cls):
         def _draw_footer(self, total):
