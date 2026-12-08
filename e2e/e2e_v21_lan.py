@@ -549,7 +549,11 @@ with sync_playwright() as pw:
     p_dual.wait_for_selector("text=E2E团队标准润滑模板", timeout=15000)
     s_ap_p, ap_p = api(p_dual, "POST", f"/quote-presets/{pr_d['id']}/versions/1/approve/", {"review_note": "E2E 负责人核对团队模板无误批准发布"})
     check("R03.2 负责人审批发布团队模板", s_ap_p == 200 and ap_p.get("published_version") == 1 and ap_p.get("usable") is True, (s_ap_p, ap_p))
-    r_prev = p_dual.request.post(f"{BASE}/api/legal-entity-change-requests/{cr_d['id']}/preview/", headers={"X-CSRFToken": p_dual.evaluate("() => (document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||''")}, data=json.dumps({}))
+    r_prev = p_dual.request.post(
+        f"{BASE}/api/legal-entity-change-requests/{cr_d['id']}/preview/",
+        headers={"Content-Type": "application/json", "X-CSRFToken": p_dual.evaluate("() => (document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||''")},
+        data=json.dumps({}),
+    )
     check("R03.2 负责人预览候选变更 PDF 成功", r_prev.status == 200 and r_prev.body().startswith(b"%PDF"), r_prev.status)
     s_ap_c, ap_c = api(p_dual, "POST", f"/legal-entity-change-requests/{cr_d['id']}/approve/", {"review_note": "E2E 负责人预览候选PDF后批准生效并自动签收"})
     check("R03.2 负责人批准公司配置变更并自动形成有效签收", s_ap_c == 200 and ap_c.get("status") == "APPROVED" and ap_c.get("approved_quote_signoff") is not None, (s_ap_c, ap_c))

@@ -155,7 +155,7 @@ def create_change_request(entity_id: int, user, initial_updates: dict = None, ch
 
 @transaction.atomic
 def update_change_request(cr_id: int, updates: dict, user, change_note=None) -> LegalEntityChangeRequest:
-    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
     if cr.status != LegalEntityChangeRequest.DRAFT:
         raise BusinessError("仅草稿状态的变更申请允许修改；提交后内容已冻结。", code="not_draft", http_status=409)
     if cr.created_by_id != user.id and not can(user, "template.publish"):
@@ -184,7 +184,7 @@ def update_change_request(cr_id: int, updates: dict, user, change_note=None) -> 
 @transaction.atomic
 def upload_change_request_logo(cr_id: int, file_obj, user) -> LegalEntityChangeRequest:
     """上传候选 Logo 到变更申请（Pillow 校验 + PNG 重编码存私有存储，绝不覆盖正式 Logo）。"""
-    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
     if cr.status != LegalEntityChangeRequest.DRAFT:
         raise BusinessError("仅草稿状态的变更申请可上传候选 Logo。", code="not_draft", http_status=409)
     if cr.created_by_id != user.id and not can(user, "template.publish"):
@@ -227,7 +227,7 @@ def upload_change_request_logo(cr_id: int, file_obj, user) -> LegalEntityChangeR
 def submit_change_request(cr_id: int, user, change_note: str = "") -> LegalEntityChangeRequest:
     if not can(user, "template.propose"):
         raise PermissionDenied("无权提交公司配置变更申请")
-    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
     entity = LegalEntity.objects.select_for_update().get(pk=cr.legal_entity_id)
     if cr.status != LegalEntityChangeRequest.DRAFT:
         raise BusinessError("仅草稿状态的变更申请可以提交审核。", code="invalid_status", http_status=409)
@@ -339,7 +339,7 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
     if not (can(user, "template.propose") or can(user, "template.publish") or can(user, "legal_entity.write")):
         raise PermissionDenied("无权预览公司模板变更候选 PDF")
 
-    cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
     entity = cr.legal_entity
     src_rev = None
     if source_revision_id is not None:
@@ -404,7 +404,7 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
 
     stale_hit = False
     with transaction.atomic():
-        cr = LegalEntityChangeRequest.objects.select_for_update().select_related("legal_entity").get(pk=cr_id)
+        cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
         entity = LegalEntity.objects.select_for_update().get(pk=cr.legal_entity_id)
         if cr.status != LegalEntityChangeRequest.PENDING:
             raise BusinessError("仅待审核状态的变更申请可以批准。", code="invalid_status", http_status=409)

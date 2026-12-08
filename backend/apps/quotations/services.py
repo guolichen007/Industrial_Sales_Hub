@@ -723,7 +723,7 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
 
     from apps.common.retry import create_with_code
 
-    preset = QuotePreset.objects.select_for_update().select_related("published_version").get(pk=preset_id)
+    preset = QuotePreset.objects.select_for_update(of=("self",)).select_related("published_version").get(pk=preset_id)
     if not preset.active:
         raise BusinessError("该报价模板已停用，不能使用。", code="preset_inactive", http_status=400)
     if preset.scope == QuotePreset.PERSONAL:

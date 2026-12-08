@@ -35,8 +35,9 @@ LATEST_TARGETS = [
     ("accounts", "0002_r031_user_additional_roles"),
     ("contracts", "0006_r03_order_fields_and_line_prices"),
     ("files", "0003_r03_attachment_quote_revision_purpose"),
+    ("organizations", "0007_r032_template_workflow"),
     ("performances", "0006_r03_performance_legal_entity"),
-    ("quotations", "0008_r03_presets_and_line_fields"),
+    ("quotations", "0009_r032_template_workflow"),
 ]
 
 
