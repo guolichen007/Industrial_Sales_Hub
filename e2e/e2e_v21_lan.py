@@ -523,6 +523,7 @@ with sync_playwright() as pw:
     check("R03.1 双角色项目列表不为空（不再被 ADMIN 主角色拦截）", s_dp == 200 and len(dp_list) >= 1, (s_dp, len(dp_list or [])))
     p_dual.goto(BASE + "/settings")
     p_dual.wait_for_selector("text=账号与角色", timeout=15000)
+    p_dual.wait_for_selector("text=报价模板验收", timeout=15000)
     check("R03.1 双角色可同时访问技术设置（账号与角色）与模板签收", "账号与角色" in p_dual.inner_text("body") and "报价模板验收" in p_dual.inner_text("body") and "合同模板验收" in p_dual.inner_text("body"))
     s_cs, cs_d = api(p_dual, "POST", f"/legal-entities/{ents[0]['id']}/signoff-contract/", {"note": "E2E：双角色负责人核对合同主体与条款后批准"})
     check("R03.1 双角色批准合同模板后接口立即返回已签收", s_cs == 201 and cs_d.get("contract_template_signed") is True and cs_d.get("contract_signoff_status", {}).get("status") == "SIGNED", (s_cs, cs_d))
