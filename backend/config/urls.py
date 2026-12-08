@@ -32,6 +32,7 @@ router.register("business-options", org.BusinessOptionViewSet, basename="busines
 # 历史 Inquiry 表/迁移保留只读兼容，不执行 DROP 或历史迁移改写。
 router.register("quotations", quo.QuoteViewSet, basename="quotation")
 router.register("quote-revisions", quo.RevisionViewSet, basename="quote-revision")
+router.register("quote-presets", quo.QuotePresetViewSet, basename="quote-preset")
 router.register("order-confirmations", OrderViewSet, basename="order")
 # R02-09：合同文档/版本/明细行（模板签收经 legal-entities/{id}/signoff-contract/）
 router.register("contract-documents", ContractDocumentViewSet, basename="contract-document")

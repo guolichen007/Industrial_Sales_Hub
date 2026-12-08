@@ -40,7 +40,7 @@ from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
 from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts
 
-TEMPLATE_VERSION = "2026.12-r5"  # R02-03：最终含税口径（旧 2026.11-r4 快照原样读取；换版后需重新签收）
+TEMPLATE_VERSION = "2026.12-r6"  # R03-03：三家公司字体层级与视觉区分优化（旧 r5 快照/PDF 保持原存档字节；新版本需三公司重新签收）
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 
@@ -239,15 +239,15 @@ def _sender(snap):
     return s.get("name") or snap.get("prepared_by") or "", s.get("phone") or "", s.get("mobile") or "", s.get("email") or ""
 
 
-# ============================================================ 模板 A
+# ============================================================ 模板 A（双语技术规格表风格）
 def _build_a(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
-    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=15, leading=19, textColor=BLUE_A)
+    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=15.5, leading=20, textColor=BLUE_A)
     logo = ctx.logo(40 * mm, 16 * mm)
     head = Table([[Paragraph(mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
     head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
-    story += [head, Spacer(1, 5 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", "QUOTATION") + [Spacer(1, 3 * mm)]
+    story += [head, Spacer(1, 5 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", "QUOTATION", size=18) + [Spacer(1, 3 * mm)]
     ref = snap.get("reference") or {}
     rc = _contact(snap)
     sname, sphone, smobile, _semail = _sender(snap)
@@ -284,7 +284,7 @@ def _build_a(ctx, W):
                      _fit_para(ctx, money_fmt(ln["unit_price"]), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
                      _fit_para(ctx, money_fmt(ln["amount"]), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    st = [("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+    st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8f1fb")), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 2.8), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
           ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
     for r in range(1, len(rows), 2):
         st.append(("BACKGROUND", (0, r), (-1, r), BAND_A))
@@ -305,13 +305,13 @@ def _build_a(ctx, W):
     return story
 
 
-# ============================================================ 模板 B
+# ============================================================ 模板 B（经典商务函风格）
 def _build_b(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
     logo = ctx.logo(42 * mm, 17 * mm)
-    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=14, leading=18, textColor=BLUE_B, alignment=TA_RIGHT)
-    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=8.6, leading=11, textColor=BLUE_B, alignment=TA_RIGHT)
+    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=14.5, leading=18.5, textColor=BLUE_B, alignment=TA_RIGHT)
+    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=9.0, leading=11.5, textColor=BLUE_B, alignment=TA_RIGHT)
     right = [Paragraph(mx(ent["name"], bold=True), nm)]
     if ent.get("name_en"):
         right.append(Paragraph(mx(ent["name_en"], bold=True), en))
@@ -341,7 +341,7 @@ def _build_b(ctx, W):
     _unit_strs = [plain(ln["unit_price"]) for ln in snap["lines"]]
     _amt_strs = [plain(ln["amount"]) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 2, 4, {5: _unit_strs, 6: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
-    rows = [[ctx.p(h, ParagraphStyle("hb", parent=ctx.cell_c)) for h in hdr]]
+    rows = [[ctx.p(h, ParagraphStyle("hb", parent=ctx.head, fontSize=8.4)) for h in hdr]]
     sub_rows = []
     for i, ln in enumerate(snap["lines"], 1):
         rows.append([ctx.p(i, ctx.cell_c), ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell), ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
@@ -362,8 +362,8 @@ def _build_b(ctx, W):
             continue
         final.append(row)
     lt = Table(final, colWidths=cols, repeatRows=1)
-    st = [("LINEABOVE", (0, 0), (-1, 0), 0.8, INK), ("LINEBELOW", (0, 0), (-1, 0), 0.8, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-          ("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
+    st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f3f5f7")), ("LINEABOVE", (0, 0), (-1, 0), 0.9, INK), ("LINEBELOW", (0, 0), (-1, 0), 0.9, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+          ("TOPPADDING", (0, 0), (-1, -1), 2.4), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.4), ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]
     for s_ in seps:
         st.append(("LINEBELOW", (0, s_), (-1, s_), 0.5, INK))
     lt.setStyle(TableStyle(st))
@@ -374,7 +374,7 @@ def _build_b(ctx, W):
     return story
 
 
-# ============================================================ 模板 C
+# ============================================================ 模板 C（工程系统总成风格）
 def _build_c(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
@@ -382,22 +382,22 @@ def _build_c(ctx, W):
     if logo:
         logo.hAlign = "LEFT"
         story.append(logo)
-    sm = ParagraphStyle("cs", parent=ctx.small, textColor=INK, fontSize=7.8, leading=10.2)
-    left = [Paragraph(mx(ent.get("name_en") or ""), ParagraphStyle("cen", parent=sm, fontSize=8.4))]
+    sm = ParagraphStyle("cs", parent=ctx.small, textColor=INK, fontSize=8.0, leading=10.6)
+    left = [Paragraph(mx(ent.get("name_en") or "", bold=True), ParagraphStyle("cen", parent=sm, fontName=ctx.FB, fontSize=8.8))]
     left += [Paragraph(mx(x), sm) for x in (ent.get("address_en") or "").splitlines() if x.strip()]
     if ent.get("website"):
         left.append(Paragraph(mx("Website: " + ent["website"]), sm))
     if ent.get("email"):
         left.append(Paragraph(mx("E-mail: " + ent["email"]), sm))
-    right = [Paragraph(mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=8.6))]
+    right = [Paragraph(mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=9.2))]
     right += [Paragraph(mx(x), sm) for x in (ent.get("address") or "").splitlines() if x.strip()]
     if ent.get("phone"):
         right.append(Paragraph(mx("Tel.: " + ent["phone"]), sm))
     if ent.get("fax"):
         right.append(Paragraph(mx("Fax: " + ent["fax"]), sm))
     head = Table([[left, right]], colWidths=[W * 0.6, W * 0.4])
-    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 1.6, BLUE_C), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
-    story += [head, Spacer(1, 2 * mm)] + _title(ctx, ent.get("quote_title") or "报 价 单", size=15) + [Spacer(1, 2 * mm)]
+    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 1.8, BLUE_C), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+    story += [head, Spacer(1, 2 * mm)] + _title(ctx, ent.get("quote_title") or "报 价 单", size=16) + [Spacer(1, 2 * mm)]
     rc = _contact(snap)
     sname, sphone, smobile, semail = _sender(snap)
     lab = ParagraphStyle("lc", parent=ctx.cell)
@@ -436,7 +436,7 @@ def _build_c(ctx, W):
             start = r
         prev = ln["name"]
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    st = [("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]
+    st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef3f8")), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]
     merged = {}
     for a, b in spans:
         merged[a] = max(merged.get(a, a), b)

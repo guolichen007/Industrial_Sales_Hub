@@ -28,6 +28,13 @@ class OrderConfirmation(models.Model):
     idempotency_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
     signed_on = models.DateField("签订日期", null=True, blank=True)
     contract_amount = models.DecimalField("合同金额(含税)", max_digits=16, decimal_places=2, null=True, blank=True)
+    # R03-04：合同一览表增量字段（付款方式/交货期/实际发货日期/备货单号/差额说明/草稿乐观锁）
+    payment_terms = models.TextField("付款方式", blank=True)
+    delivery_terms = models.CharField("交货期", max_length=200, blank=True)
+    shipped_on = models.DateField("实际发货日期", null=True, blank=True)
+    stock_prep_ref = models.CharField("备货单号", max_length=80, blank=True)
+    amount_diff_reason = models.CharField("明细与合同额差异原因", max_length=300, blank=True)
+    lock_version = models.PositiveIntegerField(default=0)
     product_summary = models.CharField("供货产品", max_length=200, blank=True)
     reason = models.TextField("确认说明/理由", blank=True)  # R02-05：无号单据必填依据说明（纸质合同/邮件订单/负责人确认）
     status = models.CharField(max_length=10, choices=STATUS, default="DRAFT")
@@ -37,6 +44,7 @@ class OrderConfirmation(models.Model):
     contract_revision = models.ForeignKey("contracts.ContractRevision", null=True, blank=True, on_delete=models.SET_NULL, related_name="order_confirmations")
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
     confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     confirmed_at = models.DateTimeField(null=True, blank=True)
     revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
@@ -80,6 +88,12 @@ class OrderSupplyLine(models.Model):
     spec = models.CharField("规格/说明", max_length=200, blank=True)
     qty = models.DecimalField("数量", max_digits=14, decimal_places=3)
     unit = models.CharField("单位", max_length=10, default="台")
+    # R03-04：供货行价格快照（最终含税单价；历史记录保持 NULL，不填 0）
+    unit_price = models.DecimalField("含税单价", max_digits=14, decimal_places=2, null=True, blank=True)
+    tax_rate = models.DecimalField("税率", max_digits=5, decimal_places=4, null=True, blank=True)
+    line_net = models.DecimalField("未税金额", max_digits=16, decimal_places=2, null=True, blank=True)
+    line_tax = models.DecimalField("税额", max_digits=16, decimal_places=2, null=True, blank=True)
+    line_gross = models.DecimalField("含税金额", max_digits=16, decimal_places=2, null=True, blank=True)
 
     class Meta:
         ordering = ["sort", "id"]

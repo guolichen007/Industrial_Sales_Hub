@@ -49,9 +49,15 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
   return (
     <div className="linebox">
       <div className="sectionhead" style={{ paddingBottom: 4 }}>
-        <div><b>{line.name}</b> <span className="sub">{line.model}{line.brand && ` · ${line.brand}`}</span></div>
+        <div>
+          <b>{line.name}</b> <span className="sub">{line.model}{line.brand && ` · ${line.brand}`}{line.supply_type && ` · ${line.supply_type}`}</span>
+          {line.price_confirmed === false && <span className="chip amber" style={{ marginLeft: 6 }}>单价待确认</span>}
+        </div>
         <div className="rowactions">
           <span className="num" style={{ fontWeight: 700 }}>{money(line.line_gross)}</span>
+          {editable && line.price_confirmed === false && (
+            <button className="btn mini soft" onClick={() => save({ unit_price: v.unit_price || "0", price_confirmed: true })} title="明确确认当前单价（含零价）">确认当前单价</button>
+          )}
           {!line.product && can("product.write") && <button className="btn mini" onClick={() => onSaveProduct(line)} title="把这条手工新增的产品存入产品库，不影响本报价">存入产品库</button>}
           {editable && <button className="btn mini" onClick={remove}>删除</button>}
         </div>
@@ -87,8 +93,8 @@ function ProductPicker({ onPick, onQuickCreate, onClose }: { onPick: (id: number
         endpoint="/products/options/"
         value=""
         onChange={(id) => id !== "" && onPick(Number(id))}
-        rowLabel={(p) => `${p.sku}${p.model && p.model !== p.sku ? ` / ${p.model}` : ""} · ${p.name}${p.brand ? `（${p.brand}）` : ""}${p.base_price != null && p.base_price !== "" ? ` · 参考价 ${money(p.base_price)}` : ""}`}
-        placeholder="搜索型号编码、型号、名称、品牌…"
+        rowLabel={(p) => `${p.model || p.sku} · ${p.name}${p.brand ? `（${p.brand}）` : ""}${p.supply_type_name ? ` · ${p.supply_type_name}` : ""}`}
+        placeholder="搜索型号、名称、品牌或历史编码…"
         onCreateLabel="+ 新增产品型号"
         onCreate={onQuickCreate}
       />
@@ -96,27 +102,29 @@ function ProductPicker({ onPick, onQuickCreate, onClose }: { onPick: (id: number
   );
 }
 
-/** 临时行/手工行表单：默认“同时存入产品库”（填写 SKU 与类别），取消勾选则只加入本报价（不入库）。 */
+/** 临时行/手工行表单：默认“同时存入产品库”（自动生成 SKU，只需类别与基础身份），取消勾选则只加入本报价（不入库）。 */
 function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }: { revId: number; lockVersion: number; onSavedProduct: (id: number) => void; onSaved: () => void; onClose: () => void }) {
   const { notify, fail } = useToast();
   const [busy, setBusy] = useState(false);
-  const [sync, setSync] = useState(true);
+  const [sync, setSync] = useState(false);
   const [rid] = useState(newRequestId);
   const [cats] = useLoad(() => get<any[]>("/product-categories/"), []);
-  const f = useForm({ name: "", model: "", qty: "1", unit: "项", unit_price: "0", remark: "", sku: "", category: "" });
+  const f = useForm({ name: "", model: "", qty: "1", unit: "项", unit_price: "", remark: "", category: "" });
   const save = async () => {
     if (busy) return;
     setBusy(true);
     try {
       if (sync) {
-        if (!f.v.sku.trim() || !f.v.category) {
-          fail(new Error("存入产品库需要填写 SKU 与类别（或取消勾选作为临时行）"));
+        if (!f.v.category) {
+          fail(new Error("存入产品库需要选择类别（或取消勾选作为临时行）"));
           return;
         }
-        const o = await post<any>("/quotations/quick-create-product/", { sku: f.v.sku, model: f.v.model, name: f.v.name, unit: f.v.unit, tax_rate: "0.13", base_price: f.v.unit_price, category: Number(f.v.category), request_id: rid });
+        const o = await post<any>("/quotations/quick-create-product/", { model: f.v.model || f.v.name, name: f.v.name, category: Number(f.v.category), request_id: rid });
         onSavedProduct(o.id);
       } else {
-        await post(`/quote-revisions/${revId}/lines/`, { name: f.v.name, model: f.v.model || "—", qty: f.v.qty, unit: f.v.unit, unit_price: f.v.unit_price, remark: f.v.remark, expected_version: lockVersion });
+        const body: any = { name: f.v.name, model: f.v.model || "—", qty: f.v.qty, unit: f.v.unit, remark: f.v.remark, expected_version: lockVersion };
+        if (f.v.unit_price !== "") body.unit_price = f.v.unit_price;
+        await post(`/quote-revisions/${revId}/lines/`, body);
         onSaved();
       }
       notify(sync ? "已存入产品库并加入报价" : "临时行已加入本报价（不入库）");
@@ -130,20 +138,52 @@ function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }
   return (
     <Modal title="添加报价行" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.name.trim()} onClick={save}>{busy ? "保存中…" : "加入报价"}</button></>}>
       <div className="fieldset">
-        <label className="chk formfield full"><input type="checkbox" checked={sync} onChange={(e) => setSync(e.target.checked)} />同时存入产品型号库（默认可复用；取消勾选 = 临时行，仅保存在本报价）</label>
+        <label className="chk formfield full"><input type="checkbox" checked={sync} onChange={(e) => setSync(e.target.checked)} />同时存入产品型号库（SKU 自动生成；取消勾选 = 临时行，仅保存在本报价）</label>
         <Field label="名称 *" full><input className="input" {...f.bind("name")} autoFocus /></Field>
         {sync && (
-          <>
-            <Field label="型号编码（SKU）*"><input className="input" {...f.bind("sku")} placeholder="全库唯一" /></Field>
-            <Field label="类别 *"><select className="select" {...f.bind("category")}><option value="">请选择</option>{(cats || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-          </>
+          <Field label="类别 *" full><select className="select" {...f.bind("category")}><option value="">请选择</option>{(cats || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         )}
         <Field label="型号"><input className="input" {...f.bind("model")} /></Field>
         <Field label="数量"><input className="input" {...f.bind("qty")} /></Field>
         <Field label="单位"><input className="input" {...f.bind("unit")} /></Field>
-        <Field label="含税单价（元）"><input className="input" {...f.bind("unit_price")} /></Field>
+        <Field label="含税单价（元）" hint="留空则标记为待确认单价"><input className="input" {...f.bind("unit_price")} /></Field>
         <Field label="行备注" full><input className="input" {...f.bind("remark")} /></Field>
       </div>
+    </Modal>
+  );
+}
+
+/** R03-02：另存为常用模板弹窗。 */
+function SavePresetModal({ rev, onClose }: { rev: any; onClose: () => void }) {
+  const { notify, fail } = useToast();
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"FULL" | "TERMS_ONLY">("FULL");
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    if (busy || !name.trim()) return;
+    setBusy(true);
+    try {
+      await post("/quote-presets/", { name: name.trim(), kind, source_quote_revision: rev.id });
+      notify("已另存为常用模板（不含客户、项目与发件人信息）");
+      onClose();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal title="另存为常用模板" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !name.trim()} onClick={save}>{busy ? "保存中…" : "保存模板"}</button></>}>
+      <div className="fieldset">
+        <Field label="模板名称 *" full><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="例如：港口门机电缆卷筒标准报价" autoFocus /></Field>
+        <Field label="保存范围" full>
+          <select className="select" value={kind} onChange={(e) => setKind(e.target.value as any)}>
+            <option value="FULL">完整报价模板（含产品明细、参数与商务条款）</option>
+            <option value="TERMS_ONLY">仅商务条款模板（不含产品行）</option>
+          </select>
+        </Field>
+      </div>
+      <div className="micro" style={{ marginTop: 8 }}>仅保存可复用字段，绝不保存客户、联系人、项目、报价编号、银行账号或发件人信息。</div>
     </Modal>
   );
 }
@@ -211,6 +251,7 @@ export default function QuoteEditor() {
   const [rev, setRev] = useState<any>(null);
   const [pickModal, setPickModal] = useState<null | "pick" | "quick-product" | "custom">(null);
   const [discountOpen, setDiscountOpen] = useState(false);
+  const [presetOpen, setPresetOpen] = useState(false);
   const [assignOpen, setAssignOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
@@ -233,15 +274,13 @@ export default function QuoteEditor() {
     }
   };
   const saveAsProduct = async (line: any) => {
-    const sku = prompt(`存入产品库：请输入唯一型号编码（建议与型号一致）`, line.model && line.model !== "—" ? line.model : "");
-    if (!sku) return;
     const cats = await get<any[]>("/product-categories/");
-    const name = prompt(`类别（可选：${cats.map((c) => c.name).join("、")}）`, cats[0]?.name || "");
+    const name = prompt(`存入产品库（SKU 自动生成）：请输入类别（可选：${cats.map((c) => c.name).join("、")}）`, cats[0]?.name || "");
     const cat = cats.find((c) => c.name === name);
     if (!cat) return fail(new Error("请输入已有的类别名称"));
     try {
-      await post(`/quote-revisions/${rev.id}/save-product/`, { line: line.id, sku, category: cat.id });
-      notify(`已存入产品库：${sku}（本报价不受影响）`);
+      const res = await post<any>(`/quote-revisions/${rev.id}/save-product/`, { line: line.id, category: cat.id });
+      notify(`已存入产品库：${res.sku}（本报价不受影响）`);
     } catch (e) {
       fail(e);
     }
@@ -270,12 +309,12 @@ export default function QuoteEditor() {
       setBusy(false);
     }
   };
-  const newVersion = async () => {
+  const newVersion = async (sourceRevisionId?: number) => {
     try {
-      const r = await post(`/quotations/${quote.id}/revisions/`);
+      const r = await post(`/quotations/${quote.id}/revisions/`, sourceRevisionId ? { source_revision_id: sourceRevisionId } : {});
       reloadQuote();
       setRevId(r.id);
-      notify(`已创建 V${r.version}（复制自上一版本，可编辑）`);
+      notify(`已创建 V${r.version}（${sourceRevisionId ? `复制自 V${rev.version}` : "复制自最新版本"}，可编辑）`);
     } catch (e) {
       fail(e);
     }
@@ -301,7 +340,13 @@ export default function QuoteEditor() {
         {quote.revisions.map((r: any) => (
           <button key={r.id} className={"btn mini " + (r.id === rev.id ? "dark" : "")} onClick={() => setRevId(r.id)}>V{r.version} {r.status === "GENERATED" ? (r.is_trial ? "试用🔒" : "🔒") : "草稿"}</button>
         ))}
-        {!quote.revisions.some((r: any) => r.status === "DRAFT") && quote.status !== "CANCELLED" && <button className="btn mini soft" onClick={newVersion}>+ 新版本</button>}
+        {!quote.revisions.some((r: any) => r.status === "DRAFT") && quote.status !== "CANCELLED" && (
+          <>
+            <button className="btn mini soft" onClick={() => newVersion()}>+ 新版本（复制最新）</button>
+            {!editable && <button className="btn mini" onClick={() => newVersion(rev.id)}>复制当前 V{rev.version} 为新版本</button>}
+          </>
+        )}
+        {!rev.is_trial && <button className="btn mini" onClick={() => setPresetOpen(true)}>另存为常用模板</button>}
         <Chip s={quote.status_label} />
         <span className="micro">{rev.pricing_policy === "GROSS_FINAL_V1" ? "单价口径：最终含税单价（折扣经“批量折扣”一次性并入，对外不显示优惠信息）" : `单价口径：${rev.price_basis === "GROSS" ? "含税单价" : "未税单价"}（历史版本）`}。报价状态仅记录商务事实，不等于业绩。</span>
       </div>
@@ -360,6 +405,7 @@ export default function QuoteEditor() {
             <div className="sectionhead"><h2>预览与生成</h2></div>
             <div className="actions">
               <button className="btn" disabled={!rev.lines.length} onClick={() => setPreviewUrl(`/api/quote-revisions/${rev.id}/preview/?t=${Date.now()}`)}>预览 PDF</button>
+              <a className="btn" href={`/api/quote-revisions/${rev.id}/xlsx/`}>下载 Excel</a>
               {editable && <button className="btn primary" disabled={busy || !rev.lines.length} onClick={() => generate(false)}>{busy ? "生成中…" : "生成正式 PDF 并冻结"}</button>}
               {editable && unsigned && <button className="btn" disabled={busy || !rev.lines.length} onClick={() => generate(true)}>生成试用 PDF（带水印）</button>}
               {!editable && <a className="btn primary" href={`/api/quote-revisions/${rev.id}/pdf/`}>下载 PDF</a>}
@@ -367,12 +413,25 @@ export default function QuoteEditor() {
             </div>
             {rev.last_error && <div className="err">上次生成失败：{rev.last_error}</div>}
             {unsigned && editable && <div className="err">该出具主体的报价模板尚未经部门负责人签收（系统设置 → 出具主体）。现在只能生成带水印的试用 PDF。</div>}
-            <div className="hint" style={{ marginTop: 10 }}>未经盖章的系统 PDF 仅供线下发送参考；审批与电子签章不在首期范围。</div>
+            <div className="hint" style={{ marginTop: 10 }}>未经盖章的系统 PDF 仅供线下发送参考；线下修改版 Excel 可在下方回传归档（不自动反向修改系统报价数据）。</div>
           </div>
-          <div className="card cardpad"><Attachments ownerType="quote" ownerId={quote.id} canUpload={quote.status !== "CANCELLED"} title="报价附件（技术方案等；仅商务与负责人可见，不并入报价 PDF）" /></div>
+          <div className="card cardpad">
+            <Attachments
+              ownerType="quote"
+              ownerId={quote.id}
+              purpose="QUOTE_XLSX_EDITED"
+              quoteRevisionId={rev.id}
+              accept=".xlsx"
+              uploadLabel="+ 回传修改版 Excel"
+              canUpload={quote.status !== "CANCELLED"}
+              title={`V${rev.version} 线下修改版 Excel 归档`}
+            />
+          </div>
+          <div className="card cardpad"><Attachments ownerType="quote" ownerId={quote.id} purpose="GENERAL" canUpload={quote.status !== "CANCELLED"} title="报价附件（技术方案等；仅商务与负责人可见，不并入报价 PDF）" /></div>
         </div>
       </div>
       {discountOpen && <DiscountModal rev={rev} onChanged={setRev} onClose={() => setDiscountOpen(false)} />}
+      {presetOpen && <SavePresetModal rev={rev} onClose={() => setPresetOpen(false)} />}
       {pickModal === "pick" && <ProductPicker onPick={addLine} onQuickCreate={() => setPickModal("quick-product")} onClose={() => setPickModal(null)} />}
       {pickModal === "quick-product" && <QuickProductForm onSaved={(o) => addLine(o.id)} onClose={() => setPickModal("pick")} />}
       {pickModal === "custom" && <CustomLineForm revId={rev.id} lockVersion={rev.lock_version} onSavedProduct={addLine} onSaved={() => get(`/quote-revisions/${rev.id}/`).then(setRev).catch(fail)} onClose={() => setPickModal(null)} />}

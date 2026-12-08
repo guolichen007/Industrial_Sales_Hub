@@ -139,7 +139,9 @@ def commit(kind, rows, user):
             continue
         v = r["values"]
         if kind == "products":
-            if Product.objects.filter(sku__iexact=v[0]).exists():
+            from apps.products.services import create_product
+
+            if v[0] and Product.objects.filter(sku__iexact=v[0]).exists():
                 skipped += 1
                 continue
             cat, _ = ProductCategory.objects.get_or_create(name=v[3])
@@ -150,8 +152,15 @@ def commit(kind, rows, user):
             for i, kv in enumerate(x for x in v[9].replace("；", ";").split(";") if x.strip()):
                 k, _, val = kv.partition("=")
                 params.append({"key": f"p{i + 1}", "label": k.strip()[:40], "value": val.strip()[:120], "unit": ""})
-            Product.objects.create(sku=v[0], model=v[1], name=v[2], category=cat, brand=v[4], unit=v[5] or "台", tax_rate=tax,
-                                   base_price=Decimal(v[7].replace(",", "")) if v[7] else Decimal("0"), technical_desc=v[8], params=params, created_by=user)
+            create_product(
+                {
+                    "sku": v[0], "model": v[1], "name": v[2], "category": cat, "brand": v[4],
+                    "unit": v[5] or "台", "tax_rate": tax,
+                    "base_price": Decimal(v[7].replace(",", "")) if v[7] else Decimal("0"),
+                    "technical_desc": v[8], "params": params,
+                },
+                user,
+            )
         elif kind == "accounts":
             from apps.organizations.models import normalize_name
 

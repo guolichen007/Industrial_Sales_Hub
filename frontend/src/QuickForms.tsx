@@ -76,22 +76,32 @@ export function QuickProjectForm({ onSaved, onClose }: { onSaved: (o: any) => vo
   );
 }
 
+const QUICK_PRODUCT_BRANDS = ["Field", "Bolenteck", "Kelad"];
+
 export function QuickProductForm({ onSaved, onClose }: { onSaved: (o: any) => void; onClose: () => void }) {
   const { busy, submit } = useQuickSubmit(onSaved, onClose);
   const [rid] = useState(newRequestId);
   const [cats] = useLoad<any[]>(() => get<any[]>("/product-categories/"), []);
-  const f = useForm({ sku: "", model: "", name: "", brand: "", unit: "台", tax_rate: "0.13", base_price: "", category: "" });
+  const [supplyTypes] = useLoad<any[]>(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
+  const f = useForm({ model: "", name: "", brand: "", category: "", supply_type: "" });
   return (
-    <Modal wide title="新增产品型号（存入型号库）" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.sku.trim() || !f.v.name.trim() || !f.v.category} onClick={() => submit("/quotations/quick-create-product/", { ...f.v, request_id: rid })}>{busy ? "保存中…" : "保存并加入报价"}</button></>}>
+    <Modal title="新增产品型号（存入型号库）" onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.model.trim() || !f.v.name.trim() || !f.v.category} onClick={() => submit("/quotations/quick-create-product/", { model: f.v.model, name: f.v.name, brand: f.v.brand, category: f.v.category, supply_type: f.v.supply_type || null, request_id: rid })}>{busy ? "保存中…" : "保存并加入报价"}</button></>}>
       <div className="fieldset">
-        <Field label="型号编码（SKU）*" err={f.errs.sku} hint="全库唯一"><input className="input" {...f.bind("sku")} autoFocus /></Field>
-        <Field label="型号" err={f.errs.model}><input className="input" {...f.bind("model")} /></Field>
+        <Field label="型号 *" err={f.errs.model}><input className="input" {...f.bind("model")} autoFocus /></Field>
         <Field label="名称 *" err={f.errs.name}><input className="input" {...f.bind("name")} /></Field>
-        <Field label="品牌"><input className="input" {...f.bind("brand")} /></Field>
+        <Field label="品牌" err={f.errs.brand}>
+          <select className="select" {...f.bind("brand")}>
+            <option value="">（未指定）</option>
+            {QUICK_PRODUCT_BRANDS.map((b) => <option key={b} value={b}>{b}</option>)}
+          </select>
+        </Field>
         <Field label="类别 *" err={f.errs.category}><select className="select" {...f.bind("category")}><option value="">请选择</option>{(cats || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-        <Field label="单位"><input className="input" {...f.bind("unit")} /></Field>
-        <Field label="税率" hint="0.13 = 13%"><input className="input" {...f.bind("tax_rate")} /></Field>
-        <Field label="参考价（元）" hint="新录入的含税参考价，仅作报价选型参考"><input className="input" {...f.bind("base_price")} /></Field>
+        <Field label="供货产品类型" full hint="加入报价后请在报价行录入最终含税单价与详细参数">
+          <select className="select" {...f.bind("supply_type")}>
+            <option value="">（未映射）</option>
+            {(supplyTypes || []).filter((o: any) => o.active).map((o: any) => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </select>
+        </Field>
       </div>
     </Modal>
   );

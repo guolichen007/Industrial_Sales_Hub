@@ -113,9 +113,11 @@ def test_R02_03_sender_default_override_and_v2_inherit(client_for, base):
     r3 = a.post(f"/api/quote-revisions/{r2.json()['id']}/render/")
     assert r3.status_code == 200, r3.json()
     from apps.quotations.models import QuoteRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
     snap = QuoteRevision.objects.get(pk=r2.json()["id"]).snapshot
     assert snap["sender"]["name"] == "本单发件人" and snap["schema"] == 4 and snap["pricing_policy"] == "GROSS_FINAL_V1"
-    assert snap["template_version"] == "2026.12-r5"
+    assert snap["template_version"] == TEMPLATE_VERSION
 
 
 def test_R02_03_entity_sequence_numbering(client_for, base):

@@ -50,13 +50,29 @@ class OrderSerializer(serializers.ModelSerializer):
     performance_id = serializers.SerializerMethodField()
     contract_code = serializers.CharField(source="contract_document.internal_code", read_only=True, default="")
     supply_lines = serializers.SerializerMethodField()
+    supply_lines_gross_total = serializers.SerializerMethodField()
+    amount_diff = serializers.SerializerMethodField()
+    finance_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = OrderConfirmation
-        fields = ["id", "project", "project_name", "quote", "quote_revision", "quote_code", "legal_entity", "legal_entity_name", "customer", "customer_name", "basis", "basis_label", "order_ref", "internal_code", "signed_on", "contract_amount", "product_summary", "reason", "status", "status_label", "contract_document", "contract_code", "supply_lines", "confirmed_by_name", "confirmed_at", "revoke_reason", "revoked_at", "created_at", "performance_id"]
-        read_only_fields = ["status", "internal_code", "confirmed_at", "revoke_reason", "revoked_at"]
+        fields = [
+            "id", "project", "project_name", "quote", "quote_revision", "quote_code",
+            "legal_entity", "legal_entity_name", "customer", "customer_name",
+            "basis", "basis_label", "order_ref", "internal_code", "signed_on",
+            "contract_amount", "payment_terms", "delivery_terms", "shipped_on", "stock_prep_ref",
+            "amount_diff_reason", "supply_lines_gross_total", "amount_diff", "finance_summary",
+            "product_summary", "reason", "status", "status_label", "lock_version",
+            "contract_document", "contract_code", "supply_lines",
+            "confirmed_by_name", "confirmed_at", "revoke_reason", "revoked_at",
+            "created_at", "updated_at", "performance_id",
+        ]
+        read_only_fields = ["status", "internal_code", "lock_version", "confirmed_at", "revoke_reason", "revoked_at", "updated_at"]
         extra_kwargs = {"legal_entity": {"required": False}}
         validators = []
+
+    def _include_prices(self):
+        return type(self) is OrderSerializer
 
     def get_quote_code(self, obj):
         if not obj.quote_id:
@@ -68,17 +84,77 @@ class OrderSerializer(serializers.ModelSerializer):
         return p.id if p else None
 
     def get_supply_lines(self, obj):
-        return [{"id": ln.id, "supply_type": ln.supply_type, "name": ln.name, "model": ln.model, "spec": ln.spec, "qty": str(ln.qty), "unit": ln.unit}
-                for ln in obj.supply_lines.all()]
+        show_price = self._include_prices()
+        out = []
+        for ln in obj.supply_lines.all():
+            row = {
+                "id": ln.id, "product": ln.product_id, "supply_option": ln.supply_option_id,
+                "supply_type": ln.supply_type, "name": ln.name, "model": ln.model,
+                "spec": ln.spec, "qty": str(ln.qty), "unit": ln.unit,
+            }
+            if show_price:
+                row.update({
+                    "unit_price": str(ln.unit_price) if ln.unit_price is not None else None,
+                    "tax_rate": str(ln.tax_rate) if ln.tax_rate is not None else None,
+                    "line_net": str(ln.line_net) if ln.line_net is not None else None,
+                    "line_tax": str(ln.line_tax) if ln.line_tax is not None else None,
+                    "line_gross": str(ln.line_gross) if ln.line_gross is not None else None,
+                })
+            out.append(row)
+        return out
+
+    def get_supply_lines_gross_total(self, obj):
+        from decimal import Decimal
+
+        lines = list(obj.supply_lines.all())
+        priced = [ln.line_gross for ln in lines if ln.line_gross is not None]
+        if not priced:
+            return None
+        return str(sum(priced, Decimal("0.00")))
+
+    def get_amount_diff(self, obj):
+        from decimal import Decimal
+
+        if obj.contract_amount is None:
+            return None
+        lines = list(obj.supply_lines.all())
+        priced = [ln.line_gross for ln in lines if ln.line_gross is not None]
+        if not priced or len(priced) != len(lines):
+            return None
+        diff = obj.contract_amount - sum(priced, Decimal("0.00"))
+        return str(diff) if diff != 0 else "0.00"
+
+    def get_finance_summary(self, obj):
+        req = self.context.get("request")
+        if not req or not can(req.user, "finance.read"):
+            return None
+        from .finance import _invoice_sums, _payment_sums
+        from apps.common.money import D
+
+        plus, minus = _payment_sums(obj)
+        received = plus - minus
+        inv_plus, inv_minus = _invoice_sums(obj)
+        invoiced = inv_plus - inv_minus
+        receivable = D(obj.contract_amount) if obj.contract_amount is not None else None
+        return {
+            "receivable": str(receivable) if receivable is not None else None,
+            "received": str(received),
+            "unreceived": str(receivable - received) if receivable is not None else None,
+            "over_received": bool(receivable is not None and received > receivable),
+            "invoiced": str(invoiced),
+            "uninvoiced": str(receivable - invoiced) if receivable is not None else None,
+            "over_invoiced": bool(receivable is not None and invoiced > receivable),
+        }
 
     def validate(self, data):
+        proj = data.get("project") or (self.instance.project if self.instance else None)
         q = data.get("quote")
         rev = data.get("quote_revision")
         if rev and not q:
             q = data["quote"] = rev.quote
         if q:
             # R02-02：报价可无项目。已关联项目的报价不得被跨项目套用；无项目报价发起订单时必须选择真实项目（order.project 必填）
-            if q.project_id is not None and q.project_id != data["project"].id:
+            if q.project_id is not None and proj and q.project_id != proj.id:
                 raise serializers.ValidationError({"quote": "报价不属于该项目"})
             if q.status == "CANCELLED":
                 raise serializers.ValidationError({"quote": "报价已取消"})
@@ -100,19 +176,22 @@ class OrderSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"customer": "客户必须与报价接收客户一致"})
             data["legal_entity"] = q.legal_entity
             data["customer"] = q.recipient
-        if not data.get("legal_entity"):
+        ent = data.get("legal_entity") or (self.instance.legal_entity if self.instance else None)
+        if not ent:
             raise serializers.ValidationError({"legal_entity": "请选择出具主体"})
         if data.get("contract_amount") is not None and data["contract_amount"] < 0:
             raise serializers.ValidationError({"contract_amount": "金额不能为负"})
         if data.get("contract_document"):
             doc = data["contract_document"]
-            if doc.project_id != data["project"].id:
+            cust = data.get("customer") or (self.instance.customer if self.instance else None)
+            if proj and doc.project_id != proj.id:
                 raise serializers.ValidationError({"contract_document": "合同文档不属于该项目"})
-            if doc.legal_entity_id != data["legal_entity"].id:
+            if doc.legal_entity_id != ent.id:
                 raise serializers.ValidationError({"contract_document": "合同文档出具主体不一致"})
-            if doc.customer_id != data["customer"].id:
+            if cust and doc.customer_id != cust.id:
                 raise serializers.ValidationError({"contract_document": "合同文档客户不一致"})
-        data["order_ref"] = (data.get("order_ref") or "").strip()
+        if "order_ref" in data or not self.instance:
+            data["order_ref"] = (data.get("order_ref") or "").strip()
         # R02-05：外部号可空；有外部号时同主体有效编号唯一（视图层 409），无号不生成虚假合同号
         return data
 
@@ -121,14 +200,14 @@ class OrderSafeSerializer(OrderSerializer):
     """无报价权限且无合同金额权限的视图（RC2 口径下的财务）：无合同金额；也不暴露报价编号。"""
 
     class Meta(OrderSerializer.Meta):
-        fields = [f for f in OrderSerializer.Meta.fields if f not in ("contract_amount", "quote", "quote_revision", "quote_code")]
+        fields = [f for f in OrderSerializer.Meta.fields if f not in ("contract_amount", "supply_lines_gross_total", "amount_diff", "amount_diff_reason", "quote", "quote_revision", "quote_code")]
 
 
 class OrderQuoteSerializer(OrderSerializer):
     """有报价权限但无合同金额权限（RC3 收口 D-2：财务）：可见关联报价编号，不见合同金额。"""
 
     class Meta(OrderSerializer.Meta):
-        fields = [f for f in OrderSerializer.Meta.fields if f != "contract_amount"]
+        fields = [f for f in OrderSerializer.Meta.fields if f not in ("contract_amount", "supply_lines_gross_total", "amount_diff", "amount_diff_reason")]
 
 
 def order_serializer_for(user):
@@ -143,24 +222,64 @@ def order_payload(o, user):
 
 class OrderViewSet(viewsets.ModelViewSet):
     permission_classes = [HasCap.of("order.confirm", read_cap="order.access")]
-    http_method_names = ["get", "post"]
+    http_method_names = ["get", "post", "patch"]
 
     def get_serializer_class(self):
         return order_serializer_for(self.request.user)
 
     def get_queryset(self):
-        qs = OrderConfirmation.objects.select_related("project", "legal_entity", "customer", "quote", "quote_revision", "confirmed_by").filter(project__in=visible_projects(self.request.user))
-        if (p := int_param(self.request.query_params.get("project"), "project")) is not None:
-            qs = qs.filter(project_id=p)
-        if s := self.request.query_params.get("status"):
+        qs = (
+            OrderConfirmation.objects.select_related("project", "legal_entity", "customer", "quote", "quote_revision", "confirmed_by", "contract_document")
+            .prefetch_related("supply_lines", "payments", "invoices")
+            .filter(project__in=visible_projects(self.request.user))
+        )
+        p = self.request.query_params
+        if (pid := int_param(p.get("project"), "project")) is not None:
+            qs = qs.filter(project_id=pid)
+        if (eid := int_param(p.get("legal_entity"), "legal_entity")) is not None:
+            qs = qs.filter(legal_entity_id=eid)
+        if (cid := int_param(p.get("customer"), "customer")) is not None:
+            qs = qs.filter(customer_id=cid)
+        if s := p.get("status"):
             qs = qs.filter(status=s)
+        if q := p.get("q"):
+            q = str_param(q, "q", 100)
+            qs = qs.filter(
+                Q(order_ref__icontains=q)
+                | Q(internal_code__icontains=q)
+                | Q(customer__name__icontains=q)
+                | Q(project__name__icontains=q)
+                | Q(stock_prep_ref__icontains=q)
+                | Q(product_summary__icontains=q)
+            )
+        for f, lookup in (("signed_from", "signed_on__gte"), ("signed_to", "signed_on__lte")):
+            if d := p.get(f):
+                try:
+                    from datetime import date as _date
+
+                    qs = qs.filter(**{lookup: _date.fromisoformat(d)})
+                except ValueError:
+                    raise serializers.ValidationError({f: "日期格式应为 YYYY-MM-DD"})
+        raw_st = p.getlist("supply_type_ids") if hasattr(p, "getlist") else ([p.get("supply_type_ids")] if p.get("supply_type_ids") else [])
+        st_ids = []
+        for item in raw_st:
+            for part in str(item or "").split(","):
+                part = part.strip()
+                if part.isdigit():
+                    st_ids.append(int(part))
+        if st_ids:
+            from apps.organizations.models import BusinessOption
+
+            names = list(BusinessOption.objects.filter(pk__in=st_ids, kind="SUPPLY_TYPE").values_list("name", flat=True))
+            qs = qs.filter(Q(supply_lines__supply_option_id__in=st_ids) | Q(supply_lines__supply_type__in=names)).distinct()
         return qs
 
-    def _supply_lines(self, payload):
-        """R02-07：结构化供货行入参校验（列表；qty 正数；单位必填）。"""
+    def _supply_lines(self, payload, user=None):
+        """R02-07 / R03-04：结构化供货行入参校验（列表；qty 正数；单位必填；可选含税单价与税率）。"""
         raw = payload or []
         if not isinstance(raw, list) or len(raw) > 200:
             raise BusinessError("供货明细必须是列表（最多 200 行）", code="bad_supply_lines", http_status=400)
+        allow_price = user is None or can(user, "order.amount")
         out = []
         for i, ln in enumerate(raw):
             if not isinstance(ln, dict):
@@ -169,35 +288,79 @@ class OrderViewSet(viewsets.ModelViewSet):
             if qty <= 0:
                 raise BusinessError(f"供货明细第 {i + 1} 行数量必须大于 0", code="bad_supply_lines", http_status=400)
             unit = str_param(ln.get("unit"), "unit", 10, required=True)
+            up = ln.get("unit_price")
+            if up not in (None, ""):
+                if not allow_price:
+                    raise PermissionDenied("当前角色不能录入供货明细单价")
+                up = decimal_param(up, "unit_price", 14, 2, required=True)
+                if up < 0:
+                    raise BusinessError(f"供货明细第 {i + 1} 行单价不能为负", code="bad_supply_lines", http_status=400)
+            else:
+                up = None
+            tr = ln.get("tax_rate")
+            if tr not in (None, ""):
+                tr = decimal_param(tr, "tax_rate", 5, 4, required=True)
+                if not (0 <= tr < 1):
+                    raise BusinessError(f"供货明细第 {i + 1} 行税率应在 0～1 之间", code="bad_supply_lines", http_status=400)
+            else:
+                tr = decimal_param("0.13", "tax_rate", 5, 4) if up is not None else None
             out.append({
                 "product": ln.get("product"),
+                "supply_option": ln.get("supply_option"),
                 "supply_type": (ln.get("supply_type") or "")[:60],
                 "name": (ln.get("name") or "")[:120],
                 "model": (ln.get("model") or "")[:80],
                 "spec": (ln.get("spec") or "")[:200],
                 "qty": qty,
                 "unit": unit,
+                "unit_price": up,
+                "tax_rate": tr,
             })
         return out
 
     def _save_supply_lines(self, order, lines):
-        from apps.organizations.models import BusinessOption
+        from apps.common.money import gross_final_line
+        from apps.organizations.models import BusinessOption, normalize_name
         from apps.products.models import Product
 
         for i, ln in enumerate(lines):
             product = Product.objects.filter(pk=ln["product"]).first() if ln.get("product") else None
             supply_type = ln["supply_type"]
-            supply_option = None
-            if not supply_type and product and product.supply_type_id:
+            supply_option = BusinessOption.objects.filter(pk=ln["supply_option"], kind="SUPPLY_TYPE").first() if ln.get("supply_option") else None
+            if supply_option and not supply_type:
+                supply_type = supply_option.name
+            elif not supply_type and product and product.supply_type_id:
                 supply_option = product.supply_type
                 supply_type = supply_option.name
-            elif supply_type:
-                from apps.organizations.models import normalize_name
+            elif supply_type and not supply_option:
                 supply_option = BusinessOption.objects.filter(kind="SUPPLY_TYPE", normalized_name=normalize_name(supply_type), active=True).first()
+            up, tr = ln.get("unit_price"), ln.get("tax_rate")
+            if up is not None:
+                l_net, l_tax, l_gross = gross_final_line(ln["qty"], up, tr if tr is not None else 0)
+            else:
+                l_net = l_tax = l_gross = None
             OrderSupplyLine.objects.create(
                 order=order, sort=i, product=product, supply_option=supply_option, supply_type=supply_type,
                 name=ln["name"] or (product.name if product else ""), model=ln["model"] or (product.model if product else ""),
                 spec=ln["spec"], qty=ln["qty"], unit=ln["unit"],
+                unit_price=up, tax_rate=tr, line_net=l_net, line_tax=l_tax, line_gross=l_gross,
+            )
+
+    def _check_amount_diff(self, order):
+        from decimal import Decimal
+
+        if order.contract_amount is None:
+            return
+        lines = list(order.supply_lines.all())
+        if not lines or any(ln.line_gross is None for ln in lines):
+            return
+        total = sum((ln.line_gross for ln in lines), Decimal("0.00"))
+        if total != order.contract_amount and not (order.amount_diff_reason or "").strip():
+            raise BusinessError(
+                f"供货明细含税合计（{total}）与合同头金额（{order.contract_amount}）存在差额（{order.contract_amount - total}），"
+                "请填写差异原因（系统不会自动修改合同头金额）。",
+                code="amount_diff_reason_required",
+                http_status=400,
             )
 
     def create(self, request, *a, **kw):
@@ -205,7 +368,7 @@ class OrderViewSet(viewsets.ModelViewSet):
         data = dict(request.data)
         key = str_param(data.pop("idempotency_key", None) or request.headers.get("Idempotency-Key"), "idempotency_key", 64) or None
         confirm_now = bool_param(data.pop("confirm_now", False))
-        supply_lines = self._supply_lines(data.pop("supply_lines", None))
+        supply_lines = self._supply_lines(data.pop("supply_lines", None), user=user)
         if not can(user, "order.amount") and data.get("contract_amount") not in (None, ""):
             raise PermissionDenied("当前角色不能录入合同金额（由负责人或商务维护）")
         if not can(user, "quote.access") and (data.get("quote") not in (None, "") or data.get("quote_revision") not in (None, "")):
@@ -231,6 +394,7 @@ class OrderViewSet(viewsets.ModelViewSet):
 
                 code = create_with_code(lambda: services.next_order_code_for(o.legal_entity), lambda c: _set_internal_code(o, c))
                 self._save_supply_lines(o, supply_lines)
+                self._check_amount_diff(o)
         except IntegrityError:
             # 并发：另一请求已用同一幂等键或同一订单号插入
             if key and (existing := OrderConfirmation.objects.filter(idempotency_key=key).first()):
@@ -248,6 +412,70 @@ class OrderViewSet(viewsets.ModelViewSet):
         if similar:
             payload["similar_order"] = similar.id
         return Response(payload, status=201)
+
+    def partial_update(self, request, pk=None):
+        """R03-04：草稿订单编辑（仅 DRAFT，select_for_update + expected_version 乐观锁 + 同事务替换供货行）。"""
+        self.get_object()
+        with transaction.atomic():
+            o = OrderConfirmation.objects.select_for_update().get(pk=pk)
+            if o.status != "DRAFT":
+                raise BusinessError("仅待确认（DRAFT）状态的合同/订单允许直接编辑；已确认订单请走受控更正流程。", code="order_not_draft", http_status=409)
+            expected = int_param(request.data.get("expected_version"), "expected_version")
+            if expected is None or expected != o.lock_version:
+                raise BusinessError("该合同草稿已被他人修改，请刷新后重试。", code="version_conflict", http_status=409)
+            data = dict(request.data)
+            data.pop("expected_version", None)
+            has_lines = "supply_lines" in data
+            raw_lines = data.pop("supply_lines", None)
+            if not can(request.user, "order.amount") and data.get("contract_amount") not in (None, ""):
+                raise PermissionDenied("当前角色不能修改合同金额")
+            allowed = ("order_ref", "signed_on", "contract_amount", "payment_terms", "delivery_terms", "shipped_on", "stock_prep_ref", "amount_diff_reason", "product_summary", "reason", "customer", "legal_entity")
+            patch_data = {k: v for k, v in data.items() if k in allowed}
+            s = OrderSerializer(o, data=patch_data, partial=True)
+            s.is_valid(raise_exception=True)
+            norm = normalize_order_ref(patch_data.get("order_ref", o.order_ref))
+            ent = s.validated_data.get("legal_entity", o.legal_entity)
+            if norm and OrderConfirmation.objects.filter(legal_entity=ent, order_ref_norm=norm).exclude(status="REVOKED").exclude(pk=o.pk).exists():
+                raise BusinessError(f"合同/订单号 {patch_data.get('order_ref')} 在该出具主体下已登记，禁止重复。", code="duplicate_order", http_status=409)
+            o = s.save()
+            if has_lines:
+                lines = self._supply_lines(raw_lines, user=request.user)
+                o.supply_lines.all().delete()
+                self._save_supply_lines(o, lines)
+            self._check_amount_diff(o)
+            o.lock_version += 1
+            o.save(update_fields=["lock_version", "updated_at"])
+        audit(request, "update", "order", o.id, f"编辑合同草稿 {o.internal_code}")
+        return Response(self.get_serializer(self.get_queryset().get(pk=o.pk)).data)
+
+    @action(detail=True, methods=["post"], url_path="shipping")
+    def set_shipping(self, request, pk=None):
+        """R03-04：登记或更新实际发货日期/备货单号（不改变合同金额、明细或状态；发货日期不等同实际交付日期）。"""
+        self.get_object()
+        with transaction.atomic():
+            o = OrderConfirmation.objects.select_for_update().get(pk=pk)
+            if o.status == "REVOKED":
+                raise BusinessError("已撤销的合同不能修改发货信息", code="revoked", http_status=409)
+            changed = []
+            if "shipped_on" in request.data:
+                v = request.data.get("shipped_on")
+                if v in (None, ""):
+                    o.shipped_on = None
+                else:
+                    try:
+                        from datetime import date as _date
+
+                        o.shipped_on = _date.fromisoformat(str(v))
+                    except ValueError:
+                        raise BusinessError("发货日期格式应为 YYYY-MM-DD", code="bad_date", http_status=400)
+                changed.append("shipped_on")
+            if "stock_prep_ref" in request.data:
+                o.stock_prep_ref = str_param(request.data.get("stock_prep_ref"), "stock_prep_ref", 80) or ""
+                changed.append("stock_prep_ref")
+            if changed:
+                o.save(update_fields=changed + ["updated_at"])
+                audit(request, "update_shipping", "order", o.id, f"更新合同 {o.internal_code} 发货/备货信息")
+        return Response(self.get_serializer(self.get_queryset().get(pk=o.pk)).data)
 
     @action(detail=True, methods=["post"])
     def confirm(self, request, pk=None):
@@ -362,19 +590,30 @@ class ContractDocumentSerializer(serializers.ModelSerializer):
 
 
 def _prefill_contract_lines(revision, quote_revision):
-    """从报价冻结版本复制明细（含税单价/税率/金额按 GROSS_FINAL_V1 口径；类型带产品映射）。"""
-    from apps.common.money import gross_final_line
-
-    for i, ln in enumerate(quote_revision.lines.all()):
-        supply_type = ""
-        if ln.product_id and ln.product.supply_type_id:
+    """R03-04：从报价冻结版本复制明细。
+    - 拒绝 LEGACY 旧计价口径直接按含税单价预填；
+    - 总供货数量 = qty * multiplier * host_qty；
+    - 行金额严格沿用原报价逐行舍入金额 * host_qty（不重新按总数量计算，避免舍入差额）；
+    - 优先继承报价行供货类型快照，旧报价缺失时兼容读取产品映射。"""
+    if quote_revision.pricing_policy != "GROSS_FINAL_V1":
+        raise BusinessError(
+            "来源报价为历史旧计价口径（LEGACY），不能直接按含税单价预填合同明细；请人工确认含税单价后录入。",
+            code="legacy_pricing_policy",
+            http_status=400,
+        )
+    hq = int(quote_revision.host_qty or 1)
+    for i, ln in enumerate(quote_revision.lines.select_related("product__supply_type").all()):
+        supply_option_id = ln.supply_option_id
+        supply_type = (ln.supply_type or "").strip()
+        if not supply_type and ln.product_id and ln.product.supply_type_id:
+            supply_option_id = ln.product.supply_type_id
             supply_type = ln.product.supply_type.name
-        net, tax, gross = gross_final_line(ln.qty * ln.multiplier, ln.unit_price, ln.tax_rate)
+        total_qty = ln.qty * ln.multiplier * hq
         ContractLine.objects.create(
-            revision=revision, sort=i, product_id=ln.product_id, supply_option_id=(ln.product.supply_type_id if ln.product_id else None),
+            revision=revision, sort=i, product_id=ln.product_id, supply_option_id=supply_option_id,
             supply_type=supply_type, name=ln.name, model=ln.model, spec=(ln.description or "")[:200],
-            unit=ln.unit, qty=ln.qty * ln.multiplier, unit_price=ln.unit_price, tax_rate=ln.tax_rate,
-            line_gross=gross, line_net=net, line_tax=tax,
+            unit=ln.unit, qty=total_qty, unit_price=ln.unit_price, tax_rate=ln.tax_rate,
+            line_gross=ln.line_gross * hq, line_net=ln.line_net * hq, line_tax=ln.line_tax * hq,
         )
 
 
@@ -512,6 +751,7 @@ class ContractDocumentViewSet(viewsets.GenericViewSet):
                 o = OrderConfirmation.objects.create(
                     project=doc.project, legal_entity=doc.legal_entity, customer=doc.customer, basis="CONTRACT",
                     order_ref=doc.external_ref, signed_on=doc.signed_on, contract_amount=total,
+                    payment_terms=rev.payment_terms or "", delivery_terms=rev.delivery_terms or "",
                     product_summary=_revision_summary(rev), reason=doc.signing_note,
                     contract_document=doc, contract_revision=rev, created_by=request.user,
                 )
@@ -519,9 +759,13 @@ class ContractDocumentViewSet(viewsets.GenericViewSet):
 
                 create_with_code(lambda: services.next_order_code_for(doc.legal_entity), lambda c: _set_internal_code(o, c))
                 for i, ln in enumerate(rev.lines.all()):
-                    OrderSupplyLine.objects.create(order=o, sort=i, product_id=ln.product_id, supply_option_id=ln.supply_option_id,
-                                                   supply_type=ln.supply_type, name=ln.name, model=ln.model, spec=ln.spec,
-                                                   qty=ln.qty, unit=ln.unit)
+                    OrderSupplyLine.objects.create(
+                        order=o, sort=i, product_id=ln.product_id, supply_option_id=ln.supply_option_id,
+                        supply_type=ln.supply_type, name=ln.name, model=ln.model, spec=ln.spec,
+                        qty=ln.qty, unit=ln.unit,
+                        unit_price=ln.unit_price, tax_rate=ln.tax_rate,
+                        line_net=ln.line_net, line_tax=ln.line_tax, line_gross=ln.line_gross,
+                    )
             o = services.confirm_order(o.id, request.user)
             audit(request, "create_order", "contract", doc.id, f"合同 {doc.internal_code} 确认订单 {o.internal_code} 并生成业绩")
             return _json_safe({"order": order_payload(o, request.user), "replayed": False})

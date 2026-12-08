@@ -104,17 +104,26 @@ def can_read_attachment(user, att):
 
 class AttachmentSerializer(serializers.ModelSerializer):
     uploaded_by_name = serializers.CharField(source="uploaded_by.name", read_only=True, default="")
+    purpose_label = serializers.CharField(source="get_purpose_display", read_only=True)
+    quote_revision_code = serializers.SerializerMethodField()
 
     class Meta:
         model = Attachment
-        fields = ["id", "owner_type", "owner_id", "filename", "content_type", "size", "sha256", "klass", "sales_visible", "uploaded_by_name", "uploaded_at"]
+        fields = ["id", "owner_type", "owner_id", "quote_revision", "quote_revision_code", "purpose", "purpose_label", "filename", "content_type", "size", "sha256", "klass", "sales_visible", "uploaded_by_name", "uploaded_at"]
+
+    def get_quote_revision_code(self, obj):
+        return obj.quote_revision.code if obj.quote_revision_id else ""
 
 
 class AttachmentListView(APIView):
     def get(self, request):
         ot = request.query_params.get("owner_type")
         oid = int_param(request.query_params.get("owner_id"), "owner_id", required=True)
-        qs = Attachment.objects.filter(owner_type=ot, owner_id=oid)
+        qs = Attachment.objects.select_related("uploaded_by", "quote_revision__quote").filter(owner_type=ot, owner_id=oid)
+        if purpose := request.query_params.get("purpose"):
+            qs = qs.filter(purpose=purpose)
+        if (qrid := int_param(request.query_params.get("quote_revision"), "quote_revision")) is not None:
+            qs = qs.filter(quote_revision_id=qrid)
         if ot and _owner_access(request.user, ot, oid):
             if ot == "project" and request.user.role == "SALES":
                 qs = qs.filter(Q(klass="PRESALE") | Q(klass="DELIVERY", sales_visible=True))
@@ -143,15 +152,48 @@ class AttachmentListView(APIView):
         data = f.read()
         if not any(data.startswith(sig) for sig in ALLOWED[ext]):
             raise BusinessError("文件内容与扩展名不符", code="bad_signature", http_status=400)
+        purpose = str(request.data.get("purpose") or "GENERAL")
+        if purpose not in dict(Attachment.PURPOSES):
+            raise BusinessError("附件用途无效", code="bad_purpose", http_status=400)
+        qrev = None
+        qrev_id = int_param(request.data.get("quote_revision"), "quote_revision")
+        if qrev_id is not None:
+            if ot != "quote":
+                raise BusinessError("仅报价附件可关联报价版本", code="bad_quote_revision", http_status=400)
+            from apps.quotations.models import QuoteRevision
+
+            qrev = QuoteRevision.objects.filter(pk=qrev_id, quote_id=int(oid)).first()
+            if not qrev:
+                raise BusinessError("关联报价版本不存在或不属于当前报价", code="bad_quote_revision", http_status=400)
+        if purpose == "QUOTE_XLSX_EDITED":
+            if ot != "quote":
+                raise BusinessError("修改版 Excel 仅支持上传到报价单", code="bad_purpose", http_status=400)
+            if ext != ".xlsx":
+                raise BusinessError("报价修改版回传仅支持 .xlsx 工作簿", code="bad_type", http_status=400)
+            import io
+            import zipfile
+
+            from openpyxl import load_workbook
+
+            try:
+                wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                if not wb.worksheets:
+                    raise ValueError("empty workbook")
+                wb.close()
+            except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
+                raise BusinessError("上传文件不是合法的 Excel (.xlsx) 工作簿", code="invalid_xlsx", http_status=400)
         name = Path(f.name).name.replace("\\", "_")[:200]
         klass = request.data.get("klass") or ("PRESALE" if request.user.role == "SALES" else "INTERNAL")
         if not isinstance(klass, str) or klass not in dict(Attachment.CLASSES) or ot != "project" and klass != "INTERNAL":
             raise BusinessError("附件类别无效（只有项目附件可选择售前资料/交付进度）", code="bad_class", http_status=400)
         if request.user.role == "SALES" and klass != "PRESALE":
             klass = "PRESALE"  # 销售上传的一律为受控的售前资料
-        att = Attachment.objects.create(owner_type=ot, owner_id=int(oid), filename=name, content_type=MIME[ext], size=len(data), klass=klass,
-                                        sha256=hashlib.sha256(data).hexdigest(), storage_key=store_private("attachments", data, ext), uploaded_by=request.user)
-        audit(request, "upload", "attachment", att.id, f"上传附件 {name} → {ot}#{oid}")
+        att = Attachment.objects.create(
+            owner_type=ot, owner_id=int(oid), quote_revision=qrev, purpose=purpose,
+            filename=name, content_type=MIME[ext], size=len(data), klass=klass,
+            sha256=hashlib.sha256(data).hexdigest(), storage_key=store_private("attachments", data, ext), uploaded_by=request.user,
+        )
+        audit(request, "upload", "attachment", att.id, f"上传附件 {name} → {ot}#{oid}" + (f"（{att.get_purpose_display()}）" if purpose != "GENERAL" else ""))
         return Response(AttachmentSerializer(att).data, status=201)
 
 

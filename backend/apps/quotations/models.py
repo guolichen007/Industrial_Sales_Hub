@@ -98,6 +98,9 @@ class QuoteLine(models.Model):
     revision = models.ForeignKey(QuoteRevision, on_delete=models.CASCADE, related_name="lines")
     sort = models.IntegerField(default=0)
     product = models.ForeignKey("products.Product", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    # R03-01：供货产品类型快照（报价行创建时从产品库复制，后续合同/订单/业绩继承快照，不随产品库修改漂移）
+    supply_option = models.ForeignKey("organizations.BusinessOption", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    supply_type = models.CharField("供货产品类型", max_length=60, blank=True)
     model = models.CharField("型号", max_length=80)
     name = models.CharField("名称", max_length=100)
     brand = models.CharField("品牌", max_length=40, blank=True)
@@ -108,6 +111,8 @@ class QuoteLine(models.Model):
     qty = models.DecimalField(max_digits=14, decimal_places=3)
     multiplier = models.DecimalField("乘数", max_digits=12, decimal_places=3, default=Decimal("1"))  # 原样中明确的倍数（如每台米数）
     unit_price = models.DecimalField(max_digits=14, decimal_places=2)
+    # R03-01：价格是否已由用户明确确认（历史迁移默认 True；新加产品行默认 False，需用户录入或显式确认零价）
+    price_confirmed = models.BooleanField("价格已确认", default=True)
     tax_rate = models.DecimalField(max_digits=5, decimal_places=4, default=Decimal("0.13"))
     discount_rate = models.DecimalField(max_digits=5, decimal_places=4, default=Decimal("0"))
     line_net = models.DecimalField(max_digits=16, decimal_places=2, default=Decimal("0"))
@@ -143,3 +148,54 @@ class Inquiry(models.Model):
 
     class Meta:
         ordering = ["-received_on", "-id"]
+
+
+class QuotePreset(models.Model):
+    """R03-02：常用报价模板（完整报价模板 / 仅商务条款模板）。停用代替删除。"""
+
+    FULL, TERMS_ONLY = "FULL", "TERMS_ONLY"
+    KINDS = [(FULL, "完整报价模板"), (TERMS_ONLY, "仅商务条款模板")]
+
+    name = models.CharField("模板名称", max_length=120)
+    legal_entity = models.ForeignKey("organizations.LegalEntity", on_delete=models.PROTECT, related_name="quote_presets")
+    kind = models.CharField("模板类型", max_length=16, choices=KINDS, default=FULL)
+    active = models.BooleanField("启用", default=True)
+    current_version = models.PositiveIntegerField("当前版本号", default=0)
+    usage_count = models.PositiveIntegerField("使用次数", default=0)
+    last_used_at = models.DateTimeField("最近使用时间", null=True, blank=True)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-usage_count", "-updated_at", "-id"]
+
+
+class QuotePresetVersion(models.Model):
+    """R03-02：报价模板不可变版本快照。修改模板内容必须生成新版本。"""
+
+    preset = models.ForeignKey(QuotePreset, on_delete=models.CASCADE, related_name="versions")
+    version = models.PositiveIntegerField("版本号")
+    schema_version = models.PositiveIntegerField("结构版本", default=1)
+    payload = models.JSONField("模板快照", default=dict)
+    source_quote_revision = models.ForeignKey(QuoteRevision, null=True, blank=True, on_delete=models.SET_NULL, related_name="preset_versions")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["preset_id", "-version"]
+        constraints = [models.UniqueConstraint(fields=["preset", "version"], name="uniq_quote_preset_version")]
+
+
+class QuotePresetUse(models.Model):
+    """R03-02：模板真实使用记录（仅成功创建报价时写入）。"""
+
+    preset_version = models.ForeignKey(QuotePresetVersion, on_delete=models.PROTECT, related_name="uses")
+    target_quote = models.ForeignKey(Quote, on_delete=models.CASCADE, related_name="preset_uses")
+    target_revision = models.ForeignKey(QuoteRevision, on_delete=models.CASCADE, related_name="preset_uses")
+    used_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    used_at = models.DateTimeField(auto_now_add=True)
+    request_id = models.CharField("请求标识", max_length=80, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ["-used_at", "-id"]

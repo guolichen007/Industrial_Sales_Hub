@@ -3,6 +3,13 @@ from decimal import Decimal
 from django.conf import settings
 from django.db import models
 
+# R03-01：固定产品品牌选项（与公司主体 LegalEntity 分离；数据库保留 CharField 兼容历史值）
+BRANDS = [
+    ("Field", "Field"),
+    ("Bolenteck", "Bolenteck"),
+    ("Kelad", "Kelad"),
+]
+
 
 class ProductCategory(models.Model):
     name = models.CharField("类别", max_length=40, unique=True)

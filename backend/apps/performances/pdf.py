@@ -150,6 +150,16 @@ def render_internal_performance_pdf(rows, filters_text: str, generator: str, gen
 
 
 CUSTOMER_EXPORT_COLS = ["客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付时间"]
+CUSTOMER_EXPORT_FIELD_DEFS = [
+    ("customer_name", "客户名称", 44),
+    ("project_name", "项目名称", 52),
+    ("machine_type", "主机类型", 32),
+    ("supply_type", "产品类型", 32),
+    ("qty", "数量", 26),
+    ("delivery_date", "交付日期", 30),
+]
+CUSTOMER_EXPORT_ALLOWED = {k: (lbl, w) for k, lbl, w in CUSTOMER_EXPORT_FIELD_DEFS}
+CUSTOMER_EXPORT_DEFAULT_COLS = ["customer_name", "project_name", "machine_type", "supply_type", "qty", "delivery_date"]
 
 
 def _safe_cell(v):
@@ -161,15 +171,21 @@ def _safe_cell(v):
     return s
 
 
-def render_customer_performance_pdf(rows, entity_name: str, generated_at: str, scope_note: str = "") -> bytes:
-    """R02-06 客户业绩表（横向 A4，固定六列，重复表头，分页；页脚仅出具公司与页码，无内部身份/金额）。"""
+def render_customer_performance_pdf(rows, entity_name: str, generated_at: str, scope_note: str = "", columns=None) -> bytes:
+    """R02-06 / R03-06 客户业绩表（横向 A4，序号始终自动生成 + 白名单动态列，重复表头，分页；页脚仅出具公司与页码）。"""
     from reportlab.lib.pagesizes import A4, landscape
+
+    cols = list(columns) if columns else list(CUSTOMER_EXPORT_DEFAULT_COLS)
+    for c in cols:
+        if c not in CUSTOMER_EXPORT_ALLOWED:
+            raise ValueError(f"不允许的输出列：{c}")
 
     register_fonts()
     from apps.common.pdfkit import FONT, FONT_BOLD
 
     W, H = landscape(A4)
     M = 14 * mm
+    avail_w = W - 2 * M
 
     def st(name, size, leading, color=colors.HexColor("#1b1f24"), bold=False, align=0):
         return ParagraphStyle(name, fontName=FONT_BOLD if bold else FONT, fontSize=size, leading=leading, textColor=color, alignment=align, wordWrap="CJK")
@@ -179,12 +195,19 @@ def render_customer_performance_pdf(rows, entity_name: str, generated_at: str, s
     if entity_name:
         story.append(Paragraph(f"{entity_name}", st("e", 11, 16, color=colors.HexColor("#5b6470"), align=1)))
     story.append(Spacer(1, 4 * mm))
-    head = [Paragraph(mx(h, True), st("h", 9.5, 13)) for h in CUSTOMER_EXPORT_COLS]
+    hdr_labels = ["序号"] + [CUSTOMER_EXPORT_ALLOWED[c][0] for c in cols]
+    head = [Paragraph(mx(h, True), st("h", 9.5, 13, color=colors.white)) for h in hdr_labels]
     data = [head]
-    for r in rows:
-        data.append([Paragraph(mx(_safe_cell(x)), st("c", 9, 13)) for x in
-                     [r["customer_name"], r["project_name"], r["machine_type"], r["supply_type"], f"{r['qty']} {r['unit']}", r["delivery_date"]]])
-    widths = [40 * mm, 46 * mm, 30 * mm, 30 * mm, 30 * mm, 34 * mm]
+    for idx, r in enumerate(rows, 1):
+        cells = [Paragraph(mx(str(idx)), st("c", 9, 13, align=1))]
+        for c in cols:
+            val = f"{r['qty']} {r['unit']}" if c == "qty" else r.get(c, "")
+            cells.append(Paragraph(mx(_safe_cell(val)), st("c", 9, 13)))
+        data.append(cells)
+    seq_w = 12 * mm
+    raw_weights = [CUSTOMER_EXPORT_ALLOWED[c][1] for c in cols]
+    total_weight = sum(raw_weights) or 1
+    widths = [seq_w] + [(avail_w - seq_w) * (w / total_weight) for w in raw_weights]
     t = Table(data, colWidths=widths, repeatRows=1)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#10263b")),

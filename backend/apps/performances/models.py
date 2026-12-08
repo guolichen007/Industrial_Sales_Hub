@@ -10,6 +10,8 @@ class Performance(models.Model):
 
     project = models.ForeignKey("projects.Project", null=True, blank=True, on_delete=models.PROTECT, related_name="performances")
     order_confirmation = models.OneToOneField("contracts.OrderConfirmation", null=True, blank=True, on_delete=models.PROTECT, related_name="performance")
+    # R03-05：业绩所属公司（订单业绩自动继承 OrderConfirmation.legal_entity；历史手工/导入由用户明确选择，未知保持 NULL，绝不由品牌推断）
+    legal_entity = models.ForeignKey("organizations.LegalEntity", null=True, blank=True, on_delete=models.PROTECT, related_name="performances")
     source = models.CharField(max_length=10, choices=SOURCES)
     status = models.CharField(max_length=10, choices=STATUS, default="PENDING")
     title = models.CharField("业绩名称", max_length=150)

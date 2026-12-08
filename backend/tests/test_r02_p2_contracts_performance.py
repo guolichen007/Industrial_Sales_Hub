@@ -130,7 +130,7 @@ def test_N05_02_revision_binding_fixed_not_drift(client_for, base, make_quote):
     v2 = a.post(f"/api/quotations/{qid}/revisions/", {}, format="json")
     assert v2.status_code == 201
     rid2 = v2.json()["id"]
-    a.post(f"/api/quote-revisions/{rid2}/lines/", {"product": base["prods"][0].id, "qty": "5"}, format="json")
+    a.post(f"/api/quote-revisions/{rid2}/lines/", {"product": base["prods"][0].id, "qty": "5", "unit_price": "39000.00"}, format="json")
     a.post(f"/api/quote-revisions/{rid2}/render/")
     r = _order_payload(a, base["p_sales"], base["ents"][0], base["accs"][0], quote=qid, quote_revision=rid1, order_ref="FIX-REV-01", signed_on="2026-12-01", reason="x", confirm_now=True)
     assert r.status_code == 201 and r.json()["quote_revision"] == rid1
@@ -366,8 +366,10 @@ def test_N06_01_delivery_items_and_qty_rule(client_for, base, make_quote):
     # 销售不能改明细（仅读）
     s = client_for("sales")
     assert s.post("/api/performance-items/", {"performance": perf.id, "qty": "1", "unit": "台"}, format="json").status_code == 403
-    # 未确认业绩不能登记明细
+    # R03-05：手工待核实业绩允许先录入明细（但未确认不进入导出）；已撤销业绩禁止登记明细
     mp = a.post("/api/performances/", {"project": base["p_sales"].id, "title": "待核实业绩", "year": 2026}, format="json").json()
+    assert a.post("/api/performance-items/", {"performance": mp["id"], "qty": "1", "unit": "台"}, format="json").status_code == 201
+    Performance.objects.filter(pk=mp["id"]).update(status="REVOKED")
     assert a.post("/api/performance-items/", {"performance": mp["id"], "qty": "1", "unit": "台"}, format="json").status_code == 409
 
 
@@ -389,15 +391,15 @@ def test_N06_02_authorized_export_preview_pdf_xlsx(client_for, base, make_quote,
     row = r.json()["rows"][0]
     assert row["customer_name"] == base["accs"][0].name and row["project_name"] == base["p_sales"].name
     assert row["supply_type"] and row["delivery_date"] == "2026-12-05" and row["qty"] == "2" and row["unit"]
-    # PDF：六列表头 + 客户名/项目名；无内部字段
+    # PDF：序号 + 六列表头 + 客户名/项目名；无内部字段（R03-06：序号自动生成，交付日期列）
     pdf = a.post("/api/performances/customer-export/pdf/", {"performance_ids": [perf.id], "legal_entity": base["ents"][0].id}, format="json")
     assert pdf.status_code == 200 and pdf.content[:4] == b"%PDF"
     text = pdf_text(pdf.content)
-    for h in ("客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付时间"):
+    for h in ("序号", "客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付日期"):
         assert h in text, h
     assert base["accs"][0].name in text
     assert "1000" not in text and "OC-" not in text  # 无金额/内部编号
-    # Excel：六列表头、日期列类型、防公式注入
+    # Excel：序号 + 六列表头、日期列类型、防公式注入
     xlsx = a.post("/api/performances/customer-export/xlsx/", {"performance_ids": [perf.id]}, format="json")
     assert xlsx.status_code == 200
     from openpyxl import load_workbook
@@ -405,16 +407,16 @@ def test_N06_02_authorized_export_preview_pdf_xlsx(client_for, base, make_quote,
 
     wb = load_workbook(io.BytesIO(xlsx.content))
     ws = wb.active
-    assert [c.value for c in ws[1]] == ["客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付时间"]
-    assert ws["F2"].value.date() == _date(2026, 12, 5)  # 交付日期为日期类型
-    assert isinstance(ws["F2"].value, _date)
+    assert [c.value for c in ws[1]] == ["序号", "客户名称", "项目名称", "主机类型", "产品类型", "数量", "交付日期"]
+    assert ws["G2"].value.date() == _date(2026, 12, 5)  # 交付日期为日期类型
+    assert isinstance(ws["G2"].value, _date)
     # 防公式注入：客户名以 = 开头
     perf2 = Performance.objects.get(pk=perf.id)
     perf2.customer_name = "=cmd()客户"
     perf2.save(update_fields=["customer_name"])
     xlsx2 = a.post("/api/performances/customer-export/xlsx/", {"performance_ids": [perf.id]}, format="json")
     wb2 = load_workbook(io.BytesIO(xlsx2.content))
-    assert str(wb2.active["A2"].value).startswith("'")
+    assert str(wb2.active["B2"].value).startswith("'")
 
 
 def test_N06_02_incomplete_rows_excluded(client_for, base, make_quote):

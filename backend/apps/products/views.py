@@ -7,7 +7,8 @@ from apps.audit.service import audit
 from apps.common.params import int_param, str_param
 from apps.common.roles import HasCap, can
 
-from .models import ParameterDefinition, Product, ProductCategory
+from . import services
+from .models import BRANDS, ParameterDefinition, Product, ProductCategory
 
 
 class ParameterDefinitionSerializer(serializers.ModelSerializer):
@@ -27,10 +28,15 @@ class CategorySerializer(serializers.ModelSerializer):
 class ProductSerializer(serializers.ModelSerializer):
     category_name = serializers.CharField(source="category.name", read_only=True)
     supply_type_name = serializers.CharField(source="supply_type.name", read_only=True, default="")
+    sku = serializers.CharField(max_length=60, required=False, allow_blank=True)
 
     class Meta:
         model = Product
         fields = ["id", "sku", "model", "name", "category", "category_name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "supply_type", "supply_type_name", "technical_desc", "params", "active", "updated_at"]
+
+    def validate_brand(self, v):
+        existing = self.instance.brand if self.instance else ""
+        return services.validate_brand_value(v, existing_brand=existing)
 
     def validate_params(self, v):
         if not isinstance(v, list):
@@ -55,6 +61,11 @@ class ProductSerializer(serializers.ModelSerializer):
         if v < 0:
             raise serializers.ValidationError("价格不能为负")
         return v
+
+    def update(self, instance, validated_data):
+        # R03-01：旧 SKU 不修改、不复用
+        validated_data.pop("sku", None)
+        return super().update(instance, validated_data)
 
 
 class ProductPublicSerializer(ProductSerializer):
@@ -84,7 +95,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         return ProductSerializer if can(self.request.user, "product.see_price") else ProductPublicSerializer
 
     def get_queryset(self):
-        qs = Product.objects.select_related("category")
+        qs = Product.objects.select_related("category", "supply_type")
         p = self.request.query_params
         if q := p.get("q"):
             q = str_param(q, "q", 100)
@@ -95,6 +106,11 @@ class ProductViewSet(viewsets.ModelViewSet):
             qs = qs.filter(active=p["active"] == "1")
         return qs
 
+    @action(detail=False, methods=["get"], url_path="brands")
+    def brands(self, request):
+        """R03-01：固定品牌下拉选项。"""
+        return Response([{"value": v, "label": lbl} for v, lbl in BRANDS])
+
     @action(detail=False, methods=["get"], url_path="options")
     def options(self, request):
         """R02-02：产品型号搜索（报价内选择）。仅启用产品；无价格读权角色拿不到参考价。"""
@@ -103,15 +119,20 @@ class ProductViewSet(viewsets.ModelViewSet):
         show_price = can(request.user, "product.see_price")
 
         def row(p):
-            d = {"id": p.id, "sku": p.sku, "model": p.model, "name": p.name, "brand": p.brand, "unit": p.unit}
+            d = {
+                "id": p.id, "sku": p.sku, "model": p.model, "name": p.name, "brand": p.brand, "unit": p.unit,
+                "category": p.category_id, "category_name": p.category.name if p.category_id else "",
+                "supply_type": p.supply_type_id, "supply_type_name": p.supply_type.name if p.supply_type_id else "",
+            }
             if show_price:
                 d["base_price"] = str(p.base_price)
             return d
 
-        return Response(option_page(request, Product.objects.select_related("category").filter(active=True), ["sku", "model", "name", "brand"], ["sku"], row))
+        return Response(option_page(request, Product.objects.select_related("category", "supply_type").filter(active=True), ["sku", "model", "name", "brand"], ["sku"], row))
 
     def perform_create(self, s):
-        o = s.save(created_by=self.request.user)
+        o = services.create_product(s.validated_data, self.request.user, enforce_brand=True)
+        s.instance = o
         audit(self.request, "create", "product", o.id, f"新增产品 {o.sku}")
 
     def perform_update(self, s):

@@ -1,25 +1,31 @@
 import { useState } from "react";
-import { get, money, patch, post, qs } from "../api";
+import { get, patch, post, qs } from "../api";
 import { Chip, Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 import { ImportModal } from "./Settings";
+
+export const PRODUCT_BRANDS = ["Field", "Bolenteck", "Kelad"];
 
 function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial?: any; cats: any[]; supplyTypes: any[]; onClose: () => void; onSaved: () => void }) {
   const { notify, fail } = useToast();
   const f = useForm({
-    sku: initial?.sku || "", model: initial?.model || "", name: initial?.name || "", category: initial?.category || cats[0]?.id || "",
-    brand: initial?.brand || "", drawing_no: initial?.drawing_no || "", unit: initial?.unit || "台", tax_rate: initial?.tax_rate || "0.13",
-    base_price: initial?.base_price || "0", supply_type: initial?.supply_type || "", technical_desc: initial?.technical_desc || "",
+    model: initial?.model || "",
+    name: initial?.name || "",
+    category: initial?.category || cats[0]?.id || "",
+    brand: initial?.brand || "",
+    supply_type: initial?.supply_type || "",
+    active: initial ? Boolean(initial.active) : true,
   });
-  const [params, setParams] = useState<any[]>(initial?.params || []);
-  const applyDict = () => {
-    const c = cats.find((x) => x.id === Number(f.v.category));
-    if (!c) return;
-    const have = new Set(params.map((p) => p.key));
-    setParams([...params, ...c.parameters.filter((d: any) => !have.has(d.key)).map((d: any) => ({ key: d.key, label: d.label, value: "", unit: d.unit }))]);
-  };
+  const brandOptions = initial?.brand && !PRODUCT_BRANDS.includes(initial.brand) ? [initial.brand, ...PRODUCT_BRANDS] : PRODUCT_BRANDS;
   const save = async () => {
     try {
-      const body = { ...f.v, params: params.filter((p) => p.label) };
+      const body = {
+        model: f.v.model,
+        name: f.v.name,
+        category: f.v.category,
+        brand: f.v.brand,
+        supply_type: f.v.supply_type || null,
+        active: f.v.active,
+      };
       if (initial) await patch(`/products/${initial.id}/`, body);
       else await post("/products/", body);
       notify("产品已保存");
@@ -30,36 +36,33 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
     }
   };
   return (
-    <Modal wide title={initial ? `编辑产品 ${initial.sku}` : "新增产品型号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!f.v.sku || !f.v.name} onClick={save}>保存</button></>}>
+    <Modal title={initial ? `编辑产品 ${initial.model || initial.name}` : "新增产品型号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!f.v.model.trim() || !f.v.name.trim() || !f.v.category} onClick={save}>保存</button></>}>
       <div className="fieldset">
-        <Field label="型号编码（唯一）*" err={f.errs.sku}><input className="input" {...f.bind("sku")} /></Field>
-        <Field label="型号 *" err={f.errs.model}><input className="input" {...f.bind("model")} /></Field>
+        <Field label="型号 *" err={f.errs.model}><input className="input" {...f.bind("model")} autoFocus /></Field>
         <Field label="名称 *" err={f.errs.name}><input className="input" {...f.bind("name")} /></Field>
-        <Field label="类别"><select className="select" {...f.bind("category")}>{cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
-        <Field label="品牌"><input className="input" {...f.bind("brand")} /></Field>
-        <Field label="图号"><input className="input" {...f.bind("drawing_no")} /></Field>
-        <Field label="单位"><input className="input" {...f.bind("unit")} /></Field>
-        <Field label="税率" hint="0.13 表示 13%" err={f.errs.tax_rate}><input className="input" {...f.bind("tax_rate")} /></Field>
-        <Field label="参考未税单价" err={f.errs.base_price}><input className="input" {...f.bind("base_price")} inputMode="decimal" /></Field>
-        <Field label="供货产品类型（R02 统一字典）" hint="报价转合同/订单时自动带入供货行类型"><select className="select" {...f.bind("supply_type")}><option value="">（未映射）</option>{supplyTypes.filter((o: any) => o.active).map((o: any) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></Field>
-        <Field label="技术说明" full><textarea className="input textarea" {...f.bind("technical_desc")} /></Field>
-        <Field label="技术参数" full hint="报价时可逐项选择是否在报价单中显示">
-          <div>
-            {params.map((p, i) => (
-              <div key={i} className="inline-form" style={{ marginBottom: 6 }}>
-                <input className="input" style={{ width: 140 }} placeholder="参数名" value={p.label} onChange={(e) => setParams(params.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
-                <input className="input" style={{ width: 160 }} placeholder="值" value={p.value} onChange={(e) => setParams(params.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)))} />
-                <input className="input" style={{ width: 80 }} placeholder="单位" value={p.unit} onChange={(e) => setParams(params.map((x, j) => (j === i ? { ...x, unit: e.target.value } : x)))} />
-                <button className="btn mini" onClick={() => setParams(params.filter((_, j) => j !== i))}>删除</button>
-              </div>
-            ))}
-            <div className="rowactions">
-              <button className="btn mini soft" onClick={() => setParams([...params, { key: `p${Date.now() % 100000}`, label: "", value: "", unit: "" }])}>+ 参数</button>
-              <button className="btn mini" onClick={applyDict}>按类别参数字典补齐</button>
-            </div>
-          </div>
+        <Field label="类别 *" err={f.errs.category}><select className="select" {...f.bind("category")}>{cats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
+        <Field label="品牌" err={f.errs.brand} hint="产品品牌与合同出具主体相互独立">
+          <select className="select" {...f.bind("brand")}>
+            <option value="">（未指定）</option>
+            {brandOptions.map((b) => <option key={b} value={b}>{b}{!PRODUCT_BRANDS.includes(b) ? "（历史保留）" : ""}</option>)}
+          </select>
         </Field>
+        <Field label="供货产品类型" hint="关联统一 SUPPLY_TYPE 字典，报价与合同将自动继承快照" full>
+          <select className="select" {...f.bind("supply_type")}>
+            <option value="">（未映射）</option>
+            {supplyTypes.filter((o: any) => o.active || o.id === Number(f.v.supply_type)).map((o: any) => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </select>
+        </Field>
+        {initial && (
+          <Field label="状态">
+            <select className="select" value={f.v.active ? "1" : "0"} onChange={(e) => f.setV((x) => ({ ...x, active: e.target.value === "1" }))}>
+              <option value="1">启用</option>
+              <option value="0">停用</option>
+            </select>
+          </Field>
+        )}
       </div>
+      <div className="micro" style={{ marginTop: 8 }}>SKU 由系统自动生成；详细规格、技术参数、单位、税率及含税单价请在报价行中维护。</div>
     </Modal>
   );
 }
@@ -94,13 +97,13 @@ export default function Products() {
   };
   return (
     <>
-      <PageHead k="PRODUCT CATALOG" title="产品型号库" sub="统一产品库：商务助理与负责人维护；停用代替删除，历史报价不受影响">
+      <PageHead k="PRODUCT CATALOG" title="产品型号库" sub="只维护基础产品身份信息（型号/名称/类别/品牌/供货类型）；详细参数与价格在报价行维护">
         <button className="btn" onClick={addCat}>+ 类别</button>
         <button className="btn" onClick={() => setModal("import")}>Excel 导入</button>
         <button className="btn primary" disabled={!cats?.length} onClick={() => setModal("new")}>+ 新增产品</button>
       </PageHead>
       <div className="toolbar">
-        <input className="input" placeholder="搜索编码、型号、名称、品牌" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="input" placeholder="搜索型号、名称、品牌或历史编码" value={q} onChange={(e) => setQ(e.target.value)} />
         <select className="select" value={cat} onChange={(e) => setCat(e.target.value)}><option value="">全部类别</option>{(cats || []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select>
         <select className="select" value={active} onChange={(e) => setActive(e.target.value)}><option value="1">启用中</option><option value="0">已停用</option><option value="">全部</option></select>
       </div>
@@ -108,19 +111,20 @@ export default function Products() {
         {loading && !list ? <Loading err={err} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>编码 / 型号</th><th>名称</th><th>类别</th><th>品牌</th><th>单位</th><th className="right">参考未税单价</th><th>税率</th><th>参数</th><th>状态</th><th /></tr></thead>
+              <thead><tr><th>型号</th><th>名称</th><th>类别</th><th>品牌</th><th>供货产品类型</th><th>状态</th><th /></tr></thead>
               <tbody>
                 {(list || []).map((p) => (
                   <tr key={p.id}>
-                    <td><b>{p.sku}</b><div className="micro">{p.model}</div></td>
-                    <td>{p.name}</td><td>{p.category_name}</td><td>{p.brand}</td><td>{p.unit}</td>
-                    <td className="right num">{money(p.base_price)}</td><td>{(Number(p.tax_rate) * 100).toFixed(0)}%</td>
-                    <td className="micro" style={{ whiteSpace: "normal", maxWidth: 260 }}>{p.params.map((x: any) => `${x.label} ${x.value}${x.unit}`).join("；")}</td>
+                    <td><b>{p.model}</b></td>
+                    <td>{p.name}</td>
+                    <td>{p.category_name}</td>
+                    <td>{p.brand || "—"}</td>
+                    <td>{p.supply_type_name || "—"}</td>
                     <td><Chip s={p.active ? "启用" : "停用"} cls={p.active ? "" : "gray"} /></td>
                     <td className="rowactions"><button className="btn mini" onClick={() => setModal(p)}>编辑</button><button className="btn mini" onClick={() => toggle(p)}>{p.active ? "停用" : "启用"}</button></td>
                   </tr>
                 ))}
-                {list && list.length === 0 && <tr><td colSpan={10} className="empty-cell">暂无产品</td></tr>}
+                {list && list.length === 0 && <tr><td colSpan={7} className="empty-cell">暂无产品</td></tr>}
               </tbody>
             </table>
           </div>

@@ -14,15 +14,24 @@ from apps.projects.views import init_milestones, refresh_execution_phase
 
 from .models import OrderConfirmation, OrderSupplyLine, normalize_order_ref
 
-FINGERPRINT_FIELDS = ("project", "quote", "quote_revision", "legal_entity", "customer", "basis", "order_ref", "signed_on", "contract_amount", "product_summary", "reason", "confirm_now", "supply_lines", "contract_document", "contract_revision")
+FINGERPRINT_FIELDS = (
+    "project", "quote", "quote_revision", "legal_entity", "customer", "basis", "order_ref", "signed_on",
+    "contract_amount", "payment_terms", "delivery_terms", "shipped_on", "stock_prep_ref", "amount_diff_reason",
+    "product_summary", "reason", "confirm_now", "supply_lines", "contract_document", "contract_revision",
+)
 
 
 def _norm_supply_lines(lines) -> list:
-    """供货行规范化（进入幂等指纹与相似提示）：排序后取确定字段。"""
+    """供货行规范化（进入幂等指纹与相似提示）：排序后取确定字段（含价格快照）。"""
     out = []
     for i, ln in enumerate(lines or []):
         if hasattr(ln, "pk") or isinstance(ln, OrderSupplyLine):
-            ln = {"supply_type": ln.supply_type, "name": ln.name, "model": ln.model, "spec": ln.spec, "qty": str(ln.qty), "unit": ln.unit}
+            ln = {
+                "supply_type": ln.supply_type, "name": ln.name, "model": ln.model, "spec": ln.spec,
+                "qty": str(ln.qty), "unit": ln.unit,
+                "unit_price": "" if ln.unit_price is None else str(ln.unit_price),
+                "tax_rate": "" if ln.tax_rate is None else str(ln.tax_rate),
+            }
         if not isinstance(ln, dict):
             continue
         out.append({
@@ -32,6 +41,8 @@ def _norm_supply_lines(lines) -> list:
             "spec": (ln.get("spec") or "").strip(),
             "qty": "" if ln.get("qty") in (None, "") else str(ln.get("qty")),
             "unit": (ln.get("unit") or "").strip(),
+            "unit_price": "" if ln.get("unit_price") in (None, "") else str(ln.get("unit_price")),
+            "tax_rate": "" if ln.get("tax_rate") in (None, "") else str(ln.get("tax_rate")),
         })
     return sorted(out, key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
 
@@ -85,21 +96,34 @@ def next_contract_code_for(entity):
 
 
 def copy_supply_lines_from_revision(order: OrderConfirmation) -> int:
-    """R02-07：确认时把报价冻结版本明细复制为结构化供货行（产品供货类型映射带入）。
-    已有供货行时不覆盖（手工录入优先）。返回复制行数。"""
+    """R02-07 / R03-04：确认时把报价冻结版本明细复制为结构化供货行。
+    - 优先继承报价行供货类型快照（不因产品库后续改名漂移）；
+    - 总供货数量 = qty * multiplier * host_qty；
+    - 行金额严格继承原报价逐行舍入金额 * host_qty（不重新按总数量计算避免舍入差额）；
+    - 已有供货行时不覆盖（手工录入优先）。返回复制行数。"""
     if order.supply_lines.exists() or not order.quote_revision_id:
         return 0
+    qrev = order.quote_revision
+    hq = int(qrev.host_qty or 1)
+    gross_final = qrev.pricing_policy == "GROSS_FINAL_V1"
     n = 0
-    for i, ln in enumerate(order.quote_revision.lines.all()):
-        supply_type = ""
-        if ln.product_id:
-            p = ln.product
-            supply_type = (p.supply_type.name if p.supply_type_id else "") or ""
+    for i, ln in enumerate(qrev.lines.select_related("product__supply_type").all()):
+        supply_option_id = ln.supply_option_id
+        supply_type = (ln.supply_type or "").strip()
+        if not supply_type and ln.product_id and ln.product.supply_type_id:
+            supply_option_id = ln.product.supply_type_id
+            supply_type = ln.product.supply_type.name
+        total_qty = ln.qty * ln.multiplier * hq
         OrderSupplyLine.objects.create(
             order=order, sort=i, product_id=ln.product_id,
-            supply_option_id=ln.product.supply_type_id if ln.product_id else None,
+            supply_option_id=supply_option_id,
             supply_type=supply_type, name=ln.name, model=ln.model,
-            spec=(ln.description or "")[:200], qty=ln.qty * ln.multiplier, unit=ln.unit,
+            spec=(ln.description or "")[:200], qty=total_qty, unit=ln.unit,
+            unit_price=ln.unit_price if gross_final else None,
+            tax_rate=ln.tax_rate if gross_final else None,
+            line_net=(ln.line_net * hq) if gross_final else None,
+            line_tax=(ln.line_tax * hq) if gross_final else None,
+            line_gross=(ln.line_gross * hq) if gross_final else None,
         )
         n += 1
     return n
@@ -141,6 +165,7 @@ def _performance_from_order(order: OrderConfirmation, user) -> Performance:
     perf = Performance.objects.create(
         project=p,
         order_confirmation=order,
+        legal_entity=order.legal_entity,
         source="ORDER",
         status="CONFIRMED",
         title=p.name,  # 不含合同编号：标题会进入销售视图与对外案例

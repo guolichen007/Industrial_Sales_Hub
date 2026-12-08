@@ -7,13 +7,14 @@
 - 生成 PDF：至多成功一次；失败时整个事务回滚，草稿保持原样，并在独立事务记录 last_error。
 """
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from apps.common.errors import BusinessError
 from apps.common.money import D, gross_final_line, line_amounts, totals
 from apps.common.pdfkit import canonical_json, read_private, sha256_bytes, store_private
 
-from .models import Quote, QuoteLine, QuoteRevision
+from .models import Quote, QuoteLine, QuotePreset, QuotePresetUse, QuotePresetVersion, QuoteRevision
 from .pdf import TEMPLATE_VERSION, render_quote_pdf
 
 SNAPSHOT_SCHEMA = 4  # R02-03：最终含税口径（旧 schema 3 快照原样读取，不重算）
@@ -161,6 +162,8 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
             note = "；".join(x for x in [note, f"优惠：{pct}%"] if x)
         lines.append({
             "model": ln.model, "name": ln.name, "brand": ln.brand, "description": ln.description,
+            "supply_option_id": ln.supply_option_id, "supply_type": ln.supply_type or "",
+            "price_confirmed": bool(ln.price_confirmed),
             "params_shown": shown, "unit": ln.unit, "qty": _s(ln.qty), "multiplier": _s(ln.multiplier), "qty_total": _qty_text(ln), "unit_price": _s(ln.unit_price),
             "tax_rate": _s(ln.tax_rate), "discount_rate": _s(ln.discount_rate),
             "line_net": _s(ln.line_net), "line_tax": _s(ln.line_tax), "line_gross": _s(ln.line_gross),
@@ -250,11 +253,19 @@ def generate_revision(rev_id: int, user, trial: bool = False) -> QuoteRevision:
             raise BusinessError("该出具主体的报价模板（当前模板版本）尚未经部门负责人签收：只能生成带“试用”水印的试用报价。", code="template_unsigned", http_status=409)
         if signed and trial:
             raise BusinessError("该模板已签收，请直接生成正式 PDF（不再提供试用生成）。", code="already_signed")
+        is_trial = not signed
+        if not is_trial:
+            unconfirmed = [i for i, ln in enumerate(lines_mem, 1) if not ln.price_confirmed]
+            if unconfirmed:
+                raise BusinessError(
+                    f"第 {', '.join(map(str, unconfirmed))} 行尚未确认单价：请录入最终含税单价或明确确认零价后再生成正式 PDF。",
+                    code="unconfirmed_price",
+                    http_status=400,
+                )
         for ln in lines_mem:
             recalc_line(ln, rev.price_basis, rev.pricing_policy)
         t = compute_totals(lines_mem, rev.host_qty)
         rev.total_net, rev.total_tax, rev.total_gross = t["net"], t["tax"], t["gross"]
-        is_trial = not signed
         snap = build_snapshot_from(rev, lines_mem, trial=is_trial, signoff=so)
         try:
             pdf = render_quote_pdf(snap)
@@ -303,41 +314,49 @@ def read_revision_pdf(rev: QuoteRevision) -> bytes:
 
 
 @transaction.atomic
-def create_next_revision(quote: Quote, user) -> QuoteRevision:
-    """复制最新版本为新草稿；旧版本保持不变。"""
+def create_next_revision(quote: Quote, user, source_revision_id=None) -> QuoteRevision:
+    """复制指定已冻结版本（或默认最新版本）为新草稿；旧版本保持不变。"""
     quote = Quote.objects.select_for_update().get(pk=quote.pk)
     if quote.status == "CANCELLED":
         raise BusinessError("已取消的报价不能新建版本。", code="cancelled")
     latest = QuoteRevision.objects.select_for_update().filter(quote=quote).order_by("-version").first()
     if latest and latest.status == QuoteRevision.DRAFT:
         raise BusinessError(f"V{latest.version} 仍是草稿，可直接编辑，无需新建版本。", code="draft_exists")
+    if source_revision_id is not None:
+        source = QuoteRevision.objects.select_for_update().filter(quote=quote, pk=source_revision_id).first()
+        if source is None:
+            raise BusinessError("指定的历史版本不存在或不属于当前报价。", code="not_found", http_status=404)
+        if source.status != QuoteRevision.GENERATED:
+            raise BusinessError("只能从已冻结（已生成）的历史版本复制。", code="not_frozen", http_status=400)
+    else:
+        source = latest
     new = QuoteRevision.objects.create(
         quote=quote,
         version=(latest.version + 1) if latest else 1,
         quote_date=timezone.localdate(),
-        valid_days=latest.valid_days if latest else 30,
-        delivery_terms=latest.delivery_terms if latest else "",
-        payment_terms=latest.payment_terms if latest else "",
-        terms=latest.terms if latest else quote.legal_entity.default_terms,
-        remark=latest.remark if latest else "",
-        show_upper_amount=latest.show_upper_amount if latest else True,
-        ref_copper_price=latest.ref_copper_price if latest else "",
-        ref_exchange_rate=latest.ref_exchange_rate if latest else "",
-        ref_valid_until=latest.ref_valid_until if latest else None,
-        ref_note=latest.ref_note if latest else "",
-        warranty=latest.warranty if latest else "",
-        host_qty=latest.host_qty if latest else 1,
-        host_label=latest.host_label if latest else "",
+        valid_days=source.valid_days if source else 30,
+        delivery_terms=source.delivery_terms if source else "",
+        payment_terms=source.payment_terms if source else "",
+        terms=source.terms if source else quote.legal_entity.default_terms,
+        remark=source.remark if source else "",
+        show_upper_amount=source.show_upper_amount if source else True,
+        ref_copper_price=source.ref_copper_price if source else "",
+        ref_exchange_rate=source.ref_exchange_rate if source else "",
+        ref_valid_until=source.ref_valid_until if source else None,
+        ref_note=source.ref_note if source else "",
+        warranty=source.warranty if source else "",
+        host_qty=source.host_qty if source else 1,
+        host_label=source.host_label if source else "",
         price_basis=quote.legal_entity.price_basis,
-        # R02-03：V2 继承上一版发件人（可再改）与定价策略
-        pricing_policy=latest.pricing_policy if latest else QuoteRevision.PRICING_GROSS_FINAL,
-        sender_name=latest.sender_name if latest else "",
-        sender_phone=latest.sender_phone if latest else "",
-        sender_email=latest.sender_email if latest else "",
+        # R02-03：新版本继承来源发件人（可再改）与定价策略
+        pricing_policy=source.pricing_policy if source else QuoteRevision.PRICING_GROSS_FINAL,
+        sender_name=source.sender_name if source else "",
+        sender_phone=source.sender_phone if source else "",
+        sender_email=source.sender_email if source else "",
         created_by=user,
     )
-    if latest:
-        for ln in QuoteLine.objects.filter(revision=latest).order_by("sort", "id"):
+    if source:
+        for ln in QuoteLine.objects.filter(revision=source).order_by("sort", "id"):
             ln.pk = None
             ln.id = None
             ln.revision = new
@@ -345,3 +364,346 @@ def create_next_revision(quote: Quote, user) -> QuoteRevision:
         recalc_revision(new)
     quote.save(update_fields=["updated_at"])
     return new
+
+
+# ============================================================ R03-02 报价模板库与历史报价复制
+def _clean_preset_line(raw: dict) -> dict:
+    """规范化单条模板明细（仅保留可复用业务字段，金额与数量为 Decimal 字符串）。"""
+    qty = D(raw.get("qty", "1"))
+    mult = D(raw.get("multiplier", "1"))
+    price = D(raw.get("unit_price", "0"))
+    tax = D(raw.get("tax_rate", "0.13"))
+    if qty < 0 or mult <= 0 or price < 0 or not (D("0") <= tax < D("1")):
+        raise BusinessError("模板明细的数量/乘数/单价/税率不合法。", code="bad_preset_line", http_status=400)
+    params = raw.get("params") if isinstance(raw.get("params"), list) else []
+    vis = raw.get("visible_param_keys") if isinstance(raw.get("visible_param_keys"), list) else []
+    return {
+        "product_id": raw.get("product_id"),
+        "supply_option_id": raw.get("supply_option_id"),
+        "supply_type": str(raw.get("supply_type") or "")[:60],
+        "model": str(raw.get("model") or "—")[:80],
+        "name": str(raw.get("name") or "")[:100],
+        "brand": str(raw.get("brand") or "")[:40],
+        "description": str(raw.get("description") or ""),
+        "params": params[:60],
+        "visible_param_keys": [str(x) for x in vis],
+        "qty": _s(qty),
+        "multiplier": _s(mult),
+        "unit": str(raw.get("unit") or "台")[:10],
+        "unit_price": _s(price),
+        "tax_rate": _s(tax),
+        "price_confirmed": bool(raw.get("price_confirmed", True)),
+    }
+
+
+def validate_preset_payload(raw: dict, kind: str) -> dict:
+    """校验并清洗模板快照，确保绝不混入客户/项目/编号/发件人/银行账号等非复用数据。"""
+    if not isinstance(raw, dict):
+        raise BusinessError("模板内容格式错误。", code="bad_payload", http_status=400)
+    if kind not in (QuotePreset.FULL, QuotePreset.TERMS_ONLY):
+        raise BusinessError("模板类型仅支持 FULL 或 TERMS_ONLY。", code="bad_kind", http_status=400)
+    comm = raw.get("commercial") if isinstance(raw.get("commercial"), dict) else {}
+    valid_days = int(comm.get("valid_days") or 30)
+    host_qty = int(comm.get("host_qty") or 1)
+    if not (1 <= valid_days <= 365) or not (1 <= host_qty <= 999):
+        raise BusinessError("模板有效期或整单台数超出允许范围。", code="bad_commercial", http_status=400)
+    lines = []
+    if kind == QuotePreset.FULL:
+        raw_lines = raw.get("lines") or []
+        if not isinstance(raw_lines, list) or len(raw_lines) > 300:
+            raise BusinessError("模板明细应为列表（最多 300 行）。", code="bad_preset_line", http_status=400)
+        lines = [_clean_preset_line(x) for x in raw_lines if isinstance(x, dict)]
+    return {
+        "schema_version": 1,
+        "kind": kind,
+        "pricing_policy": QuoteRevision.PRICING_GROSS_FINAL,
+        "commercial": {
+            "valid_days": valid_days,
+            "delivery_terms": str(comm.get("delivery_terms") or "")[:200],
+            "payment_terms": str(comm.get("payment_terms") or "")[:200],
+            "warranty": str(comm.get("warranty") or "")[:100],
+            "terms": str(comm.get("terms") or ""),
+            "host_qty": host_qty,
+            "host_label": str(comm.get("host_label") or "")[:20],
+        },
+        "lines": lines,
+    }
+
+
+def build_preset_payload_from_revision(rev: QuoteRevision, kind: str) -> dict:
+    """从报价版本提取不可变模板快照（GENERATED 读冻结 snapshot；DRAFT 读当前草稿）。"""
+    if rev.is_trial:
+        raise BusinessError("试用报价（模板未签收）不能作为常用模板来源。", code="trial_quote", http_status=400)
+    if kind == QuotePreset.FULL and rev.pricing_policy != QuoteRevision.PRICING_GROSS_FINAL:
+        raise BusinessError("历史旧口径报价不能直接保存为含价完整模板；请保存为仅商务条款模板或先转为新含税口径。", code="legacy_pricing_policy", http_status=400)
+    if rev.status == QuoteRevision.GENERATED and rev.snapshot:
+        snap = rev.snapshot
+        commercial = {
+            "valid_days": snap.get("valid_days", rev.valid_days),
+            "delivery_terms": snap.get("delivery_terms", ""),
+            "payment_terms": snap.get("payment_terms", ""),
+            "warranty": snap.get("warranty", ""),
+            "terms": snap.get("terms", ""),
+            "host_qty": snap.get("host_qty", 1),
+            "host_label": snap.get("host_label", ""),
+        }
+        lines = []
+        if kind == QuotePreset.FULL:
+            # 冻结快照中的 params_shown / lines 补齐来自数据库不可变行的完整 params（快照与冻结行均为只读）
+            db_lines = list(QuoteLine.objects.filter(revision=rev).order_by("sort", "id"))
+            snap_lines = snap.get("lines") or []
+            for idx, sl in enumerate(snap_lines):
+                dl = db_lines[idx] if idx < len(db_lines) else None
+                lines.append({
+                    "product_id": sl.get("product_id"),
+                    "supply_option_id": sl.get("supply_option_id") if "supply_option_id" in sl else (dl.supply_option_id if dl else None),
+                    "supply_type": sl.get("supply_type") if "supply_type" in sl else (dl.supply_type if dl else ""),
+                    "model": sl.get("model", "—"),
+                    "name": sl.get("name", ""),
+                    "brand": sl.get("brand", ""),
+                    "description": sl.get("description", ""),
+                    "params": dl.params if dl else sl.get("params_shown", []),
+                    "visible_param_keys": dl.visible_param_keys if dl else [p.get("key") for p in sl.get("params_shown", []) if p.get("key")],
+                    "qty": sl.get("qty", "1"),
+                    "multiplier": sl.get("multiplier", "1"),
+                    "unit": sl.get("unit", "台"),
+                    "unit_price": sl.get("unit_price", "0"),
+                    "tax_rate": sl.get("tax_rate", "0.13"),
+                    "price_confirmed": sl.get("price_confirmed", True),
+                })
+    else:
+        commercial = {
+            "valid_days": rev.valid_days,
+            "delivery_terms": rev.delivery_terms,
+            "payment_terms": rev.payment_terms,
+            "warranty": rev.warranty,
+            "terms": rev.terms,
+            "host_qty": rev.host_qty,
+            "host_label": rev.host_label,
+        }
+        lines = []
+        if kind == QuotePreset.FULL:
+            for ln in QuoteLine.objects.filter(revision=rev).order_by("sort", "id"):
+                lines.append({
+                    "product_id": ln.product_id,
+                    "supply_option_id": ln.supply_option_id,
+                    "supply_type": ln.supply_type,
+                    "model": ln.model,
+                    "name": ln.name,
+                    "brand": ln.brand,
+                    "description": ln.description,
+                    "params": ln.params,
+                    "visible_param_keys": ln.visible_param_keys,
+                    "qty": _s(ln.qty),
+                    "multiplier": _s(ln.multiplier),
+                    "unit": ln.unit,
+                    "unit_price": _s(ln.unit_price),
+                    "tax_rate": _s(ln.tax_rate),
+                    "price_confirmed": bool(ln.price_confirmed),
+                })
+    return validate_preset_payload({"commercial": commercial, "lines": lines}, kind)
+
+
+@transaction.atomic
+def create_preset_version(preset: QuotePreset, payload: dict, user, source_rev=None) -> QuotePresetVersion:
+    """为模板新增不可变版本并推进 current_version。"""
+    locked = QuotePreset.objects.select_for_update().get(pk=preset.pk)
+    clean = validate_preset_payload(payload, locked.kind)
+    ver = locked.current_version + 1
+    pv = QuotePresetVersion.objects.create(
+        preset=locked,
+        version=ver,
+        schema_version=clean.get("schema_version", 1),
+        payload=clean,
+        source_quote_revision=source_rev,
+        created_by=user,
+    )
+    locked.current_version = ver
+    locked.save(update_fields=["current_version", "updated_at"])
+    return pv
+
+
+def _validate_target_quote_parties(data: dict):
+    from apps.organizations.models import Account, Contact, LegalEntity
+    from apps.projects.models import Project
+
+    ent = LegalEntity.objects.filter(pk=data.get("legal_entity")).first()
+    if not ent:
+        raise BusinessError("请选择出具公司。", code="entity_required", http_status=400)
+    if not ent.active:
+        raise BusinessError("出具公司已停用。", code="entity_inactive", http_status=400)
+    rec = Account.objects.filter(pk=data.get("recipient")).first()
+    if not rec:
+        raise BusinessError("请选择接收客户。", code="recipient_required", http_status=400)
+    contact = None
+    if data.get("recipient_contact"):
+        contact = Contact.objects.filter(pk=data["recipient_contact"]).first()
+        if not contact or contact.account_id != rec.id:
+            raise BusinessError("联系人不属于所选接收客户。", code="bad_contact", http_status=400)
+    proj = None
+    if data.get("project"):
+        proj = Project.objects.filter(pk=data["project"]).first()
+        if not proj:
+            raise BusinessError("所选项目不存在。", code="not_found", http_status=404)
+    title = str(data.get("title") or "")[:150]
+    return ent, rec, contact, proj, title
+
+
+@transaction.atomic
+def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quote:
+    """使用模板创建全新报价（V1 草稿）并原子累计使用次数。"""
+    from apps.common.retry import create_with_code
+
+    preset = QuotePreset.objects.select_for_update().get(pk=preset_id)
+    if not preset.active:
+        raise BusinessError("该报价模板已停用，不能使用。", code="preset_inactive", http_status=400)
+    ver_num = data.get("version") or preset.current_version
+    pv = QuotePresetVersion.objects.filter(preset=preset, version=ver_num).first()
+    if not pv:
+        raise BusinessError("模板版本不存在。", code="not_found", http_status=404)
+
+    ent, rec, contact, proj, title = _validate_target_quote_parties(data)
+    same_entity = ent.id == preset.legal_entity_id
+    # 跨公司默认不继承价格，必须显式 copy_prices=True
+    if "copy_prices" in data and data["copy_prices"] is not None:
+        copy_prices = data["copy_prices"] in (True, "true", "1", 1)
+    else:
+        copy_prices = same_entity
+
+    payload = pv.payload or {}
+    comm = payload.get("commercial") or {}
+    terms_text = comm.get("terms") if same_entity else (ent.default_terms or comm.get("terms") or "")
+
+    def _create(code):
+        q = Quote.objects.create(
+            code=code, project=proj, recipient=rec, recipient_contact=contact,
+            legal_entity=ent, title=title, owner=user,
+        )
+        rev = QuoteRevision.objects.create(
+            quote=q, version=1, quote_date=timezone.localdate(),
+            valid_days=int(comm.get("valid_days") or 30),
+            delivery_terms=comm.get("delivery_terms") or "",
+            payment_terms=comm.get("payment_terms") or "",
+            warranty=comm.get("warranty") or "",
+            terms=terms_text,
+            host_qty=int(comm.get("host_qty") or 1),
+            host_label=comm.get("host_label") or "",
+            price_basis=ent.price_basis,
+            pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
+            sender_name=ent.default_sender_name,
+            sender_phone=ent.default_sender_phone,
+            sender_email=ent.default_sender_email,
+            created_by=user,
+        )
+        if preset.kind == QuotePreset.FULL:
+            from apps.organizations.models import BusinessOption
+            from apps.products.models import Product
+
+            for idx, ln in enumerate(payload.get("lines") or [], 1):
+                pid = ln.get("product_id")
+                if pid and not Product.objects.filter(pk=pid).exists():
+                    pid = None
+                soid = ln.get("supply_option_id")
+                if soid and not BusinessOption.objects.filter(pk=soid).exists():
+                    soid = None
+                if copy_prices:
+                    unit_price = D(ln.get("unit_price", "0"))
+                    price_confirmed = bool(ln.get("price_confirmed", True))
+                else:
+                    unit_price = D("0")
+                    price_confirmed = False
+                QuoteLine.objects.create(
+                    revision=rev, sort=idx, product_id=pid,
+                    supply_option_id=soid, supply_type=ln.get("supply_type") or "",
+                    model=ln.get("model") or "—", name=ln.get("name") or "",
+                    brand=ln.get("brand") or "", description=ln.get("description") or "",
+                    params=ln.get("params") or [], visible_param_keys=ln.get("visible_param_keys") or [],
+                    unit=ln.get("unit") or "台", qty=D(ln.get("qty", "1")),
+                    multiplier=D(ln.get("multiplier", "1")), unit_price=unit_price,
+                    price_confirmed=price_confirmed, tax_rate=D(ln.get("tax_rate", "0.13")),
+                )
+            recalc_revision(rev)
+        QuotePresetUse.objects.create(
+            preset_version=pv, target_quote=q, target_revision=rev,
+            used_by=user, request_id=(request_id or "")[:80],
+        )
+        QuotePreset.objects.filter(pk=preset.pk).update(
+            usage_count=F("usage_count") + 1,
+            last_used_at=timezone.now(),
+        )
+        return q
+
+    return create_with_code(lambda: next_quote_code_for(ent), _create)
+
+
+@transaction.atomic
+def copy_quote_from_revision(source_rev_id: int, data: dict, user) -> Quote:
+    """从指定历史已冻结报价版本创建全新报价（新编号、V1 草稿）。"""
+    from apps.common.retry import create_with_code
+
+    src = QuoteRevision.objects.select_related("quote__legal_entity").filter(pk=source_rev_id).first()
+    if not src:
+        raise BusinessError("来源报价版本不存在。", code="not_found", http_status=404)
+    if src.status != QuoteRevision.GENERATED:
+        raise BusinessError("只能从已生成（冻结）的历史报价版本复制。", code="not_frozen", http_status=400)
+    if src.is_trial:
+        raise BusinessError("试用报价（模板未签收）不能作为历史复制来源。", code="trial_quote", http_status=400)
+    if src.quote.status == "CANCELLED":
+        raise BusinessError("已取消的报价不能复制。", code="cancelled", http_status=400)
+
+    ent, rec, contact, proj, title = _validate_target_quote_parties(data)
+    same_entity = ent.id == src.quote.legal_entity_id
+    if "copy_prices" in data and data["copy_prices"] is not None:
+        copy_prices = data["copy_prices"] in (True, "true", "1", 1)
+    else:
+        copy_prices = same_entity
+
+    if copy_prices and src.pricing_policy != QuoteRevision.PRICING_GROSS_FINAL:
+        raise BusinessError(
+            "来源版本为历史旧计价口径（LEGACY），不能直接静默转换为最终含税单价；请取消勾选继承价格（copy_prices=false）后人工确认含税单价。",
+            code="legacy_pricing_policy",
+            http_status=400,
+        )
+
+    def _create(code):
+        q = Quote.objects.create(
+            code=code, project=proj, recipient=rec, recipient_contact=contact,
+            legal_entity=ent, title=title or src.quote.title, owner=user,
+        )
+        rev = QuoteRevision.objects.create(
+            quote=q, version=1, quote_date=timezone.localdate(),
+            valid_days=src.valid_days,
+            delivery_terms=src.delivery_terms if same_entity else "",
+            payment_terms=src.payment_terms if same_entity else "",
+            warranty=src.warranty if same_entity else "",
+            terms=src.terms if same_entity else ent.default_terms,
+            host_qty=src.host_qty,
+            host_label=src.host_label,
+            show_upper_amount=src.show_upper_amount,
+            price_basis=ent.price_basis,
+            pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
+            sender_name=(src.sender_name or ent.default_sender_name) if same_entity else ent.default_sender_name,
+            sender_phone=(src.sender_phone or ent.default_sender_phone) if same_entity else ent.default_sender_phone,
+            sender_email=(src.sender_email or ent.default_sender_email) if same_entity else ent.default_sender_email,
+            created_by=user,
+        )
+        for idx, ln in enumerate(QuoteLine.objects.filter(revision=src).order_by("sort", "id"), 1):
+            if copy_prices:
+                unit_price = ln.unit_price
+                price_confirmed = bool(ln.price_confirmed)
+            else:
+                unit_price = D("0")
+                price_confirmed = False
+            QuoteLine.objects.create(
+                revision=rev, sort=idx, product_id=ln.product_id,
+                supply_option_id=ln.supply_option_id, supply_type=ln.supply_type,
+                model=ln.model, name=ln.name, brand=ln.brand, description=ln.description,
+                params=ln.params, visible_param_keys=ln.visible_param_keys,
+                unit=ln.unit, qty=ln.qty, multiplier=ln.multiplier,
+                unit_price=unit_price, price_confirmed=price_confirmed,
+                tax_rate=ln.tax_rate, remark=ln.remark,
+            )
+        recalc_revision(rev)
+        return q
+
+    return create_with_code(lambda: next_quote_code_for(ent), _create)

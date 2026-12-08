@@ -1,7 +1,7 @@
 from decimal import Decimal
 from urllib.parse import quote as urlquote
 
-from django.db.models import Q
+from django.db.models import F, Q
 from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import serializers, viewsets
@@ -18,7 +18,7 @@ from apps.common.roles import HasCap, can, role_of
 from apps.products.models import Product
 
 from . import services
-from .models import Quote, QuoteLine, QuoteRevision
+from .models import Quote, QuoteLine, QuotePreset, QuotePresetVersion, QuoteRevision
 
 STATUS_FLOW = {
     "DRAFT": {"CANCELLED"},
@@ -34,7 +34,7 @@ STATUS_LABELS = dict(Quote._meta.get_field("status").choices)
 class QuoteLineSerializer(serializers.ModelSerializer):
     class Meta:
         model = QuoteLine
-        fields = ["id", "sort", "product", "model", "name", "brand", "description", "params", "visible_param_keys", "unit", "qty", "multiplier", "unit_price", "tax_rate", "discount_rate", "line_net", "line_tax", "line_gross", "remark"]
+        fields = ["id", "sort", "product", "supply_option", "supply_type", "model", "name", "brand", "description", "params", "visible_param_keys", "unit", "qty", "multiplier", "unit_price", "price_confirmed", "tax_rate", "discount_rate", "line_net", "line_tax", "line_gross", "remark"]
         read_only_fields = ["line_net", "line_tax", "line_gross", "product"]
 
     def validate(self, data):
@@ -315,20 +315,19 @@ class QuoteViewSet(viewsets.ModelViewSet):
         finance = role_of(request.user) == "FINANCE"
         if not (full or finance):
             raise PermissionDenied()
-        from apps.products.models import Product
-        from apps.products.views import ProductSerializer
+        from apps.products.services import create_product
 
-        keys = ("sku", "model", "name", "brand", "drawing_no", "unit", "tax_rate", "base_price", "technical_desc", "params", "category") if full else ("sku", "model", "name", "brand", "unit", "tax_rate", "base_price", "category")
+        keys = ("sku", "model", "name", "brand", "supply_type", "drawing_no", "unit", "tax_rate", "base_price", "technical_desc", "params", "category") if full else ("sku", "model", "name", "brand", "supply_type", "unit", "tax_rate", "base_price", "category")
         data = {k: v for k, v in request.data.items() if k in keys}
 
         def _build():
-            if Product.objects.filter(sku__iexact=str(data.get("sku", "")).strip()).exists():
-                raise BusinessError(f"型号编码 {data.get('sku')} 已存在", code="duplicate_sku", http_status=409)
-            s = ProductSerializer(data=data)
-            s.is_valid(raise_exception=True)
-            p = s.save(created_by=request.user)
+            p = create_product(data, request.user, enforce_brand=True)
             audit(request, "create", "product", p.id, f"报价内快速新增产品 {p.sku}" + ("（财务受限口径）" if finance else ""))
-            return {"id": p.id, "sku": p.sku, "model": p.model, "name": p.name}
+            return {
+                "id": p.id, "sku": p.sku, "model": p.model, "name": p.name, "brand": p.brand,
+                "category": p.category_id, "supply_type": p.supply_type_id,
+                "supply_type_name": p.supply_type.name if p.supply_type_id else "",
+            }
 
         return _idempotent(request, "quick-create-product", data, _build)
 
@@ -396,9 +395,37 @@ class QuoteViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def revisions(self, request, pk=None):
         q = self.get_object()
-        rev = services.create_next_revision(q, request.user)
-        audit(request, "new_revision", "quote", q.id, f"创建新版本 {rev.code}")
+        src_id = int_param(request.data.get("source_revision_id"), "source_revision_id") if isinstance(request.data, dict) else None
+        rev = services.create_next_revision(q, request.user, source_revision_id=src_id)
+        audit(request, "new_revision", "quote", q.id, f"创建新版本 {rev.code}" + (f"（复制自版本 #{src_id}）" if src_id else ""))
         return Response(RevisionSerializer(rev).data, status=201)
+
+    @action(detail=False, methods=["post"], url_path="copy-from-revision")
+    def copy_from_revision(self, request):
+        """R03-02：从历史已冻结报价版本创建全新报价（新编号、V1 草稿、幂等）。"""
+        src_id = int_param(request.data.get("source_revision_id"), "source_revision_id", required=True)
+        payload = {k: v for k, v in request.data.items() if k in ("source_revision_id", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
+
+        def _build():
+            q = services.copy_quote_from_revision(src_id, payload, request.user)
+            audit(request, "copy_from_revision", "quote", q.id, f"从历史报价版本 #{src_id} 复制新建报价 {q.code}")
+            return _json_safe(QuoteSerializer(q).data)
+
+        return _idempotent(request, "quote-copy-from-revision", payload, _build)
+
+
+def _json_safe(data):
+    import json
+
+    from django.core.serializers.json import DjangoJSONEncoder
+
+    class Enc(DjangoJSONEncoder):
+        def default(self, o):
+            if isinstance(o, Decimal):
+                return str(o)
+            return super().default(o)
+
+    return json.loads(json.dumps(data, cls=Enc))
 
 
 def _fresh(rev_id):
@@ -449,23 +476,51 @@ class RevisionViewSet(viewsets.GenericViewSet):
         # R02-03：新口径行编辑只接收最终含税单价，禁止经旧 discount_rate 参数绕过策略
         if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in data:
             raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
+        has_price = "unit_price" in request.data and request.data.get("unit_price") not in (None, "")
+        explicit_confirmed = request.data.get("price_confirmed")
         pid = int_param(request.data.get("product"), "product")
         if pid is not None:
-            prod = Product.objects.filter(pk=pid).first()
+            prod = Product.objects.select_related("supply_type").filter(pk=pid).first()
             if not prod:
                 raise BusinessError("产品不存在", code="not_found", http_status=404)
             if not prod.active:
                 raise BusinessError("产品已停用，不能加入新报价", code="inactive_product")
-            # 从产品库复制，之后与产品库解耦；临时改价不回写产品库
-            defaults = {"model": prod.model, "name": prod.name, "brand": prod.brand, "description": prod.technical_desc, "params": prod.params,
-                        "visible_param_keys": [p["key"] for p in prod.params], "unit": prod.unit, "unit_price": str(prod.base_price), "tax_rate": str(prod.tax_rate)}
+            # 从产品库复制，之后与产品库解耦；R03-01：复制供货类型快照，且新 GROSS_FINAL_V1 不把旧参考价当权威单价
+            defaults = {
+                "model": prod.model, "name": prod.name, "brand": prod.brand, "description": prod.technical_desc,
+                "params": prod.params, "visible_param_keys": [p["key"] for p in prod.params],
+                "unit": prod.unit, "tax_rate": str(prod.tax_rate),
+                "supply_option": prod.supply_type_id,
+                "supply_type": prod.supply_type.name if prod.supply_type_id else "",
+            }
             for k, v in defaults.items():
-                data.setdefault(k, v)
+                if data.get(k) in (None, ""):
+                    data[k] = v
+            if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL:
+                if not has_price:
+                    data["unit_price"] = "0"
+                    data["price_confirmed"] = explicit_confirmed in (True, "true", "1", 1)
+                else:
+                    data["price_confirmed"] = False if explicit_confirmed in (False, "false", "0", 0) else True
+            else:
+                if not has_price:
+                    data["unit_price"] = str(prod.base_price)
+                data.setdefault("price_confirmed", True)
         else:
             if not str(data.get("name", "")).strip():
                 raise serializers.ValidationError({"name": "非标项需填写名称"})
             data.setdefault("model", "—")
-            data.setdefault("unit_price", "0")
+            if not has_price:
+                data["unit_price"] = "0"
+                data["price_confirmed"] = explicit_confirmed in (True, "true", "1", 1)
+            else:
+                data["price_confirmed"] = False if explicit_confirmed in (False, "false", "0", 0) else True
+            if data.get("supply_option") and not data.get("supply_type"):
+                from apps.organizations.models import BusinessOption
+
+                opt = BusinessOption.objects.filter(pk=data["supply_option"], kind="SUPPLY_TYPE").first()
+                if opt:
+                    data["supply_type"] = opt.name
         data.setdefault("qty", "1")
         if "visible_param_keys" not in data and isinstance(data.get("params"), list):
             # 手工行：默认显示全部填写的参数（与从产品库加入的行一致）
@@ -494,8 +549,18 @@ class RevisionViewSet(viewsets.GenericViewSet):
         else:
             if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in request.data:
                 raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
-            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "tax_rate", "discount_rate", "unit", "remark", "visible_param_keys", "params")}
-            s = QuoteLineSerializer(ln, data={k: v for k, v in request.data.items() if k != "expected_version"}, partial=True)
+            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "price_confirmed", "supply_type", "tax_rate", "discount_rate", "unit", "remark", "visible_param_keys", "params")}
+            payload = {k: v for k, v in request.data.items() if k != "expected_version"}
+            # R03-01：用户明确录入单价时自动置 price_confirmed=True（除非显式传 False）
+            if "unit_price" in payload and payload["unit_price"] not in (None, "") and "price_confirmed" not in payload:
+                payload["price_confirmed"] = True
+            if payload.get("supply_option") and "supply_type" not in payload:
+                from apps.organizations.models import BusinessOption
+
+                opt = BusinessOption.objects.filter(pk=payload["supply_option"], kind="SUPPLY_TYPE").first()
+                if opt:
+                    payload["supply_type"] = opt.name
+            s = QuoteLineSerializer(ln, data=payload, partial=True)
             s.is_valid(raise_exception=True)
             s.save()
             changed = sorted(k for k in s.validated_data if before.get(k, None) != str(getattr(ln, k)))
@@ -516,16 +581,26 @@ class RevisionViewSet(viewsets.GenericViewSet):
         ln = QuoteLine.objects.filter(revision=rev, pk=int_param(request.data.get("line"), "line", required=True)).first()
         if not ln:
             raise BusinessError("报价行不存在", code="not_found", http_status=404)
-        sku = str_param(request.data.get("sku"), "sku", 60, required=True)
+        sku = str_param(request.data.get("sku"), "sku", 60) or ""
         cat = int_param(request.data.get("category"), "category", required=True)
-        from apps.products.models import ProductCategory
+        from apps.products.services import create_product
 
-        if not ProductCategory.objects.filter(pk=cat).exists():
-            raise serializers.ValidationError({"category": "类别不存在"})
-        if Product.objects.filter(sku__iexact=sku).exists():
-            raise BusinessError(f"型号编码 {sku} 已存在", code="duplicate_sku")
-        p = Product.objects.create(sku=sku, model=ln.model, name=ln.name, brand=ln.brand, category_id=cat, unit=ln.unit, tax_rate=ln.tax_rate,
-                                   base_price=ln.unit_price, technical_desc=ln.description, params=ln.params, created_by=request.user)
+        p = create_product(
+            {
+                "sku": sku,
+                "model": ln.model,
+                "name": ln.name,
+                "brand": ln.brand,
+                "category": cat,
+                "supply_type": ln.supply_option_id,
+                "unit": ln.unit,
+                "tax_rate": ln.tax_rate,
+                "base_price": ln.unit_price,
+                "technical_desc": ln.description,
+                "params": ln.params,
+            },
+            request.user,
+        )
         audit(request, "create", "product", p.id, f"由报价行新增产品 {p.sku}")
         return Response({"id": p.id, "sku": p.sku}, status=201)
 
@@ -628,6 +703,35 @@ class RevisionViewSet(viewsets.GenericViewSet):
         resp["X-Content-SHA256"] = rev.pdf_sha256
         return resp
 
+    @action(detail=True, methods=["get"])
+    def xlsx(self, request, pk=None):
+        """R03-03：导出报价单 Excel（已冻结版本用 snapshot；草稿用 build_snapshot）。"""
+        from apps.common.pdfkit import canonical_json, sha256_bytes
+
+        from .xlsx import render_quote_xlsx
+
+        rev = self.get_object()
+        if rev.status == QuoteRevision.GENERATED and rev.snapshot:
+            snap = rev.snapshot
+            snap_sha = rev.snapshot_sha256 or sha256_bytes(canonical_json(snap))
+        else:
+            services.recalc_revision(rev, save=False)
+            signed, _so = services.signoff_state(rev.quote.legal_entity)
+            snap = services.build_snapshot(rev)
+            snap["trial"] = not signed
+            snap_sha = sha256_bytes(canonical_json(snap))
+        data = render_quote_xlsx(snap, status=rev.status, snapshot_sha256=snap_sha)
+        digest = sha256_bytes(data)
+        audit(request, "download_xlsx", "quote_revision", rev.id, f"导出报价 Excel {rev.code}", {"xlsx_sha256": digest, "status": rev.status})
+        resp = HttpResponse(data, content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        prefix = "草稿-" if rev.status != QuoteRevision.GENERATED else ("试用-" if rev.is_trial else "")
+        ascii_prefix = "DRAFT-" if rev.status != QuoteRevision.GENERATED else ("TRIAL-" if rev.is_trial else "")
+        fname = f"{prefix}{rev.code}.xlsx"
+        ascii_name = f"{ascii_prefix}{rev.code}.xlsx"
+        resp["Content-Disposition"] = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{urlquote(fname)}'
+        resp["X-Content-SHA256"] = digest
+        return resp
+
 
 def quote_summary_for(user, project):
     """项目详情中的报价摘要：仅报价权限角色（D2：销售/财务/管理员一律空列表）。"""
@@ -674,6 +778,172 @@ class PriceHistoryView(APIView):
                          "qty": str(ln.qty), "multiplier": str(ln.multiplier), "unit_price": str(ln.unit_price), "price_basis": r.price_basis, "tax_rate": str(ln.tax_rate),
                          "discount_rate": str(ln.discount_rate), "line_net": str(ln.line_net), "line_gross": str(ln.line_gross)})
         return Response(rows)
+
+
+class QuotePresetViewSet(viewsets.GenericViewSet):
+    """R03-02：报价常用模板库（完整报价模板 / 仅商务条款模板）。版本不可变，停用代替删除。"""
+
+    permission_classes = [HasCap.of("quote.access")]
+    http_method_names = ["get", "post", "patch"]
+
+    def get_queryset(self):
+        return QuotePreset.objects.select_related("legal_entity", "created_by").prefetch_related("versions")
+
+    def _serialize(self, preset, include_versions=False):
+        latest = next((v for v in preset.versions.all() if v.version == preset.current_version), None)
+        payload = latest.payload if latest else {}
+        lines = payload.get("lines") or []
+        out = {
+            "id": preset.id,
+            "name": preset.name,
+            "legal_entity": preset.legal_entity_id,
+            "legal_entity_name": preset.legal_entity.short_name,
+            "kind": preset.kind,
+            "kind_label": preset.get_kind_display(),
+            "active": preset.active,
+            "current_version": preset.current_version,
+            "usage_count": preset.usage_count,
+            "last_used_at": preset.last_used_at,
+            "created_by_name": preset.created_by.name if preset.created_by else "",
+            "created_at": preset.created_at,
+            "updated_at": preset.updated_at,
+            "line_count": len(lines),
+            "supply_types": list(dict.fromkeys(ln.get("supply_type") for ln in lines if ln.get("supply_type"))),
+            "brands": list(dict.fromkeys(ln.get("brand") for ln in lines if ln.get("brand"))),
+            "models": [ln.get("model") for ln in lines[:6] if ln.get("model")],
+            "payload": payload,
+        }
+        if include_versions:
+            out["versions"] = [
+                {
+                    "id": v.id,
+                    "version": v.version,
+                    "schema_version": v.schema_version,
+                    "source_quote_revision": v.source_quote_revision_id,
+                    "created_by_name": v.created_by.name if v.created_by else "",
+                    "created_at": v.created_at,
+                    "payload": v.payload,
+                }
+                for v in preset.versions.all()
+            ]
+        return out
+
+    def list(self, request):
+        qs = self.get_queryset()
+        p = request.query_params
+        if (v := int_param(p.get("legal_entity"), "legal_entity")) is not None:
+            qs = qs.filter(legal_entity_id=v)
+        if (k := p.get("kind")) in (QuotePreset.FULL, QuotePreset.TERMS_ONLY):
+            qs = qs.filter(kind=k)
+        if p.get("active") in ("0", "1"):
+            qs = qs.filter(active=p["active"] == "1")
+        for f, lookup in (
+            ("date_from", "created_at__date__gte"),
+            ("date_to", "created_at__date__lte"),
+            ("used_from", "last_used_at__date__gte"),
+            ("used_to", "last_used_at__date__lte"),
+        ):
+            if d := p.get(f):
+                try:
+                    qs = qs.filter(**{lookup: timezone.datetime.fromisoformat(d).date()})
+                except ValueError:
+                    raise serializers.ValidationError({f: "日期格式应为 YYYY-MM-DD"})
+        qs = qs.order_by("-usage_count", F("last_used_at").desc(nulls_last=True), "-updated_at")
+        q_kw = (str_param(p.get("q"), "q", 100) or "").lower()
+        st_kw = (str_param(p.get("supply_type"), "supply_type", 60) or "").lower()
+        out = []
+        for preset in qs[:300]:
+            item = self._serialize(preset)
+            lines = (item.get("payload") or {}).get("lines") or []
+            if st_kw:
+                if not any(st_kw in (ln.get("supply_type") or "").lower() for ln in lines):
+                    continue
+            if q_kw:
+                hay = " ".join(
+                    [item["name"], item["legal_entity_name"]]
+                    + [f"{ln.get('name', '')} {ln.get('model', '')} {ln.get('brand', '')} {ln.get('supply_type', '')}" for ln in lines]
+                ).lower()
+                if q_kw not in hay:
+                    continue
+            out.append(item)
+        return Response(out)
+
+    def retrieve(self, request, pk=None):
+        return Response(self._serialize(self.get_object(), include_versions=True))
+
+    def create(self, request):
+        from apps.organizations.models import LegalEntity
+
+        name = str_param(request.data.get("name"), "name", 120, required=True)
+        kind = str(request.data.get("kind") or QuotePreset.FULL)
+        if kind not in (QuotePreset.FULL, QuotePreset.TERMS_ONLY):
+            raise BusinessError("模板类型仅支持 FULL 或 TERMS_ONLY。", code="bad_kind", http_status=400)
+        src_rev_id = int_param(request.data.get("source_quote_revision"), "source_quote_revision")
+        src_rev = None
+        if src_rev_id is not None:
+            src_rev = QuoteRevision.objects.select_related("quote__legal_entity").filter(pk=src_rev_id).first()
+            if not src_rev:
+                raise BusinessError("来源报价版本不存在。", code="not_found", http_status=404)
+            ent = src_rev.quote.legal_entity
+            payload = services.build_preset_payload_from_revision(src_rev, kind)
+        else:
+            ent_id = int_param(request.data.get("legal_entity"), "legal_entity", required=True)
+            ent = LegalEntity.objects.filter(pk=ent_id, active=True).first()
+            if not ent:
+                raise BusinessError("出具公司不存在或已停用。", code="entity_required", http_status=400)
+            payload = services.validate_preset_payload(request.data.get("payload") or {}, kind)
+        preset = QuotePreset.objects.create(name=name, legal_entity=ent, kind=kind, created_by=request.user)
+        services.create_preset_version(preset, payload, request.user, source_rev=src_rev)
+        preset.refresh_from_db()
+        audit(request, "create_preset", "quote_preset", preset.id, f"新建报价模板 {preset.name}（{preset.get_kind_display()}）")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True), status=201)
+
+    def partial_update(self, request, pk=None):
+        preset = QuotePreset.objects.select_for_update().get(pk=self.get_object().pk)
+        changed = []
+        if "name" in request.data:
+            preset.name = str_param(request.data.get("name"), "name", 120, required=True)
+            changed.append("name")
+        if "active" in request.data:
+            preset.active = request.data.get("active") in (True, "true", "1", 1)
+            changed.append("active")
+        if changed:
+            preset.save(update_fields=changed + ["updated_at"])
+            audit(request, "update_preset", "quote_preset", preset.id, f"更新报价模板 {preset.name}：{'、'.join(changed)}")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True))
+
+    @action(detail=True, methods=["post"], url_path="versions")
+    def add_version(self, request, pk=None):
+        """修改模板内容必须生成新版本；历史版本不可修改。"""
+        preset = self.get_object()
+        src_rev_id = int_param(request.data.get("source_quote_revision"), "source_quote_revision")
+        src_rev = None
+        if src_rev_id is not None:
+            src_rev = QuoteRevision.objects.select_related("quote__legal_entity").filter(pk=src_rev_id).first()
+            if not src_rev:
+                raise BusinessError("来源报价版本不存在。", code="not_found", http_status=404)
+            payload = services.build_preset_payload_from_revision(src_rev, preset.kind)
+        else:
+            payload = services.validate_preset_payload(request.data.get("payload") or {}, preset.kind)
+        pv = services.create_preset_version(preset, payload, request.user, source_rev=src_rev)
+        audit(request, "new_preset_version", "quote_preset", preset.id, f"报价模板 {preset.name} 新增版本 V{pv.version}")
+        return Response(self._serialize(self.get_queryset().get(pk=preset.pk), include_versions=True), status=201)
+
+    @action(detail=True, methods=["post"], url_path="apply")
+    def apply(self, request, pk=None):
+        """应用模板创建全新报价（幂等、原子累加 usage_count）。"""
+        preset = self.get_object()
+        payload = {k: v for k, v in request.data.items() if k in ("version", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
+        payload["preset_id"] = preset.id
+
+        def _build():
+            from apps.common.idempotency import request_id_of
+
+            q = services.apply_preset(preset.id, payload, request.user, request_id=request_id_of(request) or "")
+            audit(request, "apply_preset", "quote", q.id, f"应用模板「{preset.name}」创建报价 {q.code}")
+            return _json_safe(QuoteSerializer(q).data)
+
+        return _idempotent(request, f"quote-preset-apply:{preset.id}", payload, _build)
 
 
 # R02-01：InquirySerializer / InquiryViewSet 已移除（询价登记废止）。
