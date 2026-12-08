@@ -332,8 +332,8 @@ with sync_playwright() as pw:
     pf.click("text=登记合同/订单")
     pf.wait_for_selector(".modal")
     check("财务合同表单无金额输入", "由负责人或商务录入" in pf.inner_text(".modal"))
-    # R02 弹窗字段：第 1 个 input 是“关联报价”服务端搜索框，合同/订单号是第 2 个 input
-    pf.locator(".modal input.input").nth(1).fill("HT-LAN-001")
+    # R03 弹窗字段：按字段标签精确定位“合同/订单号”输入框
+    pf.locator(".modal .formfield:has-text('合同/订单号') input.input").first.fill("HT-LAN-001")
     sel_ent = pf.locator(".modal select").filter(has_text="请选择")
     if sel_ent.count():
         sel_ent.first.select_option(index=1)
