@@ -577,17 +577,17 @@ with sync_playwright() as pw:
     p_dual.wait_for_selector("text=模板审批中心", timeout=15000)
     p_dual.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", timeout=15000)
     p_dual.locator("tr:has-text('E2E团队标准润滑模板')").first.click()
-    p_dual.wait_for_selector("text=首次发布", timeout=15000)
+    p_dual.wait_for_selector("text=商务条款差异", timeout=15000)
     preset_panel_txt = p_dual.inner_text("body")
-    check("R03.2 UI：负责人看到团队模板候选内容与版本对比", "商务条款" in preset_panel_txt and "产品明细" in preset_panel_txt)
+    check("R03.2 UI：负责人看到团队模板候选内容与版本对比", "商务条款差异" in preset_panel_txt and "产品行" in preset_panel_txt)
     p_dual.locator("textarea[placeholder*='审核意见']").fill("E2E 负责人核对团队模板版本差异无误批准发布")
     p_dual.click("button:has-text('批准并发布为正式版本')")
     p_dual.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", state="detached", timeout=15000)
     check("R03.2 UI：负责人点击批准发布团队模板成功", True)
 
     # 4) Leader UI：查看公司配置变更差异 → 加载内嵌候选 PDF → 确认已核对 → 批准生效并自动签收
-    p_dual.wait_for_selector("tr:has-text('公司配置变更')", timeout=15000)
-    p_dual.locator("tr:has-text('公司配置变更')").first.click()
+    p_dual.wait_for_selector("tr:has-text('公司正式配置变更')", timeout=15000)
+    p_dual.locator("tr:has-text('公司正式配置变更')").first.click()
     p_dual.wait_for_selector("text=变更字段前后差异", timeout=15000)
     diff_body = p_dual.inner_text("body")
     check("R03.2 UI：负责人看到公司变更前后差异", "E2E 审批通过新地址 99 号" in diff_body)
@@ -601,7 +601,7 @@ with sync_playwright() as pw:
     p_dual.locator("textarea[placeholder*='核对结果']").fill("E2E 负责人页面内嵌预览并确认候选PDF后批准生效")
     check("R03.2 UI：确认核对并填写意见后批准按钮启用", not approve_btn.is_disabled())
     approve_btn.click()
-    p_dual.wait_for_selector("tr:has-text('公司配置变更')", state="detached", timeout=15000)
+    p_dual.wait_for_selector("tr:has-text('公司正式配置变更')", state="detached", timeout=15000)
     p_dual.screenshot(path=f"{OUT}/17_r032_template_approvals.png", full_page=True)
 
     # 验证设置页已生效并自动签收
