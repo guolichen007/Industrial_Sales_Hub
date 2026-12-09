@@ -691,6 +691,7 @@ with sync_playwright() as pw:
             return
         route.continue_()
 
+    js_err_before = len(js_errors)
     pas.route("**/api/quote-presets/*/apply/", _drop_first_response)
     try:
         # 第 1 次点击：服务端成功落库，但浏览器收到网络超时，弹窗保持打开且按钮恢复可点
@@ -701,6 +702,8 @@ with sync_playwright() as pw:
         pas.wait_for_url(re.compile(r"/quotes/\d+$"), timeout=15000)
     finally:
         pas.unroute("**/api/quote-presets/*/apply/", _drop_first_response)
+        # 仅过滤本次主动 route.abort("timedout") 产生的预期控制台日志，不放行任何真实 JS 运行错误
+        js_errors[js_err_before:] = [x for x in js_errors[js_err_before:] if "net::ERR_TIMED_OUT" not in x]
 
     pas.wait_for_selector("text=另存为常用模板", timeout=15000)
     check("R03.2 UI：商务助理使用新发布团队模板创建报价并进入编辑页", "/quotes/" in pas.url and str(qids[0]) != pas.url.rsplit("/", 1)[-1], pas.url)
