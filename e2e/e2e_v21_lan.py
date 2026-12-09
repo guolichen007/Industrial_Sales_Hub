@@ -562,9 +562,7 @@ with sync_playwright() as pw:
     pas.wait_for_selector(".modal iframe[title='候选 PDF 预览']", timeout=20000)
     check("R03.2 UI：商务助理保存候选草稿并在页面内嵌预览候选 PDF", pas.locator(".modal iframe[title='候选 PDF 预览']").count() == 1)
     pas.click(".modal button:has-text('提交负责人审核')")
-    pas.wait_for_selector(".modal:has-text('待审核')", timeout=15000)
-    pas.click(".modal button:has-text('关闭')")
-    pas.wait_for_selector(".modal", state="detached", timeout=10000)
+    pas.wait_for_selector(".modal", state="detached", timeout=15000)
 
     # Assistant 在「我的提交」中看到正确状态
     pas.goto(BASE + "/template-approvals")
