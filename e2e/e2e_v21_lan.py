@@ -658,7 +658,13 @@ with sync_playwright() as pw:
         ent0_after,
     )
 
-    # 5) Assistant UI：返回报价中心使用新发布团队模板新建报价，并验证历史冻结 PDF 未被污染
+    # 5) Assistant UI：返回报价中心使用新发布团队模板新建报价，同时验证真实浏览器断线/响应丢失重试反例（同 request_id 幂等不重复建单/计次）
+    s_qb, qb_list = api(pas, "GET", "/quotations/")
+    q_cnt_before = len(qb_list) if isinstance(qb_list, list) else len((qb_list or {}).get("results", []))
+    s_pb, pb_list = api(pas, "GET", "/quote-presets/")
+    e2e_pre = next((x for x in (pb_list or []) if x.get("name") == "E2E团队标准润滑模板"), {})
+    usage_before = int(e2e_pre.get("usage_count") or 0)
+
     pas.goto(BASE + "/quotes")
     pas.wait_for_selector("button:has-text('常用模板')", timeout=15000)
     pas.click("button:has-text('常用模板')")
@@ -670,10 +676,50 @@ with sync_playwright() as pw:
     rec_inp.fill("北方重工")
     pas.wait_for_selector(".modal .searchselect .ss-row:has-text('北方重工设备有限公司')", timeout=10000)
     pas.locator(".modal .searchselect .ss-row:has-text('北方重工设备有限公司')").first.click()
-    pas.click(".modal button:has-text('创建并编辑明细 →')")
-    pas.wait_for_url(re.compile(r"/quotes/\d+$"), timeout=15000)
+
+    seen_rids = []
+    first_srv_status = []
+
+    def _drop_first_response(route):
+        body = json.loads(route.request.post_data or "{}")
+        seen_rids.append(body.get("request_id"))
+        if len(seen_rids) == 1:
+            # 首次请求由服务端真实成功处理（落库建单并计次），但丢弃返回给浏览器的响应模拟断线/超时
+            srv_resp = route.fetch()
+            first_srv_status.append(srv_resp.status)
+            route.abort("timedout")
+            return
+        route.continue_()
+
+    pas.route("**/api/quote-presets/*/apply/", _drop_first_response)
+    try:
+        # 第 1 次点击：服务端成功落库，但浏览器收到网络超时，弹窗保持打开且按钮恢复可点
+        pas.click(".modal button:has-text('创建并编辑明细 →')")
+        pas.wait_for_function("() => { const b = document.querySelector('.modal button.primary'); return b && !b.disabled && b.textContent.includes('创建并编辑明细'); }", timeout=15000)
+        # 第 2 次点击：浏览器复用同一 request_id 重试，触发 200 幂等重放并跳转至同一报价编辑页
+        pas.click(".modal button:has-text('创建并编辑明细 →')")
+        pas.wait_for_url(re.compile(r"/quotes/\d+$"), timeout=15000)
+    finally:
+        pas.unroute("**/api/quote-presets/*/apply/", _drop_first_response)
+
     pas.wait_for_selector("text=另存为常用模板", timeout=15000)
     check("R03.2 UI：商务助理使用新发布团队模板创建报价并进入编辑页", "/quotes/" in pas.url and str(qids[0]) != pas.url.rsplit("/", 1)[-1], pas.url)
+
+    s_qa, qa_list = api(pas, "GET", "/quotations/")
+    q_cnt_after = len(qa_list) if isinstance(qa_list, list) else len((qa_list or {}).get("results", []))
+    s_pa, pa_list = api(pas, "GET", "/quote-presets/")
+    e2e_pre_after = next((x for x in (pa_list or []) if x.get("name") == "E2E团队标准润滑模板"), {})
+    usage_after = int(e2e_pre_after.get("usage_count") or 0)
+    check(
+        "R03.2 真实浏览器断线重试反例：服务端首请求成功但浏览器未收响应，重试复用相同 request_id、报价仅增1条且模板使用次数仅增1次",
+        first_srv_status == [201]
+        and len(seen_rids) == 2
+        and bool(seen_rids[0])
+        and seen_rids[0] == seen_rids[1]
+        and q_cnt_after == q_cnt_before + 1
+        and usage_after == usage_before + 1,
+        {"first_srv_status": first_srv_status, "seen_rids": seen_rids, "q_delta": q_cnt_after - q_cnt_before, "usage_delta": usage_after - usage_before},
+    )
 
     s_v1_after, v1_after = api(pas, "GET", f"/quote-revisions/{v1['id']}/")
     check("R03.2 历史冻结报价 PDF SHA256 在新配置生效后保持绝对不变", s_v1_after == 200 and v1_after.get("pdf_sha256") == orig_v1_pdf_sha, (orig_v1_pdf_sha, v1_after.get("pdf_sha256")))

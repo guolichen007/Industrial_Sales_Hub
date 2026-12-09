@@ -237,7 +237,31 @@ def test_signoff_anti_resurrection_and_version_binding_and_no_op_cr(client_for, 
     r_noop = a.post(f"/api/legal-entity-change-requests/{cr_noop['id']}/submit/", {}, format="json")
     assert r_noop.status_code == 400 and r_noop.json()["code"] == "no_changes"
 
-    # r7 预览跨 r8 升级无效 -> 409 preview_version_mismatch
+    # r8 旧签收与 r8 旧预览确认不能授权 r9（VERSION_CHANGED + preview_version_mismatch）
+    TemplateSignoff.objects.create(
+        entity=ent, template_key=ent.template_key, template_version="2026.12-r8",
+        config_sha256=ent.signoff_config_sha256(), config={}, note="历史 r8 签收", signed_by=users["leader"],
+    )
+    ent.refresh_from_db()
+    assert ent.current_signoff() is None, "旧版 r8 签收绝不能授权新版 r9！"
+    assert ent.quote_signoff_status()["status"] == "VERSION_CHANGED"
+    assert ent.quote_signoff_status()["previous_version"] == "2026.12-r8"
+    assert ent.quote_signoff_status()["current_version"] == "2026.12-r9"
+    # 直接签收路径：仅存在 r8 预览确认记录时，不能授权 r9 签收（409 preview_required）
+    from apps.organizations.models import TemplateSignoffPreview
+    from django.utils import timezone as dj_tz
+    TemplateSignoffPreview.objects.filter(entity=ent).delete()
+    TemplateSignoffPreview.objects.create(
+        entity=ent, kind=TemplateSignoffPreview.QUOTE, template_key=ent.template_key,
+        template_version="2026.12-r8", config_sha256=ent.signoff_config_sha256(),
+        preview_pdf_sha256="a" * 64, confirmed_by=users["leader"], confirmed_at=dj_tz.now(),
+    )
+    r_direct_r8 = l1.post(f"/api/legal-entities/{ent.id}/signoff/", {
+        "note": "尝试用 r8 预览确认直接签收 r9", "checklist": list(QUOTE_SIGNOFF_CHECKLIST), "preview_pdf_sha256": "a" * 64,
+    }, format="json")
+    assert r_direct_r8.status_code == 409 and r_direct_r8.json()["code"] == "preview_required"
+
+    # 变更申请路径：r8 预览跨 r9 升级无效 -> 409 preview_version_mismatch
     cr = a.post(f"/api/legal-entities/{ent.id}/change-requests/", {
         "payload": {"footer_note": "跨渲染版本校验测试页脚"}, "change_note": "修改页脚",
     }, format="json").json()
@@ -245,9 +269,9 @@ def test_signoff_anti_resurrection_and_version_binding_and_no_op_cr(client_for, 
     rp = l1.post(f"/api/legal-entity-change-requests/{cr['id']}/preview/", {}, format="json")
     assert rp.status_code == 200
     assert l1.post(f"/api/legal-entity-change-requests/{cr['id']}/preview-confirm/", {"preview_pdf_sha256": rp["X-Preview-Pdf-Sha256"]}, format="json").status_code == 200
-    # 模拟该预览是旧版 r7 生成的
-    LegalEntityChangeRequest.objects.filter(pk=cr["id"]).update(preview_template_version="2026.12-r7")
-    r_old_ver = l1.post(f"/api/legal-entity-change-requests/{cr['id']}/approve/", {"review_note": "尝试用 r7 预览批准 r8 配置"}, format="json")
+    # 模拟该预览是旧版 r8 生成的
+    LegalEntityChangeRequest.objects.filter(pk=cr["id"]).update(preview_template_version="2026.12-r8")
+    r_old_ver = l1.post(f"/api/legal-entity-change-requests/{cr['id']}/approve/", {"review_note": "尝试用 r8 预览批准 r9 配置"}, format="json")
     assert r_old_ver.status_code == 409 and r_old_ver.json()["code"] == "preview_version_mismatch"
 
     # 撤销签收使已有 PENDING 变更申请变 STALE，防止静默复活

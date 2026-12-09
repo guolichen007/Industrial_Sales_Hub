@@ -40,7 +40,7 @@ from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
 from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts, wrap_mixed_text
 
-TEMPLATE_VERSION = "2026.12-r8"  # R03.2-FINAL-CLOSURE：技术单位同行保护、B产品分组分页、C防孤立落款/描述开关与多台总计清晰标注
+TEMPLATE_VERSION = "2026.12-r9"  # R03.2 最终收口版：跨列技术说明行（SPAN）、高度驱动分页、按行分块零拆行与多台四口径标注
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
