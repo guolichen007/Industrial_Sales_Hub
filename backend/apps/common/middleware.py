@@ -91,7 +91,7 @@ class MaintenanceMiddleware:
 class SecurityHeadersMiddleware:
     CSP = (
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "script-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
+        "script-src 'self'; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'"
     )
 
     def __init__(self, get_response):
