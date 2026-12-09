@@ -609,7 +609,13 @@ with sync_playwright() as pw:
     p_dual.wait_for_selector("text=报价模板验收", timeout=15000)
     s_ents_after, ents_after = api(p_dual, "GET", "/legal-entities/")
     ent0_after = next((e for e in ents_after if e["id"] == ents[0]["id"]), {})
-    check("R03.2 UI：批准后正式主体地址更新且自动形成有效签收", ent0_after.get("address") == "E2E 审批通过新地址 99 号" and ent0_after.get("template_ready") is True, ent0_after)
+    check(
+        "R03.2 UI：批准后正式主体地址更新且自动形成有效签收",
+        ent0_after.get("address") == "E2E 审批通过新地址 99 号"
+        and (ent0_after.get("signoff_status") or {}).get("status") == "SIGNED"
+        and (ent0_after.get("contract_signoff_status") or {}).get("status") == "SIGNED",
+        ent0_after,
+    )
 
     # 5) Assistant UI：返回报价中心使用新发布团队模板新建报价，并验证历史冻结 PDF 未被污染
     pas.goto(BASE + "/quotes")
@@ -618,7 +624,7 @@ with sync_playwright() as pw:
     pas.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", timeout=15000)
     pas.locator("tr:has-text('E2E团队标准润滑模板') button:has-text('用此模板新建')").click()
     pas.wait_for_selector(".modal", timeout=10000)
-    rec_inp = pas.locator(".modal .formfield:has-text('接收客户') .searchselect input")
+    rec_inp = pas.locator(".modal .searchselect input[placeholder*='搜索客户名称']")
     rec_inp.click()
     rec_inp.fill("北方重工")
     pas.wait_for_selector(".modal .searchselect .ss-row:has-text('北方重工设备有限公司')", timeout=10000)
