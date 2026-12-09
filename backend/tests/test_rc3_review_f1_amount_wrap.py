@@ -79,20 +79,25 @@ def _assert_amount_layout(pdf, snap):
         assert 0 < cells[0][0] < cells[0][1] <= cells[1][0] < cells[1][1] < float(page.get("width")), (model, cells)
 
     gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
+    host_qty = int(snap.get("host_qty") or 1)
     label = "总价" if snap["template_key"] == "A" else "合计"
     totals = snap["totals"]
     expected = []
     if snap.get("show_tax_breakdown"):
-        expected += [("未税合计", totals["set_net"]), ("税额", totals["set_tax"])]
+        expected += [
+            ("单套未税合计" if host_qty > 1 else "未税合计", totals["set_net"]),
+            ("单套税额" if host_qty > 1 else "税额", totals["set_tax"]),
+        ]
         if not gross_final:
-                label += "（含税）"
+            label += "（含税）"
     if gross_final:
-        # R02-03：新报价一律最终含税口径，合计标签明确“含税”
-        label = "含税" + label
+        # R02-03 / R03.2-FINAL-HOTFIX：新报价一律最终含税口径，多台明确区分「单套含税」与「N台含税总计」
+        label = ("单套含税" if host_qty > 1 else "含税") + label
+    elif host_qty > 1:
+        label = "单套" + label
     expected.append((label, totals["set_gross"]))
-    host_qty = int(snap.get("host_qty") or 1)
     if host_qty > 1:
-        expected.append((f"{host_qty}{snap.get('host_label') or '台'}总计", totals["gross"]))
+        expected.append((f"{host_qty}{snap.get('host_label') or '台'}{'含税' if gross_final else ''}总计", totals["gross"]))
     for label, amount in expected:
         label_pattern = r"\s*".join(map(re.escape, f"{label}："))
         pattern = rf"\s*{label_pattern}\s*{re.escape(fmt(amount))}\s*"

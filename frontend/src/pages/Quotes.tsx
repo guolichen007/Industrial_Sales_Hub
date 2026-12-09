@@ -35,7 +35,7 @@ function NewQuote({
   const [quick, setQuick] = useState<null | "account" | "contact" | "project">(null);
   const [busy, setBusy] = useState(false);
   const ridRef = useRef("");
-  if (!ridRef.current) ridRef.current = newRequestId();
+  const ridSigRef = useRef("");
 
   useEffect(() => {
     if (projectId && project !== projectId) setProject(projectId);
@@ -93,6 +93,25 @@ function NewQuote({
 
   const presetEffectiveVer = preset ? (preset.effective_version ?? preset.published_version ?? preset.current_version) : null;
 
+  // 仅当有效请求内容（含模板版本、公司、客户、项目、标题、是否继承价格）变化时才分配新 request_id；
+  // 网络超时、断线、响应丢失等不确定失败下重试必须复用原 request_id，确保服务端幂等去重、不重复建单或重复计次。
+  const reqSig = JSON.stringify({
+    mode,
+    presetId: preset?.id ?? null,
+    version: presetEffectiveVer,
+    revId: pickedRev?.id ?? null,
+    entity,
+    recipient,
+    contact: contact || null,
+    project: project || null,
+    title,
+    copyPrices,
+  });
+  if (!ridRef.current || ridSigRef.current !== reqSig) {
+    ridRef.current = newRequestId();
+    ridSigRef.current = reqSig;
+  }
+
   const create = async () => {
     if (busy) return;
     setBusy(true);
@@ -133,8 +152,8 @@ function NewQuote({
       }
       nav(`/quotes/${q.id}`);
     } catch (e) {
-      // 失败后重置 request_id，确保用户修正/重新确认版本后重试使用新请求标识
-      ridRef.current = newRequestId();
+      // 网络超时/响应丢失/5xx 绝不更换 request_id，同内容重试沿用原 ID 触发幂等重放；
+      // 版本冲突或参数错误由用户刷新/修改内容后通过 reqSig 变化自动生成新 ID。
       fail(e);
     } finally {
       setBusy(false);

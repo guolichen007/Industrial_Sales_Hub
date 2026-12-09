@@ -361,25 +361,83 @@ def test_pdf_narrow_col_tech_tokens_b_multipage_and_c_same_name_and_multi_unit(b
     pdf_c = render_quote_pdf(snap_c)
     assert pdf_c.startswith(b"%PDF")
 
+    def _expected_token_count(snap_obj, tok):
+        blob = []
+        for ln in snap_obj["lines"]:
+            blob.append(ln.get("name") or "")
+            blob.append(ln.get("model") or "")
+            blob.append(ln.get("description") or "")
+            blob.append(ln.get("note") or "")
+            for p in ln.get("params_shown") or []:
+                blob.append(f"{p.get('label', '')}{p.get('value', '')}{p.get('unit') or ''}")
+        return "\n".join(blob).count(tok)
+
     if shutil.which("pdftotext"):
         with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
             f.write(pdf_c)
             f.flush()
             lines = subprocess.check_output(["pdftotext", "-layout", f.name, "-"], text=True).splitlines()
         full = "\n".join(lines)
+        # 严格统计每个技术表达的完整同行出现次数，禁止用 any(tok in ln) 掩盖部分拆行
         for unit_tok in ("25MPa", "16L/min", "3.5kW", "12500N·m", "IP55", "380V"):
-            assert any(unit_tok in ln for ln in lines), f"技术表达 {unit_tok} 被拆到不同行！"
+            exp_c = _expected_token_count(snap_c, unit_tok)
+            actual_cnt = sum(ln.count(unit_tok) for ln in lines)
+            assert actual_cnt == exp_c, f"模板C技术表达 {unit_tok} 预期完整出现 {exp_c} 次，实测 {actual_cnt} 次（存在拆行或丢失）"
         assert "单套含税合计" in full and "2台含税总计" in full
         assert "工作压力" in full
         with tempfile.NamedTemporaryFile(suffix=".pdf") as fb:
             fb.write(pdf_b)
             fb.flush()
-            txt_b = subprocess.check_output(["pdftotext", "-layout", fb.name, "-"], text=True)
-        assert "[项1]" in txt_b
+            lines_b = subprocess.check_output(["pdftotext", "-layout", fb.name, "-"], text=True).splitlines()
+        full_b = "\n".join(lines_b)
+        assert "[项1]" in full_b
+        for unit_tok in ("25MPa", "3.5kW", "380V", "16L/min", "IP55"):
+            exp_b = _expected_token_count(snap_b, unit_tok)
+            actual_b = sum(ln.count(unit_tok) for ln in lines_b)
+            assert actual_b == exp_b, f"模板B超长说明中 {unit_tok} 预期完整出现 {exp_b} 次，实测 {actual_b} 次（存在拆行或丢失）"
     else:
         from tests.test_r032_legal_entity_change_request import _extract_pdf_text
         txt_c = _extract_pdf_text(pdf_c)
         for unit_tok in ("25MPa", "16L/min", "3.5kW", "12500N·m", "IP55", "380V"):
-            assert unit_tok in txt_c
+            assert txt_c.count(unit_tok) == _expected_token_count(snap_c, unit_tok)
         assert "单套含税合计" in txt_c and "2台含税总计" in txt_c
-        assert "[项1]" in _extract_pdf_text(pdf_b)
+        txt_b = _extract_pdf_text(pdf_b)
+        assert "[项1]" in txt_b
+        for unit_tok in ("25MPa", "3.5kW", "380V", "16L/min", "IP55"):
+            assert txt_b.count(unit_tok) == _expected_token_count(snap_b, unit_tok)
+
+
+def test_lost_response_network_retry_reuses_request_id_without_duplicate_quote_or_usage(client_for, base, make_quote):
+    """Hotfix 反例：服务端成功创建报价后客户端丢失响应，客户端携相同 request_id 重试时：
+    只存在 1 份报价，模板 usage_count 只增加 1 次；修改有效请求内容后换新 request_id 才创建新报价。"""
+    a = client_for("assistant")
+    _, rev_id = make_quote(entity=base["ents"][0], recipient=base["accs"][0], lines=((0, "1", "0"),), render=True)
+    rp = a.post("/api/quote-presets/", {
+        "name": "断线重试幂等反例模板", "kind": "FULL", "scope": "PERSONAL", "source_quote_revision": rev_id,
+    }, format="json")
+    assert rp.status_code == 201
+    pid = rp.json()["id"]
+
+    before_cnt = Quote.objects.count()
+    body = {
+        "legal_entity": base["ents"][0].id,
+        "recipient": base["accs"][1].id,
+        "title": "模拟响应丢失重试报价",
+        "version": 1,
+        "request_id": "net-timeout-retry-key-001",
+    }
+    # 第 1 次：服务端成功落库（模拟客户端超时未收到响应）
+    r1 = a.post(f"/api/quote-presets/{pid}/apply/", body, format="json")
+    assert r1.status_code == 201
+    # 第 2 次：客户端沿用相同 request_id 重试 -> 200 重放同一报价，无重复建单、usage_count 保持 1
+    r2 = a.post(f"/api/quote-presets/{pid}/apply/", body, format="json")
+    assert r2.status_code == 200 and r2.json()["id"] == r1.json()["id"]
+    assert Quote.objects.count() == before_cnt + 1
+    assert QuotePreset.objects.get(pk=pid).usage_count == 1
+    # 同 request_id 改 payload -> 409 idempotency_conflict
+    r_conf = a.post(f"/api/quote-presets/{pid}/apply/", {**body, "title": "修改了标题"}, format="json")
+    assert r_conf.status_code == 409 and r_conf.json()["code"] == "idempotency_conflict"
+    # 修改内容并更换新 request_id -> 201 正常创建第 2 份报价
+    r3 = a.post(f"/api/quote-presets/{pid}/apply/", {**body, "title": "修改了标题", "request_id": "net-timeout-retry-key-002"}, format="json")
+    assert r3.status_code == 201 and r3.json()["id"] != r1.json()["id"]
+    assert QuotePreset.objects.get(pk=pid).usage_count == 2

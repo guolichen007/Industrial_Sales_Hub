@@ -277,7 +277,7 @@ def test_template_c_parts_points_and_multi_unit_total(client_for, base):
     t = _flat(c.get(f"/api/quote-revisions/{rid}/pdf/").content)
     for s in ["DemoLubrication(Example)Co.,Ltd.", "Website:www.example.cn", "E-mail:info@example.cn", "Fax:000-0000-101", "报价单", "项目：", "报价单号：", "To/致：", "Tel/座机：",
               "Mobile/移动：", "Attn/联系人：", "From/自：", "Email/邮箱：", "润滑部位", "行走机构", "回转+俯仰机构", "斗轮机构", "48个润滑点", "30个润滑点", "2个润滑点",
-              "合计：145000", "2台斗轮总计：290000", "人民币金额(大写)：贰拾玖万元整", "注："]:
+              "单套含税合计：145000", "2台斗轮含税总计：290000", "人民币金额(大写)：贰拾玖万元整", "注："]:
         assert s in t, s
     assert t.count("防爆单线电动润滑系统") == 1  # 连续同名系统合并单元格
 
@@ -295,4 +295,4 @@ def test_long_list_pagination_per_template(client_for, base, code):
     t = _flat(pdf)
     n = len(re.findall(rb"/Type /Page[^s]", pdf))
     assert n >= 2 and f"第{n}页/共{n}页" in t and "长清单测试项45" in t
-    assert "3台总计：" in t
+    assert "3台含税总计：" in t
