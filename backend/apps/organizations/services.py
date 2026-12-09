@@ -464,12 +464,15 @@ def confirm_change_request_preview(cr_id: int, user, preview_pdf_sha256: str = "
     """R03.2-QA-FIX：负责人查看内嵌候选 PDF 后明确确认已核对当前版本，才写入 previewed_by/previewed_at。"""
     if not can(user, "template.publish"):
         raise PermissionDenied("仅部门负责人可确认候选 PDF 预览")
+    provided_sha = preview_pdf_sha256.strip() if isinstance(preview_pdf_sha256, str) else ""
+    if not provided_sha:
+        raise BusinessError("必须提供当前展示的预览 PDF 哈希（preview_pdf_sha256）。", code="preview_sha_required", http_status=400)
     cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
     if cr.status != LegalEntityChangeRequest.PENDING:
         raise BusinessError("仅待审核状态的变更申请可执行预览确认。", code="invalid_status", http_status=409)
     if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256:
         raise BusinessError("请先加载当前候选版本的 PDF 预览，再点击确认核对。", code="preview_required", http_status=409)
-    if preview_pdf_sha256 and preview_pdf_sha256.strip() != cr.preview_pdf_sha256:
+    if provided_sha != cr.preview_pdf_sha256:
         raise BusinessError("当前展示的预览 PDF 与最新候选版本不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
     cr.previewed_by = user
     cr.previewed_at = timezone.now()

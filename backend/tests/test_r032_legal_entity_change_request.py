@@ -383,11 +383,17 @@ def test_r032_qa_required_fields_validation_and_preview_confirm_guards(client_fo
     cr_id = rc.json()["id"]
     assert a.post(f"/api/legal-entity-change-requests/{cr_id}/submit/", {}, format="json").status_code == 200
 
-    # 未生成预览前不能确认；非负责人不能确认；哈希不匹配被拒
-    assert l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {}, format="json").status_code == 409
-    assert a.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {}, format="json").status_code == 403
+    # 缺失/空值/纯空格 preview_pdf_sha256 必须拒绝（400 preview_sha_required）
+    for bad_body in ({}, {"preview_pdf_sha256": ""}, {"preview_pdf_sha256": "   "}, {"preview_pdf_sha256": None}):
+        r_miss = l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", bad_body, format="json")
+        assert r_miss.status_code == 400 and r_miss.json()["code"] == "preview_sha_required", bad_body
+    # 未生成预览前即使传入哈希也不能确认（409 preview_required）；非负责人不能确认（403）
+    assert l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {"preview_pdf_sha256": "a" * 64}, format="json").status_code == 409
+    assert a.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {"preview_pdf_sha256": "a" * 64}, format="json").status_code == 403
     rp = l.post(f"/api/legal-entity-change-requests/{cr_id}/preview/", {}, format="json")
     assert rp.status_code == 200
+    # 预览生成后，缺失/空值/错误哈希仍一律拒绝
+    assert l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {}, format="json").status_code == 400
     r_bad_sha = l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {"preview_pdf_sha256": "0" * 64}, format="json")
     assert r_bad_sha.status_code == 409 and r_bad_sha.json()["code"] == "preview_mismatch"
     assert l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {"preview_pdf_sha256": rp["X-Preview-Pdf-Sha256"]}, format="json").status_code == 200
