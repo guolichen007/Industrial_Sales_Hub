@@ -32,11 +32,13 @@ def test_contract_signoff_independent_and_config_bound(client_for, base):
     # ADMIN 不能批准合同模板
     assert admin_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "管理员尝试批准合同模板"}, format="json").status_code == 403
 
+    from apps.organizations.services import CONTRACT_SIGNOFF_CHECKLIST
+
     # 2) LEADER 批准合同模板（须先完成合同样张预览确认），LegalEntitySerializer 立即返回 contract_template_signed=True
     csha1 = _preview_and_confirm_contract(leader_c, ent.id)
     r = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {
         "note": "已核对合同主体、条款、违约责任与签署栏",
-        "checklist": ["合同主体信息", "违约责任"],
+        "checklist": list(CONTRACT_SIGNOFF_CHECKLIST),
         "preview_pdf_sha256": csha1,
     }, format="json")
     assert r.status_code == 201, r.json()
@@ -60,7 +62,7 @@ def test_contract_signoff_independent_and_config_bound(client_for, base):
 
     # 5) 旧配置批准不阻止重新批准，历史记录保留
     csha2 = _preview_and_confirm_contract(leader_c, ent.id)
-    r_re = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "银行账号变更后重新核对并批准合同模板", "preview_pdf_sha256": csha2}, format="json")
+    r_re = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "银行账号变更后重新核对并批准合同模板", "checklist": list(CONTRACT_SIGNOFF_CHECKLIST), "preview_pdf_sha256": csha2}, format="json")
     assert r_re.status_code == 201 and r_re.json()["contract_template_signed"] is True
     hist = leader_c.get(f"/api/legal-entities/{ent.id}/signoffs/").json()
     contract_hist = [h for h in hist if h["template_key"] == "CONTRACT"]

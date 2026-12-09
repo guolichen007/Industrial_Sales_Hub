@@ -120,10 +120,12 @@ def test_leader_signoff_is_recorded_versioned_and_audited(client_for, base):
     _unsign(ent)
     c = client_for("leader")
     assert c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "短"}, format="json").status_code == 409
+    from apps.organizations.services import QUOTE_SIGNOFF_CHECKLIST
+
     rp = c.post(f"/api/legal-entities/{ent.id}/signoff-preview/", {}, format="json")
     assert rp.status_code == 200
     assert c.post(f"/api/legal-entities/{ent.id}/signoff-preview-confirm/", {"preview_pdf_sha256": rp["X-Preview-Pdf-Sha256"]}, format="json").status_code == 200
-    r = c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "已与 2026-11 真实样张逐项比对；财务黄金用例 10/10", "preview_pdf_sha256": rp["X-Preview-Pdf-Sha256"]}, format="json")
+    r = c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "已与 2026-11 真实样张逐项比对；财务黄金用例 10/10", "checklist": list(QUOTE_SIGNOFF_CHECKLIST), "preview_pdf_sha256": rp["X-Preview-Pdf-Sha256"]}, format="json")
     assert r.status_code == 201
     so = r.json()["signoff"]
     assert so["template_version"] == TEMPLATE_VERSION and so["signed_by"] == "leader" and so["template_key"] == "C"

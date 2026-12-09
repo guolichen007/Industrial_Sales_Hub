@@ -208,28 +208,41 @@ class LegalEntity(models.Model):
         return hashlib.sha256(json.dumps({k: getattr(self, k) for k in self.CONTRACT_SIGNOFF_FIELDS}, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def current_signoff(self, template_version=None):
-        """当前报价模板版本 + 当前配置下有效的签收记录；没有则 None。"""
+        """当前报价模板版本 + 当前配置下有效的签收记录；没有则 None。
+        R03.2-FINAL-CLOSURE：按报价文档类别取最近一次签收再校验 key/version/hash/revoked，
+        禁止 A→B→A 撤销最新 S3 后回落复活历史 S1。"""
         if template_version is None:
             from apps.quotations.pdf import TEMPLATE_VERSION as template_version
-        return self.signoffs.filter(
-            template_key=self.template_key,
-            template_version=template_version,
-            config_sha256=self.signoff_config_sha256(),
-            revoked_at__isnull=True,
-        ).select_related("signed_by").order_by("-signed_at", "-id").first()
+        last = (
+            self.signoffs.exclude(template_key="CONTRACT")
+            .select_related("signed_by")
+            .order_by("-signed_at", "-id")
+            .first()
+        )
+        if not last or last.revoked_at is not None:
+            return None
+        if last.template_key != self.template_key or last.template_version != template_version or last.config_sha256 != self.signoff_config_sha256():
+            return None
+        return last
 
     def current_contract_signoff(self, template_version=None):
-        """当前合同模板版本 + 当前合同主体配置下有效的批准记录；没有则 None。"""
+        """当前合同模板版本 + 当前合同主体配置下有效的批准记录；没有则 None。
+        R03.2-FINAL-CLOSURE：取最近一次合同签收再校验 version/hash/revoked，禁止撤销后回落旧签收。"""
         if template_version is None:
             from apps.contracts.models import ContractRevision
 
             template_version = ContractRevision.TEMPLATE_VERSION
-        return self.signoffs.filter(
-            template_key="CONTRACT",
-            template_version=template_version,
-            config_sha256=self.contract_signoff_config_sha256(),
-            revoked_at__isnull=True,
-        ).select_related("signed_by").order_by("-signed_at", "-id").first()
+        last = (
+            self.signoffs.filter(template_key="CONTRACT")
+            .select_related("signed_by")
+            .order_by("-signed_at", "-id")
+            .first()
+        )
+        if not last or last.revoked_at is not None:
+            return None
+        if last.template_version != template_version or last.config_sha256 != self.contract_signoff_config_sha256():
+            return None
+        return last
 
     @staticmethod
     def _format_signoff_brief(so):
@@ -398,12 +411,14 @@ class LegalEntityChangeRequest(models.Model):
 
     preview_payload_sha256 = models.CharField("已预览候选哈希", max_length=64, blank=True)
     preview_pdf_sha256 = models.CharField("预览PDF哈希", max_length=64, blank=True)
+    preview_template_version = models.CharField("报价预览模板版本", max_length=32, blank=True, default="")
     preview_source_revision = models.ForeignKey("quotations.QuoteRevision", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     previewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     previewed_at = models.DateTimeField(null=True, blank=True)
 
     contract_preview_payload_sha256 = models.CharField("已预览合同候选哈希", max_length=64, blank=True)
     contract_preview_pdf_sha256 = models.CharField("合同预览PDF哈希", max_length=64, blank=True)
+    contract_preview_template_version = models.CharField("合同预览模板版本", max_length=32, blank=True, default="")
     contract_previewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     contract_previewed_at = models.DateTimeField(null=True, blank=True)
 

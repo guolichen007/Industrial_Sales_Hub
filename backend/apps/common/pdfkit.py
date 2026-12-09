@@ -109,37 +109,140 @@ def _runs(text: str):
 
 _TECH_UNIT_UNITS = r"(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)"
 _TECH_UNIT_CORE = r"(?:IP\d{2}[A-Z]?|-?\d+(?:\.\d+)?(?:\s*" + _TECH_UNIT_UNITS + r")(?:/\d+(?:\.\d+)?" + _TECH_UNIT_UNITS + r")?)"
+_TECH_UNIT_RE = re.compile(_TECH_UNIT_CORE)
 _TECH_UNIT_SPACE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s+(" + _TECH_UNIT_UNITS + r")")
-_TECH_UNIT_PREFIX_RE = re.compile(r"([\u4e00-\u9fff：:，,；;（(])(" + _TECH_UNIT_CORE + r")")
-_TECH_UNIT_SUFFIX_RE = re.compile(r"(" + _TECH_UNIT_CORE + r")([\u4e00-\u9fff])")
-_LONG_ASCII_CODE_RE = re.compile(r"[A-Za-z0-9_·./-]{18,}")
+_TOKEN_RE = re.compile(
+    _TECH_UNIT_CORE
+    + r"|[A-Za-z0-9_·./-]+"
+    + r"|\s+"
+    + r"|."
+)
+_NO_LINE_START = set("），。；：、》」】.,;:!?)]}%℃°")
 
 
-def _soft_break_long_code(match: re.Match) -> str:
-    """超过 18 字符的长型号/编码在自然分隔符（-、_、/）后允许折行，但不拆开 25MPa/16L/min/380V/50Hz 等技术表达。"""
-    tok = match.group(0)
-    # 保护 L/min、r/min、m³/h、380V/50Hz 中的斜杠不被拆开
-    tok = re.sub(r"-(?=[A-Za-z0-9])", "- ", tok)
-    tok = re.sub(r"_(?=[A-Za-z0-9])", "_ ", tok)
-    return tok
+def mixed_width(text: str, font: str, size: float, bold: bool = False) -> float:
+    """使用与 mx() 完全相同的中英混排字体测量字符串宽度（单位 pt）。"""
+    if not text:
+        return 0.0
+    register_fonts()
+    lat_font = LATIN_BOLD if bold else LATIN
+    total = 0.0
+    for lat, seg in _runs(text):
+        total += pdfmetrics.stringWidth(seg, lat_font if lat else font, size)
+    return total
+
+
+def _split_oversized_token(tok: str, avail_pt: float, font: str, size: float, bold: bool) -> list[str]:
+    """当单个超长型号/编码超过列宽时，优先在自然分隔符（-、_、/、.）处拆分，
+    保持内置技术表达（如 25MPa、16L/min、380V/50Hz）不被拆断；仅当单段仍超宽时才按字符安全降级，绝不裁切。"""
+    if mixed_width(tok, font, size, bold) <= avail_pt:
+        return [tok]
+    # 先把内嵌技术表达保护为原子片段，再按自然分隔符切分其余部分
+    pieces = []
+    pos = 0
+    for m in _TECH_UNIT_RE.finditer(tok):
+        if m.start() > pos:
+            pieces.extend(re.findall(r"[^-_/.]+[-_/.]?", tok[pos : m.start()]))
+        pieces.append(m.group(0))
+        pos = m.end()
+    if pos < len(tok):
+        pieces.extend(re.findall(r"[^-_/.]+[-_/.]?", tok[pos:]))
+    pieces = [p for p in pieces if p]
+
+    lines, cur = [], ""
+    for p in pieces:
+        if cur and mixed_width(cur + p, font, size, bold) <= avail_pt:
+            cur += p
+        elif not cur and mixed_width(p, font, size, bold) <= avail_pt:
+            cur = p
+        else:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            if mixed_width(p, font, size, bold) <= avail_pt:
+                cur = p
+            else:
+                # 单个原子片段依然超过极窄列宽：按字符安全降级换行，避免裁切丢失字符
+                buf = ""
+                for ch in p:
+                    if buf and mixed_width(buf + ch, font, size, bold) > avail_pt:
+                        lines.append(buf)
+                        buf = ch
+                    else:
+                        buf += ch
+                cur = buf
+    if cur:
+        lines.append(cur)
+    return lines or [tok]
+
+
+def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bool = False) -> str:
+    """基于实际混排字体宽度与列可用宽度的确定性换行器。
+    - 保护 25MPa、380V、3.5kW、16L/min、12500N·m、IP55 等技术表达不被 ReportLab CJK 折行器拆断；
+    - 长型号优先在 -/_/./ 处自然折行，极窄列下按字符安全降级，绝不裁切或丢字。"""
+    if text is None:
+        return ""
+    s = str(text)
+    if not s or avail_pt <= 8:
+        return s
+    # 规范数字与单位间的空白为不换行空格，防止 25 MPa 被拆开
+    s = _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", s)
+    usable = max(avail_pt - 1.5, 8.0)
+    out_lines = []
+    for raw_line in s.split("\n"):
+        if not raw_line:
+            out_lines.append("")
+            continue
+        if mixed_width(raw_line, font, size, bold) <= usable:
+            out_lines.append(raw_line)
+            continue
+        tokens = _TOKEN_RE.findall(raw_line)
+        cur = ""
+        for tok in tokens:
+            if tok.isspace():
+                if not cur:
+                    continue
+                if mixed_width(cur + " ", font, size, bold) <= usable:
+                    cur += " "
+                else:
+                    out_lines.append(cur.rstrip())
+                    cur = ""
+                continue
+            cand = cur + tok
+            if mixed_width(cand, font, size, bold) <= usable:
+                cur = cand
+                continue
+            # 标点尽量不落到行首
+            if len(tok) == 1 and tok in _NO_LINE_START and cur and mixed_width(cand, font, size, bold) <= usable + size * 0.4:
+                cur = cand
+                continue
+            if cur:
+                out_lines.append(cur.rstrip())
+                cur = ""
+            if mixed_width(tok, font, size, bold) <= usable:
+                cur = tok
+            else:
+                parts = _split_oversized_token(tok, usable, font, size, bold)
+                out_lines.extend(parts[:-1])
+                cur = parts[-1]
+        if cur:
+            out_lines.append(cur.rstrip())
+    return "\n".join(out_lines)
 
 
 def _protect_tech_units(text: str) -> str:
-    """防止 25MPa、380V、3.5kW、16L/min、12500N·m、IP55 等技术表达在窄列中被 ReportLab 任意拆行。"""
+    """规范数字与技术单位之间的空白，供未显式预折行的常规段落使用。"""
     if not text:
         return text
-    text = _LONG_ASCII_CODE_RE.sub(_soft_break_long_code, text)
-    text = _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
-    text = _TECH_UNIT_PREFIX_RE.sub(r"\1 \2", text)
-    text = _TECH_UNIT_SUFFIX_RE.sub(r"\1 \2", text)
-    return text
+    return _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
 
 
-def mx(text, bold=False) -> str:
+def mx(text, bold=False, *, prewrapped=False) -> str:
     """转义 + 中英文字体混排标记，供 Paragraph 使用。"""
     from xml.sax.saxutils import escape
 
-    text = _protect_tech_units("" if text is None else str(text))
+    raw = "" if text is None else str(text)
+    text = raw if prewrapped else _protect_tech_units(raw)
     parts = []
     for lat, seg in _runs(text):
         e = escape(seg).replace("\n", "<br/>")

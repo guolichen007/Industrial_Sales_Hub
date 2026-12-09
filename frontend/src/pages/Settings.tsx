@@ -608,7 +608,7 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
             )}
             <div className="inline-form">
               <input className="input" placeholder="请由验收人填写实际核对说明（至少 6 字）" value={note} onChange={(x) => setNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
-              <button className="btn mini primary" disabled={!qPrevConfirmed || note.trim().length < 6} onClick={sign}>负责人签收</button>
+              <button className="btn mini primary" disabled={!qPrevConfirmed || qChecks.length < QUOTE_CHECKLIST_ITEMS.length || note.trim().length < 6} onClick={sign}>负责人签收</button>
             </div>
           </div>
         )}
@@ -656,7 +656,7 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
             )}
             <div className="inline-form">
               <input className="input" placeholder="请由审批人填写合同条款核对说明（至少 6 字）" value={cNote} onChange={(x) => setCNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
-              <button className="btn mini primary" disabled={!cPrevConfirmed || cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
+              <button className="btn mini primary" disabled={!cPrevConfirmed || cChecks.length < CONTRACT_CHECKLIST_ITEMS.length || cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
             </div>
           </div>
         )}

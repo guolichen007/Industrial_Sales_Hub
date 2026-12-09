@@ -38,7 +38,7 @@ from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate
 
 from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
-from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts
+from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts, wrap_mixed_text
 
 TEMPLATE_VERSION = "2026.12-r8"  # R03.2-FINAL-CLOSURE：技术单位同行保护、B产品分组分页、C防孤立落款/描述开关与多台总计清晰标注
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
@@ -203,6 +203,13 @@ class _Ctx:
         style = style or self.base
         return Paragraph(mx(text, bold=bold or style.fontName == self.FB), style)
 
+    def p_fit(self, text, avail_pt, style=None, bold=False):
+        """基于实际混排字体宽度与可用列宽预折行，保护技术表达完整且避免超长型号裁切。"""
+        style = style or self.base
+        is_bold = bold or style.fontName == self.FB
+        wrapped = wrap_mixed_text("" if text is None else str(text), avail_pt, style.fontName, style.fontSize, bold=is_bold)
+        return Paragraph(mx(wrapped, bold=is_bold, prewrapped=True), style)
+
     def logo(self, max_w, max_h):
         if not self.show_logo:
             return None
@@ -312,12 +319,13 @@ def _build_a(ctx, W):
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=False) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=False) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 3, 4, {6: _unit_strs, 7: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
+    _eff_a = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     rows = [[ctx.p(h, ctx.head) for h in hdr]]
     for i, ln in enumerate(snap["lines"], 1):
         desc = ln.get("description") or ""
         params = "；".join(f"{p['label']}：{p['value']}{p.get('unit') or ''}" for p in ln.get("params_shown", []))
         desc = "；".join(x for x in [desc, params, ln.get("note") or ""] if x)
-        rows.append([ctx.p(i, ctx.cell_c), ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell_c), ctx.p(desc or "—", ctx.cell_c),
+        rows.append([ctx.p(i, ctx.cell_c), ctx.p_fit(ln["name"], _eff_a[1] - 4, ctx.cell_c), ctx.p_fit(ln["model"], _eff_a[2] - 4, ctx.cell_c), ctx.p_fit(desc or "—", _eff_a[3] - 4, ctx.cell_c),
                      ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=False), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=False), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
@@ -388,22 +396,24 @@ def _build_b(ctx, W):
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 2, 4, {5: _unit_strs, 6: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
+    _eff_b = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     rows = [[ctx.p(h, ParagraphStyle("hb", parent=ctx.head, fontSize=8.4)) for h in hdr]]
     item_groups = []
     for i, ln in enumerate(snap["lines"], 1):
         start_r = len(rows)
-        rows.append([ctx.p(i, ctx.cell_c), ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell), ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
+        rows.append([ctx.p(i, ctx.cell_c), ctx.p_fit(ln["name"], _eff_b[1] - 4, ctx.cell_c), ctx.p_fit(ln["model"], _eff_b[2] - 4, ctx.cell), ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 4, ctx.cell_r),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 4, ctx.cell_r),        # 总价列（可加宽）
-                     ctx.p(ln.get("note") or "", ctx.cell_c)])
+                     ctx.p_fit(ln.get("note") or "", _eff_b[7] - 4, ctx.cell_c)])
         subs = [(f"{p['label']}:", f"{p['value']}{p.get('unit') or ''}") for p in ln.get("params_shown", [])]
         if ln.get("description"):
-            subs.append(("说明:", ln["description"]))
+            for d_idx, chunk in enumerate(_split_long_desc_chunks(ln["description"])):
+                subs.append(("说明:" if d_idx == 0 else "说明(续):", chunk))
         total_desc_len = sum(len(b) for _, b in subs)
-        is_long_item = len(subs) > 5 or total_desc_len > 260
-        for a, b in subs:
-            label_a = f"[项{i}] {a}" if is_long_item else a
-            rows.append(["", ctx.p(label_a, ParagraphStyle("sa", parent=ctx.small, alignment=TA_RIGHT)), ctx.p(b, ctx.small), "", "", "", "", ""])
+        is_long_item = len(subs) > 5 or total_desc_len > 240
+        for s_idx, (a, b) in enumerate(subs):
+            label_a = f"[项{i}] {a}" if (is_long_item and s_idx > 0) else a
+            rows.append(["", ctx.p_fit(label_a, _eff_b[1] - 4, ParagraphStyle("sa", parent=ctx.small, alignment=TA_RIGHT)), ctx.p_fit(b, _eff_b[2] - 4, ctx.small), "", "", "", "", ""])
         end_r = len(rows) - 1
         item_groups.append((start_r, end_r, is_long_item))
         rows.append(None)  # 项目分隔线占位
@@ -416,8 +426,12 @@ def _build_b(ctx, W):
         row_map[idx_r] = len(final)
         final.append(row)
     for start_r, end_r, is_long_item in item_groups:
-        if not is_long_item and end_r > start_r:
-            nosplits.append((row_map[start_r], row_map[end_r]))
+        if end_r > start_r:
+            if not is_long_item:
+                nosplits.append((row_map[start_r], row_map[end_r]))
+            else:
+                # 超长说明可跨页拆分：仅将主行与首条说明保持同页，避免孤立主行或 LayoutError
+                nosplits.append((row_map[start_r], row_map[start_r + 1]))
     lt = Table(final, colWidths=cols, repeatRows=1)
     pad_b = 1.4 if ctx.compact else 2.4
     st = [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f3f5f7")), ("LINEABOVE", (0, 0), (-1, 0), 0.9, INK), ("LINEBELOW", (0, 0), (-1, 0), 0.9, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -479,25 +493,39 @@ def _build_c(ctx, W):
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 2, 12, {5: _unit_strs, 6: _amt_strs}, ctx.cell_c.fontSize)  # 单价/总价列默认 6+6 内边距
+    _eff_c = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     rows = [[ctx.p(h, ctx.cell_c) for h in hdr]]
-    spans, prev, start = [], None, None
-    # 样张中连续同名系统合并“名称”单元格。合并单元格无法跨页拆分：明细超过 18 行（可能跨页）时改为逐行重复名称
-    allow_merge = len(snap["lines"]) <= 18
-    for i, ln in enumerate(snap["lines"], 1):
+    pad_c = 2.6 if ctx.compact else 5
+    # R03.2-FINAL-CLOSURE：按估算行高而非仅行数决定连续同名合并，避免超长描述导致 SPAN 跨页失败
+    est_heights = []
+    for ln in snap["lines"]:
+        rmk = _c_remark(ln, show_desc=ctx.show_c_description)
+        n_lines = max(
+            wrap_mixed_text(ln["name"], _eff_c[1] - 12, ctx.cell_c.fontName, ctx.cell_c.fontSize).count("\n") + 1,
+            wrap_mixed_text(ln["model"], _eff_c[2] - 12, ctx.cell_c.fontName, ctx.cell_c.fontSize).count("\n") + 1,
+            wrap_mixed_text(rmk, _eff_c[7] - 12, ctx.cell_c.fontName, ctx.cell_c.fontSize).count("\n") + 1,
+        )
+        est_heights.append(n_lines * ctx.cell_c.leading + 2 * pad_c)
+    total_est_h = sum(est_heights)
+    # 估算总表高在首单页安全范围内（<= 145mm）且同组高度可控（<= 100mm、<= 10 行）时才合并连续同名
+    allow_global_merge = total_est_h <= 145 * mm
+    spans, prev, start, group_h = [], None, None, 0.0
+    for i, (ln, rh) in enumerate(zip(snap["lines"], est_heights), 1):
         r = len(rows)
-        same = allow_merge and prev is not None and ln["name"] == prev
-        rows.append([ctx.p(i, ctx.cell_c), "" if same else ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell_c), ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
+        same = allow_global_merge and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
+        rows.append([ctx.p(i, ctx.cell_c), "" if same else ctx.p_fit(ln["name"], _eff_c[1] - 12, ctx.cell_c), ctx.p_fit(ln["model"], _eff_c[2] - 12, ctx.cell_c), ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
                      ctx.p(ln["qty_total"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
-                     ctx.p(_c_remark(ln, show_desc=ctx.show_c_description), ctx.cell_c)])
+                     ctx.p_fit(_c_remark(ln, show_desc=ctx.show_c_description), _eff_c[7] - 12, ctx.cell_c)])
         if same:
             spans.append((start, r))
+            group_h += rh
         else:
             start = r
+            group_h = rh
         prev = ln["name"]
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    pad_c = 2.6 if ctx.compact else 5
     st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_c), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_c)]
     merged = {}
     for a, b in spans:
@@ -510,12 +538,54 @@ def _build_c(ctx, W):
     notes_flow = _note_block(ctx, W)
     sign = Table([["", ctx.p(ent["name"])], ["", ctx.p(snap["quote_date"])]], colWidths=[W * 0.62, W * 0.38])
     sign.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
-    # 避免末尾仅公司名与日期孤立占满一页：常规条款（≤8条）时将条款与落款组合在一起分页
-    if len(_terms(snap)) <= 8:
+    # 避免末尾仅公司名与日期孤立占满一页：常规条款整体分组；条款较多时将末 2 条与落款绑定；无条款时将合计末项与落款绑定
+    if notes_flow and len(_terms(snap)) <= 8:
         story += totals_flow + [KeepTogether(notes_flow + [Spacer(1, 6 * mm), sign])]
+    elif len(notes_flow) >= 2:
+        story += totals_flow + notes_flow[:-2] + [KeepTogether(notes_flow[-2:] + [Spacer(1, 6 * mm), sign])]
+    elif totals_flow:
+        story += totals_flow[:-1] + [KeepTogether(totals_flow[-1:] + notes_flow + [Spacer(1, 6 * mm), sign])]
     else:
-        story += totals_flow + notes_flow + [Spacer(1, 6 * mm), KeepTogether([sign])]
+        story += [Spacer(1, 6 * mm), KeepTogether([sign])]
     return story
+
+
+def _split_long_desc_chunks(text: str, max_chars: int = 160) -> list[str]:
+    """将超长产品说明按自然段落与句号/分号拆分为可跨页的小块，确保每行表格都能在单页内安全排布。"""
+    s = (text or "").strip()
+    if not s:
+        return []
+    out = []
+    for para in [p.strip() for p in s.splitlines() if p.strip()]:
+        if len(para) <= max_chars:
+            out.append(para)
+            continue
+        cur = ""
+        # 按中文/英文句读优先切分
+        buf = ""
+        for ch in para:
+            buf += ch
+            if ch in "。；;!！?" and len(buf) >= 20:
+                if cur and len(cur) + len(buf) > max_chars:
+                    out.append(cur)
+                    cur = buf
+                else:
+                    cur += buf
+                buf = ""
+            elif len(buf) >= max_chars:
+                if cur:
+                    out.append(cur)
+                    cur = ""
+                out.append(buf)
+                buf = ""
+        rem = cur + buf
+        if rem:
+            if len(rem) <= max_chars:
+                out.append(rem)
+            else:
+                for idx in range(0, len(rem), max_chars):
+                    out.append(rem[idx : idx + max_chars])
+    return out or [s]
 
 
 def _c_remark(ln, show_desc=False):

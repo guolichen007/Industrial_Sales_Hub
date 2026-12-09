@@ -92,11 +92,13 @@ def test_R02_03_sender_default_override_and_v2_inherit(client_for, base):
     ent = base["ents"][0]
     LegalEntity.objects.filter(pk=ent.pk).update(default_sender_name="主体默认发件人", default_sender_phone="021-00000000", default_sender_email="default@example.test")
     # 发件人/前缀属于模板签收要素：修改后需负责人先预览确认再按新版本重新签收
+    from apps.organizations.services import QUOTE_SIGNOFF_CHECKLIST
+
     lc = client_for("leader")
     rp0 = lc.post(f"/api/legal-entities/{ent.id}/signoff-preview/", {}, format="json")
     assert rp0.status_code == 200
     assert lc.post(f"/api/legal-entities/{ent.id}/signoff-preview-confirm/", {"preview_pdf_sha256": rp0["X-Preview-Pdf-Sha256"]}, format="json").status_code == 200
-    r0 = lc.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "R02-03 测试：核对发件人配置后重新签收", "preview_pdf_sha256": rp0["X-Preview-Pdf-Sha256"]}, format="json")
+    r0 = lc.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "R02-03 测试：核对发件人配置后重新签收", "checklist": list(QUOTE_SIGNOFF_CHECKLIST), "preview_pdf_sha256": rp0["X-Preview-Pdf-Sha256"]}, format="json")
     assert r0.status_code in (200, 201), r0.json()
     a = client_for("assistant")
     q = _mk_quote(client_for, base)

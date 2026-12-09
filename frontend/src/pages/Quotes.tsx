@@ -28,6 +28,7 @@ function NewQuote({
   const [contactObj, setContactObj] = useState<any>(null);
   const [project, setProject] = useState<number | "">(projectId || "");
   const [projectObj, setProjectObj] = useState<any>(null);
+  const [partyHint, setPartyHint] = useState<string>("");
   const [title, setTitle] = useState("");
   const [pickedRev, setPickedRev] = useState<any>(sourceRevision || null);
   const [copyPrices, setCopyPrices] = useState<boolean>(true);
@@ -37,12 +38,21 @@ function NewQuote({
   if (!ridRef.current) ridRef.current = newRequestId();
 
   useEffect(() => {
+    if (projectId && project !== projectId) setProject(projectId);
+  }, [projectId]);
+
+  useEffect(() => {
     if (ents && !entity) setEntity(ents.filter((e) => e.active)[0]?.id || "");
   }, [ents, entity]);
 
   useEffect(() => {
-    if (!project) return;
+    if (!project) {
+      setPartyHint("");
+      return;
+    }
+    let cancelled = false;
     get(`/projects/${project}/`).then((p: any) => {
+      if (cancelled) return;
       setProjectObj(p);
       // R03.2-FINAL-CLOSURE：仅当项目存在唯一明确「客户」参与方时才自动建议接收客户，绝不把主机厂/业主/投资方冒充客户
       if (!recipient && Array.isArray(p?.parties)) {
@@ -52,9 +62,24 @@ function NewQuote({
         if (picked?.account) {
           setRecipient(picked.account);
           setRecipientObj({ id: picked.account, name: picked.account_name });
+          setPartyHint(`已根据项目唯一客户建议「${picked.account_name}」，可手动修改`);
+          // 仅存在唯一明确关联联系人时提供默认建议
+          get<any>("/contacts/options/" + qs({ account: String(picked.account) })).then((res) => {
+            if (cancelled) return;
+            const rows = Array.isArray(res) ? res : res?.results || [];
+            if (rows.length === 1) {
+              setContact(rows[0].id);
+              setContactObj(rows[0]);
+            }
+          }).catch(() => null);
+        } else if (clients.length > 1) {
+          setPartyHint("该项目关联了多个客户，请手动确认本次报价的接收客户");
+        } else {
+          setPartyHint("");
         }
       }
     }).catch(() => null);
+    return () => { cancelled = true; };
   }, [project]);
 
   const originEntityId = preset?.legal_entity || pickedRev?.legal_entity || null;
@@ -81,7 +106,7 @@ function NewQuote({
           project: project || null,
           title,
           copy_prices: copyPrices,
-          expected_version: presetEffectiveVer,
+          version: presetEffectiveVer,
           request_id: ridRef.current,
         });
       } else if (mode === "history") {
@@ -108,6 +133,8 @@ function NewQuote({
       }
       nav(`/quotes/${q.id}`);
     } catch (e) {
+      // 失败后重置 request_id，确保用户修正/重新确认版本后重试使用新请求标识
+      ridRef.current = newRequestId();
       fail(e);
     } finally {
       setBusy(false);
@@ -177,6 +204,13 @@ function NewQuote({
       </Field>
       {(mode === "preset" || mode === "history") && (
         <div className="notice" style={{ marginTop: 10 }}>
+          <div className="micro" style={{ marginBottom: 4 }}>
+            {mode === "preset"
+              ? `价格与明细来源：常用模板「${preset.name}」（${preset.scope === "SHARED" ? "正式 " : "个人 "}V${presetEffectiveVer}）`
+              : pickedRev
+                ? `价格与明细来源：历史冻结报价 ${pickedRev.code}（${pickedRev.legal_entity_name}）`
+                : "请先选择来源历史冻结报价"}
+          </div>
           <label className="chk">
             <input type="checkbox" checked={copyPrices} onChange={(e) => setCopyPrices(e.target.checked)} />
             继承来源单价{isCrossEntity ? "（当前为跨公司复制，默认不继承；取消勾选后新行单价待人工确认）" : "（同公司默认继承；取消勾选则新行单价待人工确认）"}
@@ -184,7 +218,7 @@ function NewQuote({
         </div>
       )}
       <div className="fieldset" style={{ marginTop: 14 }}>
-        <Field label="接收客户 *" full hint="报价必须明确接收客户；客户与联系人不会从模板/历史报价自动带入">
+        <Field label="接收客户 *" full hint={partyHint || "报价必须明确接收客户；客户与联系人不会从模板/历史报价自动带入"}>
           <SearchSelect
             endpoint="/accounts/options/"
             value={recipient}
@@ -564,13 +598,35 @@ export default function Quotes() {
   const [sp, setSp] = useSearchParams();
   const [presetProject, setPresetProject] = useState<number | undefined>(() => Number(sp.get("project")) || undefined);
   const [modal, setModal] = useState<null | { kind: "choose" } | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(
-    sp.get("new") === "1" ? { kind: "choose" } : null,
+    () => {
+      if (sp.get("new") !== "1") return null;
+      const src = sp.get("source");
+      if (src === "blank") return { kind: "blank" };
+      if (src === "history") return { kind: "history" };
+      return { kind: "choose" };
+    },
   );
   useEffect(() => {
     if (sp.get("new") === "1") {
+      // R03.2-FINAL-CLOSURE：先完整捕获 project / source / preset 创建上下文，再清理 URL，避免刷新或同路由再次进入丢失上下文
       const pid = Number(sp.get("project")) || undefined;
-      if (pid) setPresetProject(pid);
-      setModal({ kind: "choose" });
+      const src = sp.get("source");
+      const presetId = Number(sp.get("preset")) || undefined;
+      setPresetProject(pid);
+      if (presetId) {
+        get<any>(`/quote-presets/${presetId}/`)
+          .then((p) => {
+            if (p?.usable) setModal({ kind: "preset", preset: p });
+            else setModal({ kind: "choose" });
+          })
+          .catch(() => setModal({ kind: "choose" }));
+      } else if (src === "blank") {
+        setModal({ kind: "blank" });
+      } else if (src === "history") {
+        setModal({ kind: "history" });
+      } else {
+        setModal({ kind: "choose" });
+      }
       setSp({}, { replace: true });
     }
   }, [sp, setSp]);

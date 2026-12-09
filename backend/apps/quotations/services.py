@@ -736,20 +736,27 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
         pv = preset.published_version
         if not pv or pv.status not in QuotePresetVersion.PUBLISHED_STATUSES:
             raise BusinessError("该团队模板尚未审批发布，暂不能使用。", code="preset_unpublished", http_status=409)
-        req_ver = data.get("version")
-        if req_ver is not None and str(req_ver) != "" and int(req_ver) != pv.version:
-            raise BusinessError("团队共享模板只能使用当前正式发布版本，不允许指定历史或未发布版本。", code="cannot_bypass_published_version", http_status=409)
 
-    # R03.2-FINAL-CLOSURE：行锁内校验 expected_version，防止员工查看 V3 期间负责人发布 V4 后不知情创建报价
-    exp_ver = data.get("expected_version")
-    if exp_ver is not None and str(exp_ver) != "":
+    # R03.2-FINAL-CLOSURE：复用 version 参数在行锁内校验版本一致性（共享版与个人版统一校验，非法值 400，版本漂移 409）
+    req_ver = data.get("version")
+    if req_ver is not None and str(req_ver) != "":
+        if isinstance(req_ver, bool):
+            raise BusinessError("version 应为正整数版本号。", code="bad_version", http_status=400)
         try:
-            exp_ver_int = int(exp_ver)
+            req_ver_int = int(req_ver)
         except (TypeError, ValueError):
-            raise BusinessError("expected_version 应为整数版本号。", code="bad_version", http_status=400)
-        if exp_ver_int != pv.version:
+            raise BusinessError("version 应为正整数版本号。", code="bad_version", http_status=400)
+        if req_ver_int <= 0:
+            raise BusinessError("version 应为正整数版本号。", code="bad_version", http_status=400)
+        if req_ver_int != pv.version:
+            if preset.scope == QuotePreset.SHARED:
+                raise BusinessError(
+                    f"团队模板当前正式发布版本为 V{pv.version}（您提交的是 V{req_ver_int}），不允许使用历史或未发布版本，请刷新模板列表重新确认。",
+                    code="preset_version_changed",
+                    http_status=409,
+                )
             raise BusinessError(
-                f"模板版本已更新为 V{pv.version}（您当前查看的是 V{exp_ver_int}），请刷新模板列表确认最新内容后再创建报价。",
+                f"个人模板当前最新版本为 V{pv.version}（您提交的是 V{req_ver_int}），请刷新模板列表重新确认。",
                 code="preset_version_changed",
                 http_status=409,
             )

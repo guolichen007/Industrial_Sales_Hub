@@ -224,12 +224,13 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         if e.current_signoff(TEMPLATE_VERSION):
             raise BusinessError("当前模板版本与配置已签收", code="already_signed")
         pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64) or ""
+        checked_items = org_services.validate_signoff_checklist(request.data.get("checklist"), TemplateSignoffPreview.QUOTE)
         prev_rec = org_services.assert_direct_signoff_preview_confirmed(e, TemplateSignoffPreview.QUOTE, request.user, preview_pdf_sha256=pdf_sha)
         cfg = {k: getattr(e, k) for k in e.SIGNOFF_FIELDS}
-        if isinstance(request.data.get("checklist"), (dict, list)):
-            cfg["_checklist"] = request.data["checklist"]
+        cfg["_checklist"] = checked_items
         cfg["_preview_confirmation"] = {
             "preview_pdf_sha256": prev_rec.preview_pdf_sha256,
+            "template_version": TEMPLATE_VERSION,
             "confirmed_by": request.user.name,
             "confirmed_at": prev_rec.confirmed_at.isoformat() if prev_rec.confirmed_at else "",
         }
@@ -257,7 +258,11 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
             raise BusinessError("当前没有有效签收", code="not_signed")
         so.revoked_by, so.revoked_at, so.revoke_reason = request.user, timezone.now(), str_param(request.data.get("reason"), "reason", 300) or ""
         so.save()
-        audit(request, "signoff_revoke", "legal_entity", e.id, f"撤销报价模板签收 {e.short_name}", {"signoff_id": so.id})
+        # R03.2-FINAL-CLOSURE：撤销签收后，将该主体已有待审批变更申请标记 STALE，禁止旧申请审批后静默复活授权
+        staled = LegalEntityChangeRequest.objects.select_for_update().filter(
+            legal_entity=e, status=LegalEntityChangeRequest.PENDING
+        ).update(status=LegalEntityChangeRequest.STALE)
+        audit(request, "signoff_revoke", "legal_entity", e.id, f"撤销报价模板签收 {e.short_name}", {"signoff_id": so.id, "staled_change_requests": staled})
         return Response(LegalEntitySerializer(e, context={"request": request}).data)
 
     @action(detail=True, methods=["post"], url_path="contract-signoff-preview")
@@ -311,12 +316,13 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         if e.current_contract_signoff(ContractRevision.TEMPLATE_VERSION):
             raise BusinessError("当前合同模板版本与主体配置已批准", code="already_signed")
         pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64) or ""
+        checked_items = org_services.validate_signoff_checklist(request.data.get("checklist"), TemplateSignoffPreview.CONTRACT)
         prev_rec = org_services.assert_direct_signoff_preview_confirmed(e, TemplateSignoffPreview.CONTRACT, request.user, preview_pdf_sha256=pdf_sha)
         cfg = {k: getattr(e, k) for k in e.CONTRACT_SIGNOFF_FIELDS}
-        if isinstance(request.data.get("checklist"), (dict, list)):
-            cfg["_checklist"] = request.data["checklist"]
+        cfg["_checklist"] = checked_items
         cfg["_preview_confirmation"] = {
             "preview_pdf_sha256": prev_rec.preview_pdf_sha256,
+            "template_version": ContractRevision.TEMPLATE_VERSION,
             "confirmed_by": request.user.name,
             "confirmed_at": prev_rec.confirmed_at.isoformat() if prev_rec.confirmed_at else "",
         }
@@ -344,7 +350,10 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
             raise BusinessError("当前没有有效的合同模板批准", code="not_signed")
         so.revoked_by, so.revoked_at, so.revoke_reason = request.user, timezone.now(), str_param(request.data.get("reason"), "reason", 300) or ""
         so.save()
-        audit(request, "signoff_contract_revoke", "legal_entity", e.id, f"撤销合同模板批准 {e.short_name}", {"signoff_id": so.id})
+        staled = LegalEntityChangeRequest.objects.select_for_update().filter(
+            legal_entity=e, status=LegalEntityChangeRequest.PENDING
+        ).update(status=LegalEntityChangeRequest.STALE)
+        audit(request, "signoff_contract_revoke", "legal_entity", e.id, f"撤销合同模板批准 {e.short_name}", {"signoff_id": so.id, "staled_change_requests": staled})
         return Response(LegalEntitySerializer(e, context={"request": request}).data)
 
     @action(detail=True, methods=["get"], url_path="signoffs")

@@ -19,12 +19,32 @@ def payload_hash(payload: dict) -> str:
     return sha256_bytes(canonical_json(payload))  # canonical_json 已返回 UTF-8 bytes
 
 
-def run_idempotent(resource: str, request_key: str, payload: dict, build):
-    """返回 (response_dict, replayed: bool)。build 为无参副作用函数，返回可 JSON 序列化的响应体。"""
+def _scoped_key(resource: str, request_key: str, user_id=None) -> str:
+    if user_id is not None:
+        return f"{resource}:u{user_id}:{request_key}"[:160]
+    return f"{resource}:{request_key}"[:160]
+
+
+def run_idempotent(resource: str, request_key: str, payload: dict, build, *, user_id=None, legacy_owner_check=None):
+    """返回 (response_dict, replayed: bool)。build 为无参副作用函数，返回可 JSON 序列化的响应体。
+    R03.2-FINAL-CLOSURE：传入 user_id 时按用户隔离幂等键（resource:u<uid>:key），
+    跨用户不共享缓存；若存在旧版未绑定用户的记录，仅在 legacy_owner_check 确认归属当前用户时重放。"""
     from .models import IdempotencyRecord
 
-    key = f"{resource}:{request_key}"[:160]
+    key = _scoped_key(resource, request_key, user_id=user_id)
     ph = payload_hash(payload)
+
+    # 兼容旧版未绑定 user 的幂等记录：仅当归属当前用户时才重放/报冲突，绝不跨用户返回缓存
+    if user_id is not None and not IdempotencyRecord.objects.filter(key=key).exists():
+        legacy_key = _scoped_key(resource, request_key, user_id=None)
+        legacy = IdempotencyRecord.objects.filter(key=legacy_key).first()
+        if legacy is not None and callable(legacy_owner_check) and legacy_owner_check(legacy):
+            if legacy.payload_hash != ph:
+                raise BusinessError("该请求标识已用于不同内容：请更换请求标识或核对是否重复提交。", code="idempotency_conflict", http_status=409)
+            if legacy.status == IdempotencyRecord.DONE:
+                return legacy.response_json, True
+            raise BusinessError("相同请求正在处理中，请稍后刷新查看结果。", code="idempotency_inflight", http_status=409)
+
     try:
         with transaction.atomic():
             IdempotencyRecord.objects.create(key=key, payload_hash=ph, response_json={}, status=IdempotencyRecord.PENDING)
@@ -44,7 +64,7 @@ def run_idempotent(resource: str, request_key: str, payload: dict, build):
     return resp, False
 
 
-def lookup_done(resource, request_key, payload):
+def lookup_done(resource, request_key, payload, *, user_id=None, legacy_owner_check=None):
     """重放预检（用于需要在加锁/校验前判重的场景）：
     - 无记录 → None（首次执行）；
     - DONE 且同 payload → 返回存储的响应体（重放）；
@@ -52,8 +72,12 @@ def lookup_done(resource, request_key, payload):
     - PENDING → 409 idempotency_inflight。"""
     from .models import IdempotencyRecord
 
-    key = f"{resource}:{request_key}"[:160]
+    key = _scoped_key(resource, request_key, user_id=user_id)
     rec = IdempotencyRecord.objects.filter(key=key).first()
+    if rec is None and user_id is not None and callable(legacy_owner_check):
+        legacy = IdempotencyRecord.objects.filter(key=_scoped_key(resource, request_key, user_id=None)).first()
+        if legacy is not None and legacy_owner_check(legacy):
+            rec = legacy
     if rec is None:
         return None
     if rec.payload_hash != payload_hash(payload):

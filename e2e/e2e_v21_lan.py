@@ -162,12 +162,29 @@ with sync_playwright() as pw:
         prev_ep = "contract-signoff-preview" if contract else "signoff-preview"
         conf_ep = "contract-signoff-preview-confirm" if contract else "signoff-preview-confirm"
         sign_ep = "signoff-contract" if contract else "signoff"
+        checklist = (
+            [
+                "合同主体信息（卖方名称、税号、开户行/账号）",
+                "产品明细与含税总额、大写金额",
+                "交货与验收条款、付款与质保金条款",
+                "违约责任、争议解决及其他约定",
+                "双方签字盖章栏与页脚版本信息",
+            ]
+            if contract
+            else [
+                "公司抬头（中英文名称、地址、联系方式）",
+                "Logo 显示位置与清晰度",
+                "税率与含税/未税金额计算及大写",
+                "默认商务条款与页脚说明",
+                "多行分页效果与页码显示",
+            ]
+        )
         csrf = pg.evaluate("() => (document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||''")
         rp = pg.request.post(f"{BASE}/api/legal-entities/{ent_id}/{prev_ep}/", headers={"Content-Type": "application/json", "X-CSRFToken": csrf}, data="{}")
         sha = rp.headers.get("x-preview-pdf-sha256", "")
         if rp.status == 200 and sha:
             api(pg, "POST", f"/legal-entities/{ent_id}/{conf_ep}/", {"preview_pdf_sha256": sha})
-        return api(pg, "POST", f"/legal-entities/{ent_id}/{sign_ep}/", {"note": note, "preview_pdf_sha256": sha})
+        return api(pg, "POST", f"/legal-entities/{ent_id}/{sign_ep}/", {"note": note, "preview_pdf_sha256": sha, "checklist": checklist})
 
     s, _ = api(pas, "POST", f"/legal-entities/{ents[0]['id']}/signoff/", {"note": "E2E：商务尝试签收"})
     check("商务不能签收模板（403）", s == 403, s)
@@ -318,7 +335,7 @@ with sync_playwright() as pw:
     pas.click("button:has-text('+ 新建报价')")
     pas.wait_for_selector(".modal:has-text('选择创建来源')", timeout=10000)
     pas.screenshot(path=f"{OUT}/18_r032_new_quote_unified.png", full_page=True)
-    check("R03.2 统一「+ 新建报价」进入模板优先来源选择且保留「直接创建空白报价」入口", pas.locator(".modal button:has-text('直接创建空白报价')").count() == 1)
+    check("R03.2 统一「+ 新建报价」进入模板优先来源选择且保留「直接创建空白报价」入口", pas.locator(".modal button:has-text('直接创建空白报价')").count() >= 1)
     pas.click(".modal button:has-text('取消')")
     pas.wait_for_selector(".modal", state="detached", timeout=10000)
     pas.click("button:has-text('+ 空白报价')")

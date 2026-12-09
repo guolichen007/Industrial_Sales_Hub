@@ -188,6 +188,18 @@ class QuoteViewSet(viewsets.ModelViewSet):
         # R02-01：询价登记已废止。旧客户端提交 inquiry 参数时明确拒绝，不静默忽略。
         if "inquiry" in (request.data or {}):
             raise serializers.ValidationError({"inquiry": "询价登记已废止：请直接新建报价，无需关联询价。"})
+        from apps.common.idempotency import request_id_of
+
+        if request_id_of(request):
+            payload = {k: v for k, v in request.data.items() if k in ("project", "legal_entity", "recipient", "recipient_contact", "title")}
+
+            def _build():
+                s = self.get_serializer(data=request.data)
+                s.is_valid(raise_exception=True)
+                self.perform_create(s)
+                return _json_safe(s.data)
+
+            return _idempotent(request, "quote-create", payload, _build, user_scoped=True)
         return super().create(request, *a, **kw)
 
     def perform_create(self, s):
@@ -411,7 +423,7 @@ class QuoteViewSet(viewsets.ModelViewSet):
             audit(request, "copy_from_revision", "quote", q.id, f"从历史报价版本 #{src_id} 复制新建报价 {q.code}")
             return _json_safe(QuoteSerializer(q).data)
 
-        return _idempotent(request, "quote-copy-from-revision", payload, _build)
+        return _idempotent(request, "quote-copy-from-revision", payload, _build, user_scoped=True)
 
 
 def _json_safe(data):
@@ -432,14 +444,28 @@ def _fresh(rev_id):
     return QuoteRevision.objects.select_related("quote").get(pk=rev_id)
 
 
-def _idempotent(request, resource, payload, build):
-    """quick-create 稳定幂等包装：有 request_id 时启用幂等记录（同内容重放/不同内容 409）；
-    无 request_id 时直接执行（数据库唯一约束兜底）。"""
+def _quote_legacy_owner_check(user):
+    def _check(rec):
+        body = rec.response_json if isinstance(rec.response_json, dict) else {}
+        if body.get("owner") == user.id:
+            return True
+        qid = body.get("id")
+        if qid:
+            return Quote.objects.filter(pk=qid, owner_id=user.id).exists()
+        return False
+
+    return _check
+
+
+def _idempotent(request, resource, payload, build, *, user_scoped=False):
+    """稳定幂等包装：有 request_id 时启用幂等记录（同内容重放/不同内容 409）；
+    user_scoped=True 时按当前用户隔离幂等键，跨用户不共享缓存，兼容旧记录时核实归属。"""
     from apps.common.idempotency import request_id_of, run_idempotent
 
     rid = request_id_of(request)
     if rid:
-        body, replayed = run_idempotent(resource, rid, payload, build)
+        kw = {"user_id": request.user.id, "legacy_owner_check": _quote_legacy_owner_check(request.user)} if user_scoped else {}
+        body, replayed = run_idempotent(resource, rid, payload, build, **kw)
         return Response(body, status=200 if replayed else 201)
     return Response(build(), status=201)
 
@@ -910,11 +936,11 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
                     raise serializers.ValidationError({f: "日期格式应为 YYYY-MM-DD"})
         sort_by = p.get("sort") or "usage"
         if sort_by == "recent":
-            qs = qs.order_by(F("last_used_at").desc(nulls_last=True), "-updated_at")
+            qs = qs.order_by(F("last_used_at").desc(nulls_last=True), "-updated_at", "-id")
         elif sort_by == "created":
             qs = qs.order_by("-created_at", "-id")
         else:
-            qs = qs.order_by("-usage_count", F("last_used_at").desc(nulls_last=True), "-updated_at")
+            qs = qs.order_by("-usage_count", F("last_used_at").desc(nulls_last=True), "-updated_at", "-id")
         q_kw = (str_param(p.get("q"), "q", 100) or "").lower()
         st_kw = (str_param(p.get("supply_type"), "supply_type", 60) or "").lower()
         status_filter = (p.get("status") or "").strip().upper()
@@ -922,30 +948,39 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
         if usable_only:
             qs = qs.filter(active=True)
         out = []
-        # R03.2-FINAL-CLOSURE：先过滤再截断（最多返回 300 条），避免模板总数 >300 时搜索遗漏符合条件的旧模板
-        for preset in qs:
-            item = self._serialize(preset)
-            if usable_only and not item["usable"]:
-                continue
-            if status_filter == "PUBLISHED":
-                if not item["published_version"] and item["scope"] == QuotePreset.SHARED:
+        # R03.2-FINAL-CLOSURE：分批迭代先过滤再截断（最多返回 300 条），id tie-break 保证顺序稳定、>300 不漏项
+        batch_size = 200
+        offset = 0
+        while len(out) < 300:
+            batch = list(qs[offset : offset + batch_size])
+            if not batch:
+                break
+            offset += len(batch)
+            for preset in batch:
+                item = self._serialize(preset)
+                if usable_only and not item["usable"]:
                     continue
-            elif status_filter in (QuotePresetVersion.PENDING, QuotePresetVersion.REJECTED, QuotePresetVersion.DRAFT, QuotePresetVersion.PRIVATE):
-                if item["latest_status"] != status_filter and not (status_filter == QuotePresetVersion.PENDING and item["pending_version"]):
-                    continue
-            lines = (item.get("payload") or {}).get("lines") or []
-            if st_kw:
-                if not any(st_kw in (ln.get("supply_type") or "").lower() for ln in lines):
-                    continue
-            if q_kw:
-                hay = " ".join(
-                    [item["name"], item["legal_entity_name"]]
-                    + [f"{ln.get('name', '')} {ln.get('model', '')} {ln.get('brand', '')} {ln.get('supply_type', '')}" for ln in lines]
-                ).lower()
-                if q_kw not in hay:
-                    continue
-            out.append(item)
-            if len(out) >= 300:
+                if status_filter == "PUBLISHED":
+                    if not item["published_version"] and item["scope"] == QuotePreset.SHARED:
+                        continue
+                elif status_filter in (QuotePresetVersion.PENDING, QuotePresetVersion.REJECTED, QuotePresetVersion.DRAFT, QuotePresetVersion.PRIVATE):
+                    if item["latest_status"] != status_filter and not (status_filter == QuotePresetVersion.PENDING and item["pending_version"]):
+                        continue
+                lines = (item.get("payload") or {}).get("lines") or []
+                if st_kw:
+                    if not any(st_kw in (ln.get("supply_type") or "").lower() for ln in lines):
+                        continue
+                if q_kw:
+                    hay = " ".join(
+                        [item["name"], item["legal_entity_name"]]
+                        + [f"{ln.get('name', '')} {ln.get('model', '')} {ln.get('brand', '')} {ln.get('supply_type', '')}" for ln in lines]
+                    ).lower()
+                    if q_kw not in hay:
+                        continue
+                out.append(item)
+                if len(out) >= 300:
+                    break
+            if len(batch) < batch_size:
                 break
         return Response(out)
 
@@ -1080,9 +1115,9 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
 
     @action(detail=True, methods=["post"], url_path="apply")
     def apply(self, request, pk=None):
-        """应用模板创建全新报价（幂等、原子累加 usage_count）。"""
+        """应用模板创建全新报价（按用户隔离幂等、复用 version 行锁校验、原子累加 usage_count）。"""
         preset = self.get_object()
-        payload = {k: v for k, v in request.data.items() if k in ("version", "expected_version", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
+        payload = {k: v for k, v in request.data.items() if k in ("version", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
         payload["preset_id"] = preset.id
 
         def _build():
@@ -1092,7 +1127,7 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             audit(request, "apply_preset", "quote", q.id, f"应用模板「{preset.name}」创建报价 {q.code}")
             return _json_safe(QuoteSerializer(q).data)
 
-        return _idempotent(request, f"quote-preset-apply:{preset.id}", payload, _build)
+        return _idempotent(request, f"quote-preset-apply:{preset.id}", payload, _build, user_scoped=True)
 
 
 # R02-01：InquirySerializer / InquiryViewSet 已移除（询价登记废止）。

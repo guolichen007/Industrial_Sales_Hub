@@ -199,18 +199,20 @@ def update_change_request(cr_id: int, updates: dict, user, change_note=None) -> 
     # 修改候选内容后强制清空旧预览（报价 + 合同），要求负责人重新预览与确认
     cr.preview_payload_sha256 = ""
     cr.preview_pdf_sha256 = ""
+    cr.preview_template_version = ""
     cr.preview_source_revision = None
     cr.previewed_by = None
     cr.previewed_at = None
     cr.contract_preview_payload_sha256 = ""
     cr.contract_preview_pdf_sha256 = ""
+    cr.contract_preview_template_version = ""
     cr.contract_previewed_by = None
     cr.contract_previewed_at = None
     cr.save(update_fields=[
         "payload", "payload_sha256", "change_note",
-        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
+        "preview_payload_sha256", "preview_pdf_sha256", "preview_template_version", "preview_source_revision",
         "previewed_by", "previewed_at",
-        "contract_preview_payload_sha256", "contract_preview_pdf_sha256",
+        "contract_preview_payload_sha256", "contract_preview_pdf_sha256", "contract_preview_template_version",
         "contract_previewed_by", "contract_previewed_at", "updated_at",
     ])
     return cr
@@ -247,18 +249,20 @@ def upload_change_request_logo(cr_id: int, file_obj, user) -> LegalEntityChangeR
     cr.payload_sha256 = change_request_payload_sha256(payload)
     cr.preview_payload_sha256 = ""
     cr.preview_pdf_sha256 = ""
+    cr.preview_template_version = ""
     cr.preview_source_revision = None
     cr.previewed_by = None
     cr.previewed_at = None
     cr.contract_preview_payload_sha256 = ""
     cr.contract_preview_pdf_sha256 = ""
+    cr.contract_preview_template_version = ""
     cr.contract_previewed_by = None
     cr.contract_previewed_at = None
     cr.save(update_fields=[
         "payload", "payload_sha256",
-        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
+        "preview_payload_sha256", "preview_pdf_sha256", "preview_template_version", "preview_source_revision",
         "previewed_by", "previewed_at",
-        "contract_preview_payload_sha256", "contract_preview_pdf_sha256",
+        "contract_preview_payload_sha256", "contract_preview_pdf_sha256", "contract_preview_template_version",
         "contract_previewed_by", "contract_previewed_at", "updated_at",
     ])
     return cr
@@ -278,8 +282,10 @@ def submit_change_request(cr_id: int, user, change_note: str = "") -> LegalEntit
         legal_entity=entity, status=LegalEntityChangeRequest.PENDING
     ).exclude(pk=cr.pk).exists():
         raise BusinessError("该公司已有一个待审核的变更申请，请待审批完成或撤回后再提交。", code="pending_exists", http_status=409)
-    # 提交前对完整候选 payload 做完整性校验
+    # 提交前对完整候选 payload 做完整性校验，并拒绝无任何实际变更的空申请
     validate_full_change_payload(cr.payload or {}, entity)
+    if not compute_entity_diff(entity, cr.payload or {}):
+        raise BusinessError("未检测到任何配置变更，无需提交审批申请；如需对当前正式配置签收，请直接使用模板签收入口。", code="no_changes", http_status=400)
     if change_note:
         cr.change_note = change_note.strip()[:300]
     cr.payload_sha256 = change_request_payload_sha256(cr.payload)
@@ -387,21 +393,19 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
     entity = cr.legal_entity
     src_rev = None
     if source_revision_id is not None:
+        if not can(user, "quote.access"):
+            raise PermissionDenied("无权读取历史报价作为预览样张")
         src_rev = QuoteRevision.objects.select_related("quote").filter(pk=source_revision_id).first()
         if not src_rev or src_rev.quote.legal_entity_id != entity.id:
             raise BusinessError("指定的历史报价版本不存在或不属于当前公司主体。", code="bad_source_revision", http_status=400)
         if src_rev.status != QuoteRevision.GENERATED or src_rev.is_trial or not src_rev.snapshot:
             raise BusinessError("预览样张必须选择已冻结且非试用的正式历史报价版本。", code="bad_source_revision", http_status=400)
+        if src_rev.pricing_policy != QuoteRevision.PRICING_GROSS_FINAL:
+            raise BusinessError("所选历史报价属于旧计价口径（LEGACY），不能直接套用新版含税口径预览；请使用默认标准样张或选择 GROSS_FINAL_V1 报价。", code="legacy_pricing_policy", http_status=400)
         snap = copy.deepcopy(src_rev.snapshot)
     else:
-        src_rev = (
-            QuoteRevision.objects.select_related("quote")
-            .filter(quote__legal_entity=entity, status=QuoteRevision.GENERATED, is_trial=False)
-            .exclude(snapshot={})
-            .order_by("-generated_at", "-id")
-            .first()
-        )
-        snap = copy.deepcopy(src_rev.snapshot) if (src_rev and src_rev.snapshot) else _sample_snapshot_for_entity(entity)
+        # R03.2-FINAL-CLOSURE：默认使用无客户交易数据的固定标准样张，避免历史 LEGACY 计价或敏感客户字段干扰
+        snap = _sample_snapshot_for_entity(entity)
 
     payload = cr.payload or {}
     cand_template_key = payload.get("template_key", entity.template_key)
@@ -458,14 +462,15 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
 
     pdf_bytes = render_quote_pdf(snap)
     pdf_sha = sha256_bytes(pdf_bytes)
-    update_fields = ["preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision", "updated_at"]
-    if cr.preview_payload_sha256 != cr.payload_sha256 or cr.preview_pdf_sha256 != pdf_sha:
-        # 预览内容变化时清空旧确认，需负责人重新确认
+    update_fields = ["preview_payload_sha256", "preview_pdf_sha256", "preview_template_version", "preview_source_revision", "updated_at"]
+    if cr.preview_payload_sha256 != cr.payload_sha256 or cr.preview_pdf_sha256 != pdf_sha or cr.preview_template_version != TEMPLATE_VERSION:
+        # 预览内容或渲染器版本变化时清空旧确认，需负责人重新确认
         cr.previewed_by = None
         cr.previewed_at = None
         update_fields.extend(["previewed_by", "previewed_at"])
     cr.preview_payload_sha256 = cr.payload_sha256
     cr.preview_pdf_sha256 = pdf_sha
+    cr.preview_template_version = TEMPLATE_VERSION
     cr.preview_source_revision = src_rev
     cr.save(update_fields=update_fields)
     return pdf_bytes, cr
@@ -473,7 +478,9 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
 
 @transaction.atomic
 def confirm_change_request_preview(cr_id: int, user, preview_pdf_sha256: str = "") -> LegalEntityChangeRequest:
-    """R03.2-QA-FIX：负责人查看内嵌候选 PDF 后明确确认已核对当前版本，才写入 previewed_by/previewed_at。"""
+    """R03.2-QA-FIX / FINAL-CLOSURE：负责人查看内嵌候选 PDF 后明确确认已核对当前渲染版本，才写入 previewed_by/previewed_at。"""
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
     if not can(user, "template.publish"):
         raise PermissionDenied("仅部门负责人可确认候选 PDF 预览")
     provided_sha = preview_pdf_sha256.strip() if isinstance(preview_pdf_sha256, str) else ""
@@ -484,6 +491,12 @@ def confirm_change_request_preview(cr_id: int, user, preview_pdf_sha256: str = "
         raise BusinessError("仅待审核状态的变更申请可执行预览确认。", code="invalid_status", http_status=409)
     if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256:
         raise BusinessError("请先加载当前候选版本的 PDF 预览，再点击确认核对。", code="preview_required", http_status=409)
+    if cr.preview_template_version != TEMPLATE_VERSION:
+        raise BusinessError(
+            f"当前预览对应的报价模板版本（{cr.preview_template_version or '未记录'}）与当前版本（{TEMPLATE_VERSION}）不一致，请重新加载预览。",
+            code="preview_version_mismatch",
+            http_status=409,
+        )
     if provided_sha != cr.preview_pdf_sha256:
         raise BusinessError("当前展示的预览 PDF 与最新候选版本不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
     cr.previewed_by = user
@@ -560,20 +573,27 @@ def preview_change_request_contract_pdf(cr_id: int, user) -> tuple[bytes, LegalE
     )
     pdf_bytes = render_contract_pdf(fake_rev, watermark=True)
     pdf_sha = sha256_bytes(pdf_bytes)
-    update_fields = ["contract_preview_payload_sha256", "contract_preview_pdf_sha256", "updated_at"]
-    if cr.contract_preview_payload_sha256 != cr.payload_sha256 or cr.contract_preview_pdf_sha256 != pdf_sha:
+    update_fields = ["contract_preview_payload_sha256", "contract_preview_pdf_sha256", "contract_preview_template_version", "updated_at"]
+    if (
+        cr.contract_preview_payload_sha256 != cr.payload_sha256
+        or cr.contract_preview_pdf_sha256 != pdf_sha
+        or cr.contract_preview_template_version != ContractRevision.TEMPLATE_VERSION
+    ):
         cr.contract_previewed_by = None
         cr.contract_previewed_at = None
         update_fields.extend(["contract_previewed_by", "contract_previewed_at"])
     cr.contract_preview_payload_sha256 = cr.payload_sha256
     cr.contract_preview_pdf_sha256 = pdf_sha
+    cr.contract_preview_template_version = ContractRevision.TEMPLATE_VERSION
     cr.save(update_fields=update_fields)
     return pdf_bytes, cr
 
 
 @transaction.atomic
 def confirm_change_request_contract_preview(cr_id: int, user, preview_pdf_sha256: str = "") -> LegalEntityChangeRequest:
-    """R03.2-UAT-FINAL：负责人查看候选合同预览 PDF 后明确确认已核对合同主体变更，才写入 contract_previewed_by/at。"""
+    """R03.2-UAT-FINAL / FINAL-CLOSURE：负责人查看候选合同预览 PDF 后明确确认已核对当前合同渲染版本，才写入 contract_previewed_by/at。"""
+    from apps.contracts.models import ContractRevision
+
     if not can(user, "template.publish"):
         raise PermissionDenied("仅部门负责人可确认候选合同预览")
     provided_sha = preview_pdf_sha256.strip() if isinstance(preview_pdf_sha256, str) else ""
@@ -584,6 +604,12 @@ def confirm_change_request_contract_preview(cr_id: int, user, preview_pdf_sha256
         raise BusinessError("仅待审核状态的变更申请可执行合同预览确认。", code="invalid_status", http_status=409)
     if not cr.contract_preview_pdf_sha256 or cr.contract_preview_payload_sha256 != cr.payload_sha256:
         raise BusinessError("请先加载当前候选版本的合同预览 PDF，再点击确认核对。", code="contract_preview_required", http_status=409)
+    if cr.contract_preview_template_version != ContractRevision.TEMPLATE_VERSION:
+        raise BusinessError(
+            f"当前合同预览版本（{cr.contract_preview_template_version or '未记录'}）与当前版本（{ContractRevision.TEMPLATE_VERSION}）不一致，请重新加载预览。",
+            code="preview_version_mismatch",
+            http_status=409,
+        )
     if provided_sha != cr.contract_preview_pdf_sha256:
         raise BusinessError("当前展示的合同预览 PDF 与最新候选版本不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
     cr.contract_previewed_by = user
@@ -618,6 +644,12 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
                 raise BusinessError("候选配置内容哈希校验失败，禁止批准。", code="hash_mismatch", http_status=409)
             if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256 or cr.previewed_by_id != user.id or not cr.previewed_at:
                 raise BusinessError("请先由当前审批负责人打开并明确确认核对当前候选版本的报价 PDF 预览，再执行批准。", code="preview_required", http_status=409)
+            if cr.preview_template_version != TEMPLATE_VERSION:
+                raise BusinessError(
+                    f"已确认的报价预览对应旧版模板（{cr.preview_template_version or '未记录'}），当前模板已更新为 {TEMPLATE_VERSION}，请重新加载预览并确认后再批准。",
+                    code="preview_version_mismatch",
+                    http_status=409,
+                )
 
             payload = cr.payload or {}
             # 审批前再次对完整候选 payload 做必填与合法性校验
@@ -634,6 +666,12 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
                     raise BusinessError(
                         "本次变更涉及合同主体字段，请先加载并确认核对候选合同预览 PDF，再执行批准（不能仅凭报价预览自动批准合同模板）。",
                         code="contract_preview_required",
+                        http_status=409,
+                    )
+                if cr.contract_preview_template_version != ContractRevision.TEMPLATE_VERSION:
+                    raise BusinessError(
+                        f"已确认的合同预览对应旧版模板（{cr.contract_preview_template_version or '未记录'}），当前合同模板为 {ContractRevision.TEMPLATE_VERSION}，请重新预览并确认。",
+                        code="preview_version_mismatch",
                         http_status=409,
                     )
 
@@ -896,3 +934,41 @@ def assert_direct_signoff_preview_confirmed(entity: LegalEntity, kind: str, user
     if preview_pdf_sha256 and preview_pdf_sha256.strip() != rec.preview_pdf_sha256:
         raise BusinessError("提交的预览 PDF 哈希与当前确认记录不一致，请重新核对预览。", code="preview_mismatch", http_status=409)
     return rec
+
+
+QUOTE_SIGNOFF_CHECKLIST = (
+    "公司抬头（中英文名称、地址、联系方式）",
+    "Logo 显示位置与清晰度",
+    "税率与含税/未税金额计算及大写",
+    "默认商务条款与页脚说明",
+    "多行分页效果与页码显示",
+)
+
+CONTRACT_SIGNOFF_CHECKLIST = (
+    "合同主体信息（卖方名称、税号、开户行/账号）",
+    "产品明细与含税总额、大写金额",
+    "交货与验收条款、付款与质保金条款",
+    "违约责任、争议解决及其他约定",
+    "双方签字盖章栏与页脚版本信息",
+)
+
+
+def validate_signoff_checklist(checklist, kind: str) -> list[str]:
+    """服务端校验初始/重签核对清单：必须完整勾选全部必需项，不接受空清单或残缺清单。"""
+    from .models import TemplateSignoffPreview
+
+    required = CONTRACT_SIGNOFF_CHECKLIST if kind == TemplateSignoffPreview.CONTRACT else QUOTE_SIGNOFF_CHECKLIST
+    if isinstance(checklist, list):
+        checked = {str(x).strip() for x in checklist if isinstance(x, str) and str(x).strip()}
+    elif isinstance(checklist, dict):
+        checked = {str(k).strip() for k, v in checklist.items() if v}
+    else:
+        checked = set()
+    missing = [item for item in required if item not in checked]
+    if missing:
+        raise BusinessError(
+            f"请完整勾选全部核对清单项后再签收（尚缺 {len(missing)} 项：{missing[0]}）。",
+            code="checklist_incomplete",
+            http_status=400,
+        )
+    return list(required)
