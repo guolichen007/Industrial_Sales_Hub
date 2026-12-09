@@ -41,8 +41,21 @@ function NewQuote({
   }, [ents, entity]);
 
   useEffect(() => {
-    if (projectId && !projectObj) get(`/projects/${projectId}/`).then((p) => setProjectObj(p)).catch(() => null);
-  }, [projectId, projectObj]);
+    if (!project) return;
+    get(`/projects/${project}/`).then((p: any) => {
+      setProjectObj(p);
+      // R03.2-FINAL-CLOSURE：仅当项目存在唯一明确「客户」参与方时才自动建议接收客户，绝不把主机厂/业主/投资方冒充客户
+      if (!recipient && Array.isArray(p?.parties)) {
+        const clients = p.parties.filter((x: any) => x.party_role === "客户");
+        const primaryClients = clients.filter((x: any) => x.is_primary);
+        const picked = clients.length === 1 ? clients[0] : (primaryClients.length === 1 ? primaryClients[0] : null);
+        if (picked?.account) {
+          setRecipient(picked.account);
+          setRecipientObj({ id: picked.account, name: picked.account_name });
+        }
+      }
+    }).catch(() => null);
+  }, [project]);
 
   const originEntityId = preset?.legal_entity || pickedRev?.legal_entity || null;
   const isCrossEntity = Boolean(originEntityId && entity && Number(originEntityId) !== Number(entity));
@@ -52,6 +65,8 @@ function NewQuote({
   }, [isCrossEntity]);
 
   const mode = preset ? "preset" : sourceRevision !== undefined ? "history" : "blank";
+
+  const presetEffectiveVer = preset ? (preset.effective_version ?? preset.published_version ?? preset.current_version) : null;
 
   const create = async () => {
     if (busy) return;
@@ -66,6 +81,7 @@ function NewQuote({
           project: project || null,
           title,
           copy_prices: copyPrices,
+          expected_version: presetEffectiveVer,
           request_id: ridRef.current,
         });
       } else if (mode === "history") {
@@ -109,7 +125,7 @@ function NewQuote({
 
   const modalTitle =
     mode === "preset"
-      ? `应用常用模板 · ${preset.name}（V${preset.current_version}）`
+      ? `应用常用模板 · ${preset.name}（${preset.scope === "SHARED" ? "正式 " : "个人 "}V${presetEffectiveVer}）`
       : mode === "history"
         ? "从历史冻结报价复制新建"
         : "新建空白报价 · 出具公司与接收客户";
@@ -289,7 +305,19 @@ function PresetVersionsModal({ presetId, onClose, onChanged }: { presetId: numbe
   );
 }
 
-function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) => void }) {
+function PresetLibrary({
+  ents,
+  onApply,
+  pickerMode = false,
+  onPickHistory,
+  onPickBlank,
+}: {
+  ents: any[];
+  onApply: (preset: any) => void;
+  pickerMode?: boolean;
+  onPickHistory?: () => void;
+  onPickBlank?: () => void;
+}) {
   const { notify, fail } = useToast();
   const { can, me } = useAuth();
   const [q, setQ] = useState("");
@@ -299,12 +327,46 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
   const [entity, setEntity] = useState("");
   const [supplyType, setSupplyType] = useState("");
   const [active, setActive] = useState("1");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [usedFrom, setUsedFrom] = useState("");
+  const [usedTo, setUsedTo] = useState("");
   const [viewId, setViewId] = useState<number | null>(null);
   const [supplyTypes] = useLoad(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
   const [list, reload, loading, err] = useLoad(
-    () => get<any[]>("/quote-presets/" + qs({ q, scope, status, sort, legal_entity: entity, supply_type: supplyType, active })),
-    [q, scope, status, sort, entity, supplyType, active],
+    () =>
+      get<any[]>(
+        "/quote-presets/" +
+          qs({
+            q,
+            scope,
+            status: pickerMode ? "" : status,
+            sort,
+            legal_entity: entity,
+            supply_type: supplyType,
+            active: pickerMode ? "1" : active,
+            usable_only: pickerMode ? "1" : "",
+            date_from: dateFrom,
+            date_to: dateTo,
+            used_from: usedFrom,
+            used_to: usedTo,
+          }),
+      ),
+    [q, scope, status, sort, entity, supplyType, active, pickerMode, dateFrom, dateTo, usedFrom, usedTo],
   );
+  const clearFilters = () => {
+    setQ("");
+    setScope("");
+    setStatus("");
+    setSort("usage");
+    setEntity("");
+    setSupplyType("");
+    setActive("1");
+    setDateFrom("");
+    setDateTo("");
+    setUsedFrom("");
+    setUsedTo("");
+  };
   const toggleActive = async (p: any) => {
     try {
       await patch(`/quote-presets/${p.id}/`, { active: !p.active });
@@ -316,20 +378,22 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
   };
   return (
     <>
-      <div className="toolbar">
+      <div className="toolbar" style={{ flexWrap: "wrap" }}>
         <input className="input" placeholder="搜索模板名称、产品名、型号、品牌…" value={q} onChange={(e) => setQ(e.target.value)} />
         <select className="select" value={scope} onChange={(e) => setScope(e.target.value)}>
           <option value="">全部范围（个人 + 团队）</option>
           <option value="PERSONAL">我的个人模板</option>
           <option value="SHARED">团队共享模板</option>
         </select>
-        <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">全部审批状态</option>
-          <option value="PUBLISHED">已正式发布</option>
-          <option value="PENDING">待审核</option>
-          <option value="REJECTED">已退回</option>
-          <option value="DRAFT">草稿</option>
-        </select>
+        {!pickerMode && (
+          <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">全部审批状态</option>
+            <option value="PUBLISHED">已正式发布</option>
+            <option value="PENDING">待审核</option>
+            <option value="REJECTED">已退回</option>
+            <option value="DRAFT">草稿</option>
+          </select>
+        )}
         <select className="select" value={sort} onChange={(e) => setSort(e.target.value)}>
           <option value="usage">按使用次数排序</option>
           <option value="recent">按最近使用排序</option>
@@ -337,22 +401,28 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
         </select>
         <select className="select" value={entity} onChange={(e) => setEntity(e.target.value)}><option value="">全部公司</option>{ents.map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
         <select className="select" value={supplyType} onChange={(e) => setSupplyType(e.target.value)}><option value="">全部产品类型</option>{(supplyTypes || []).map((o: any) => <option key={o.id} value={o.name}>{o.name}</option>)}</select>
-        <select className="select" value={active} onChange={(e) => setActive(e.target.value)}><option value="1">启用中</option><option value="0">已停用</option><option value="">全部</option></select>
+        {!pickerMode && <select className="select" value={active} onChange={(e) => setActive(e.target.value)}><option value="1">启用中</option><option value="0">已停用</option><option value="">全部</option></select>}
+        <input className="input" style={{ width: 138 }} type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} title="模板创建日期起" />
+        <input className="input" style={{ width: 138 }} type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} title="模板创建日期止" />
+        <input className="input" style={{ width: 138 }} type="date" value={usedFrom} onChange={(e) => setUsedFrom(e.target.value)} title="最近使用日期起" />
+        <input className="input" style={{ width: 138 }} type="date" value={usedTo} onChange={(e) => setUsedTo(e.target.value)} title="最近使用日期止" />
+        <button className="btn mini" type="button" onClick={clearFilters}>清除筛选</button>
       </div>
       <div className="card">
         {loading && !list ? <Loading err={err} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>模板名称</th><th>范围 / 类型</th><th>所属公司</th><th>产品/型号概览</th><th>发布 / 候选版本</th><th className="right">使用次数</th><th>最近使用</th><th /></tr></thead>
+              <thead><tr><th>模板名称</th><th>范围 / 类型</th><th>所属公司</th><th>产品/型号概览</th><th>可用版本</th><th className="right">使用次数</th><th>创建 / 最近使用</th><th /></tr></thead>
               <tbody>
                 {(list || []).map((p) => {
                   const canToggle = p.scope === "PERSONAL" ? p.created_by === me?.id : can("template.publish");
+                  const effVer = p.effective_version ?? p.published_version ?? p.current_version;
                   return (
                     <tr key={p.id}>
                       <td>
                         <b>{p.name}</b>
                         {!p.active && <span className="chip gray" style={{ marginLeft: 6 }}>已停用</span>}
-                        {p.latest_review_note && p.latest_status === "REJECTED" && <div className="micro" style={{ color: "#b4453f" }}>退回原因：{p.latest_review_note}</div>}
+                        {!pickerMode && p.latest_review_note && p.latest_status === "REJECTED" && <div className="micro" style={{ color: "#b4453f" }}>退回原因：{p.latest_review_note}</div>}
                       </td>
                       <td>
                         <Chip s={p.scope_label} cls={p.scope === "PERSONAL" ? "gray" : ""} />{" "}
@@ -360,38 +430,92 @@ function PresetLibrary({ ents, onApply }: { ents: any[]; onApply: (preset: any) 
                       </td>
                       <td>{p.legal_entity_name}</td>
                       <td className="micro" style={{ whiteSpace: "normal", maxWidth: 260 }}>
-                        {p.kind === "TERMS_ONLY" ? "仅商务条款" : `${p.line_count} 行${p.supply_types?.length ? ` · ${p.supply_types.join("、")}` : ""}${p.models?.length ? `（${p.models.join(", ")}）` : ""}`}
+                        {p.kind === "TERMS_ONLY" ? "仅商务条款" : `${p.line_count} 行${p.supply_types?.length ? ` · ${p.supply_types.join("、")}` : ""}${p.brands?.length ? ` · ${p.brands.join("/")}` : ""}${p.models?.length ? `（${p.models.join(", ")}）` : ""}`}
                       </td>
                       <td className="micro">
                         {p.scope === "PERSONAL" ? (
-                          <span>个人 V{p.current_version}</span>
+                          <span>个人 V{effVer}</span>
                         ) : (
                           <>
                             <div>正式：{p.published_version ? `V${p.published_version}` : <span style={{ color: "#a96336" }}>未发布</span>}</div>
-                            {p.latest_version !== p.published_version && (
+                            {!pickerMode && p.latest_version !== p.published_version && (
                               <div>最新：V{p.latest_version}（{p.latest_status_label}）</div>
                             )}
                           </>
                         )}
                       </td>
                       <td className="right num">{p.usage_count}</td>
-                      <td className="micro">{dt(p.last_used_at, true)}</td>
+                      <td className="micro">创建：{dt(p.created_at)}<br />使用：{p.last_used_at ? dt(p.last_used_at, true) : "—"}</td>
                       <td className="rowactions">
-                        {p.usable && <button className="btn mini primary" onClick={() => onApply(p)}>用此模板新建</button>}
-                        <button className="btn mini" onClick={() => setViewId(p.id)}>版本</button>
-                        {canToggle && <button className="btn mini" onClick={() => toggleActive(p)}>{p.active ? "停用" : "启用"}</button>}
+                        {p.usable && <button className="btn mini primary" onClick={() => onApply(p)}>{pickerMode ? "选择此模板 →" : "用此模板新建"}</button>}
+                        {!pickerMode && <button className="btn mini" onClick={() => setViewId(p.id)}>版本</button>}
+                        {!pickerMode && canToggle && <button className="btn mini" onClick={() => toggleActive(p)}>{p.active ? "停用" : "启用"}</button>}
                       </td>
                     </tr>
                   );
                 })}
-                {list && list.length === 0 && <tr><td colSpan={8} className="empty-cell">暂无符合条件的报价模板。可在任意报价编辑页点击“另存为常用模板”创建。</td></tr>}
+                {list && list.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="empty-cell">
+                      <div>暂无符合条件的可用报价模板。{!pickerMode && "可在任意报价编辑页点击“另存为常用模板”创建。"}</div>
+                      {pickerMode && (
+                        <div className="actions" style={{ justifyContent: "center", marginTop: 10 }}>
+                          {onPickHistory && <button className="btn mini" onClick={onPickHistory}>从历史冻结报价复制 →</button>}
+                          {onPickBlank && <button className="btn mini primary" onClick={onPickBlank}>直接创建空白报价 →</button>}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>
         )}
       </div>
-      {viewId !== null && <PresetVersionsModal presetId={viewId} onClose={() => setViewId(null)} onChanged={reload} />}
+      {!pickerMode && viewId !== null && <PresetVersionsModal presetId={viewId} onClose={() => setViewId(null)} onChanged={reload} />}
     </>
+  );
+}
+
+function NewQuoteSourceModal({
+  ents,
+  projectId,
+  onSelectPreset,
+  onSelectHistory,
+  onSelectBlank,
+  onClose,
+}: {
+  ents: any[];
+  projectId?: number;
+  onSelectPreset: (preset: any) => void;
+  onSelectHistory: () => void;
+  onSelectBlank: () => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal
+      wide
+      title={`新建报价 · 选择创建来源${projectId ? `（关联项目 #${projectId}）` : ""}`}
+      onClose={onClose}
+      foot={
+        <>
+          <button className="btn" onClick={onClose}>取消（不创建空白报价）</button>
+          <button className="btn" onClick={onSelectHistory}>从历史冻结报价复制 →</button>
+          <button className="btn primary" onClick={onSelectBlank}>直接创建空白报价 →</button>
+        </>
+      }
+    >
+      <div className="notice" style={{ marginBottom: 12 }}>
+        推荐优先从下方「常用模板」复用产品与条款；如需参考往期报价可点「从历史冻结报价复制」，如需从零录入可点「直接创建空白报价」。取消不会生成空报价或占用编号。
+      </div>
+      <PresetLibrary
+        ents={ents}
+        pickerMode
+        onApply={onSelectPreset}
+        onPickHistory={onSelectHistory}
+        onPickBlank={onSelectBlank}
+      />
+    </Modal>
   );
 }
 
@@ -438,10 +562,17 @@ function PriceHistory({ ents }: { ents: any[] }) {
 
 export default function Quotes() {
   const [sp, setSp] = useSearchParams();
-  const [modal, setModal] = useState<null | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(sp.get("new") === "1" ? { kind: "blank" } : null);
-  const presetProject = Number(sp.get("project")) || undefined;
+  const [presetProject, setPresetProject] = useState<number | undefined>(() => Number(sp.get("project")) || undefined);
+  const [modal, setModal] = useState<null | { kind: "choose" } | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(
+    sp.get("new") === "1" ? { kind: "choose" } : null,
+  );
   useEffect(() => {
-    if (sp.get("new")) setSp({}, { replace: true });
+    if (sp.get("new") === "1") {
+      const pid = Number(sp.get("project")) || undefined;
+      if (pid) setPresetProject(pid);
+      setModal({ kind: "choose" });
+      setSp({}, { replace: true });
+    }
   }, [sp, setSp]);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
@@ -454,10 +585,10 @@ export default function Quotes() {
   const [view, setView] = useState<"list" | "presets" | "history">("list");
   return (
     <>
-      <PageHead k="QUOTATION CENTER" title="报价中心" sub="常用模板复用 · 历史报价复制 · 三公司固定模板 · 生成即冻结版本">
-        <button className="btn" onClick={() => setView("presets")}>常用模板</button>
+      <PageHead k="QUOTATION CENTER" title="报价中心" sub="模板优先创建 · 历史报价复用 · 三公司固定模板 · 生成即冻结版本">
+        <button className="btn primary" onClick={() => setModal({ kind: "choose" })}>+ 新建报价</button>
+        <button className="btn" onClick={() => setModal({ kind: "blank" })}>+ 空白报价</button>
         <button className="btn" onClick={() => setModal({ kind: "history" })}>历史报价复用</button>
-        <button className="btn primary" onClick={() => setModal({ kind: "blank" })}>+ 空白报价</button>
       </PageHead>
       <div className="tabbar" style={{ marginBottom: 10 }}>
         <button className={view === "list" ? "active" : ""} onClick={() => setView("list")}>报价单</button>
@@ -502,9 +633,19 @@ export default function Quotes() {
           </div>
         </>
       )}
-      {modal?.kind === "blank" && <NewQuote projectId={presetProject} onClose={() => setModal(null)} />}
-      {modal?.kind === "preset" && <NewQuote projectId={presetProject} preset={modal.preset} onClose={() => setModal(null)} />}
-      {modal?.kind === "history" && <NewQuote projectId={presetProject} sourceRevision={modal.rev || null} onClose={() => setModal(null)} />}
+      {modal?.kind === "choose" && (
+        <NewQuoteSourceModal
+          ents={ents || []}
+          projectId={presetProject}
+          onSelectPreset={(p) => setModal({ kind: "preset", preset: p })}
+          onSelectHistory={() => setModal({ kind: "history" })}
+          onSelectBlank={() => setModal({ kind: "blank" })}
+          onClose={() => (setModal(null), setPresetProject(undefined))}
+        />
+      )}
+      {modal?.kind === "blank" && <NewQuote projectId={presetProject} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {modal?.kind === "preset" && <NewQuote projectId={presetProject} preset={modal.preset} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {modal?.kind === "history" && <NewQuote projectId={presetProject} sourceRevision={modal.rev || null} onClose={() => (setModal(null), setPresetProject(undefined))} />}
     </>
   );
 }

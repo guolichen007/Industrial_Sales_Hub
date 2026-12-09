@@ -18,7 +18,7 @@ R031_TARGETS = [
 ]
 
 R032_TARGETS = [
-    ("organizations", "0008_r032_contract_preview_confirm"),
+    ("organizations", "0009_r032_direct_signoff_preview"),
     ("quotations", "0010_r032_qa_archived_legacy_versions"),
 ]
 

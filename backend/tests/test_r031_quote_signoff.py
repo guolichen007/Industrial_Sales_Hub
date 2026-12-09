@@ -19,6 +19,15 @@ def _make_png(color=(20, 60, 120)):
     return SimpleUploadedFile("logo.png", buf.getvalue(), content_type="image/png")
 
 
+def _preview_and_confirm_quote(client, ent_id):
+    rp = client.post(f"/api/legal-entities/{ent_id}/signoff-preview/", {}, format="json")
+    assert rp.status_code == 200 and rp.content.startswith(b"%PDF")
+    sha = rp["X-Preview-Pdf-Sha256"]
+    rc = client.post(f"/api/legal-entities/{ent_id}/signoff-preview-confirm/", {"preview_pdf_sha256": sha}, format="json")
+    assert rc.status_code == 200
+    return sha
+
+
 def test_quote_signoff_permissions_invalidation_and_history(client_for, base, users):
     # 使用未签收的主体 ents[2]（先清空其已有签收以确保干净起点）
     ent = base["ents"][2]
@@ -37,10 +46,12 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     # 1) ADMIN 单角色不能签收
     assert admin_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "管理员尝试签收报价模板"}, format="json").status_code == 403
 
-    # 2) LEADER 可以签收（携带核对清单）
+    # 2) LEADER 可以签收（须先预览并确认样张，携带核对清单）
+    sha1 = _preview_and_confirm_quote(leader_c, ent.id)
     r_sign = leader_c.post(f"/api/legal-entities/{ent.id}/signoff/", {
         "note": "已核对公司抬头、Logo、税率金额与商务条款样张",
         "checklist": ["公司抬头", "Logo", "税率与金额"],
+        "preview_pdf_sha256": sha1,
     }, format="json")
     assert r_sign.status_code == 201, r_sign.json()
     assert r_sign.json()["signoff_status"]["status"] == "SIGNED"
@@ -63,21 +74,24 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     User.objects.create_user(username="dual_sign", password=PW, display_name="高齐", role="ADMIN", additional_roles=["LEADER"])
     dual_c = APIClient()
     assert dual_c.post("/api/auth/login/", {"username": "dual_sign", "password": PW}, format="json").status_code == 200
-    r_re = dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "地址变更后重新核对样张并签收"}, format="json")
+    sha2 = _preview_and_confirm_quote(dual_c, ent.id)
+    r_re = dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "地址变更后重新核对样张并签收", "preview_pdf_sha256": sha2}, format="json")
     assert r_re.status_code == 201 and r_re.json()["signoff_status"]["status"] == "SIGNED"
 
     # 6) 修改默认商务条款后旧签收失效
     ent.default_terms = "1. 货到验收付款\n2. 质保 18 个月"
     ent.save(update_fields=["default_terms"])
     assert leader_c.get(f"/api/legal-entities/{ent.id}/").json()["signoff_status"]["status"] == "CONFIG_CHANGED"
-    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "条款变更后重新核对样张并签收"}, format="json").status_code == 201
+    sha3 = _preview_and_confirm_quote(dual_c, ent.id)
+    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "条款变更后重新核对样张并签收", "preview_pdf_sha256": sha3}, format="json").status_code == 201
 
     # 7) 更换 Logo 后旧签收失效（R03.2 直接上传正式 Logo 返回 409 change_request_required）
     assert leader_c.post(f"/api/legal-entities/{ent.id}/logo/", {"file": _make_png((10, 90, 200))}, format="multipart").status_code == 409
     ent.logo_sha256 = "f" * 64
     ent.save(update_fields=["logo_sha256"])
     assert leader_c.get(f"/api/legal-entities/{ent.id}/").json()["signoff_status"]["status"] == "CONFIG_CHANGED"
-    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "更换 Logo 后重新核对样张并签收"}, format="json").status_code == 201
+    sha4 = _preview_and_confirm_quote(dual_c, ent.id)
+    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "更换 Logo 后重新核对样张并签收", "preview_pdf_sha256": sha4}, format="json").status_code == 201
 
     # 8) 撤销签收后状态 REVOKED，只能生成试用报价
     assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/revoke/", {"reason": "发现页眉字号需微调"}, format="json").status_code == 200
@@ -102,8 +116,9 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     assert e_ver["signoff"] is None
     assert e_ver["signoff_status"]["status"] == "VERSION_CHANGED"
     assert e_ver["signoff_status"]["previous_version"] == "2026.12-r5"
-    assert e_ver["signoff_status"]["current_version"] == "2026.12-r7"
-    # 重签 r6 成功且保留 r5 历史记录
-    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "升级 r6 后重新核对签收"}, format="json").status_code == 201
+    assert e_ver["signoff_status"]["current_version"] == "2026.12-r8"
+    # 重签 r8 成功且保留 r5 历史记录
+    sha5 = _preview_and_confirm_quote(dual_c, ent.id)
+    assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "升级 r8 后重新核对签收", "preview_pdf_sha256": sha5}, format="json").status_code == 201
     hist = leader_c.get(f"/api/legal-entities/{ent.id}/signoffs/").json()
-    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r7"}
+    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r8"}

@@ -130,13 +130,14 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
   const [taxCols, setTaxCols] = useState(!!e.show_tax_columns);
   const [tpl, setTpl] = useState(e.template_key || "A");
   const [layout, setLayout] = useState<{
-    theme: string; density: string; title_align: string; show_logo: boolean;
+    theme: string; density: string; title_align: string; show_logo: boolean; show_c_description: boolean;
     font_profile: string; heading_scale: string; logo_position: string; logo_size: string; amount_format: string; product_column_label: string;
   }>({
     theme: e.layout_config?.theme || "blue",
     density: e.layout_config?.density || "normal",
     title_align: e.layout_config?.title_align || "center",
     show_logo: e.layout_config?.show_logo !== false,
+    show_c_description: e.layout_config?.show_c_description === true,
     font_profile: e.layout_config?.font_profile || "default",
     heading_scale: e.layout_config?.heading_scale || "normal",
     logo_position: e.layout_config?.logo_position || (e.template_key === "A" ? "right" : "left"),
@@ -161,6 +162,7 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
       density: pl.layout_config?.density || "normal",
       title_align: pl.layout_config?.title_align || "center",
       show_logo: pl.layout_config?.show_logo !== false,
+      show_c_description: pl.layout_config?.show_c_description === true,
       font_profile: pl.layout_config?.font_profile || "default",
       heading_scale: pl.layout_config?.heading_scale || "normal",
       logo_position: pl.layout_config?.logo_position || (targetTpl === "A" ? "right" : "left"),
@@ -362,14 +364,19 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
           </select>
         </Field>
         {tpl === "C" && (
-          <Field label="规格列标题（模板 C）">
-            <select className="select" disabled={!editable} value={layout.product_column_label} onChange={(x) => setLayout({ ...layout, product_column_label: x.target.value })}>
-              <option value="规格型号">规格型号</option>
-              <option value="润滑部位">润滑部位</option>
-              <option value="技术规格">技术规格</option>
-              <option value="配置说明">配置说明</option>
-            </select>
-          </Field>
+          <>
+            <Field label="规格列标题（模板 C）">
+              <select className="select" disabled={!editable} value={layout.product_column_label} onChange={(x) => setLayout({ ...layout, product_column_label: x.target.value })}>
+                <option value="规格型号">规格型号</option>
+                <option value="润滑部位">润滑部位</option>
+                <option value="技术规格">技术规格</option>
+                <option value="配置说明">配置说明</option>
+              </select>
+            </Field>
+            <Field label="产品描述显示（模板 C）">
+              <label className="chk"><input type="checkbox" disabled={!editable} checked={layout.show_c_description} onChange={(x) => setLayout({ ...layout, show_c_description: x.target.checked })} />在备注列同时显示产品技术描述</label>
+            </Field>
+          </>
         )}
         {keys.map((k) => (
           <Field key={k} label={L[k]} full={multi.has(k) || k === "name" || k === "name_en"}>
@@ -438,6 +445,13 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
   const [qChecks, setQChecks] = useState<string[]>([]);
   const [cChecks, setCChecks] = useState<string[]>([]);
   const [hist, setHist] = useState<any[] | null>(null);
+  const [qPrevUrl, setQPrevUrl] = useState("");
+  const [qPrevSha, setQPrevSha] = useState("");
+  const [qPrevConfirmed, setQPrevConfirmed] = useState(false);
+  const [cPrevUrl, setCPrevUrl] = useState("");
+  const [cPrevSha, setCPrevSha] = useState("");
+  const [cPrevConfirmed, setCPrevConfirmed] = useState(false);
+  const [prevBusy, setPrevBusy] = useState(false);
   const qs = e.signoff_status || { status: e.signoff ? "SIGNED" : "NEVER_SIGNED", current_version: e.template_version, reason: "" };
   const cs = e.contract_signoff_status || { status: e.contract_template_signed ? "SIGNED" : "NEVER_SIGNED", current_version: e.contract_template_version || "2026.12-r1", reason: "" };
   const qMeta = SIGNOFF_STATUS_META[qs.status] || { label: qs.status, cls: "gray" };
@@ -447,12 +461,63 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
     setList(list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
   };
 
+  const loadSignoffPreview = async (kind: "quote" | "contract") => {
+    setPrevBusy(true);
+    try {
+      const m = document.cookie.match(/csrftoken=([^;]+)/);
+      const endpoint = kind === "contract" ? "contract-signoff-preview" : "signoff-preview";
+      const r = await fetch(`/api/legal-entities/${e.id}/${endpoint}/`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": m ? decodeURIComponent(m[1]) : "" },
+        body: JSON.stringify({}),
+      });
+      if (!r.ok) throw new Error("签收样张 PDF 预览生成失败");
+      const sha = r.headers.get("X-Preview-Pdf-Sha256") || "";
+      const url = URL.createObjectURL(await r.blob());
+      if (kind === "quote") {
+        setQPrevUrl((old) => { if (old) URL.revokeObjectURL(old); return url; });
+        setQPrevSha(sha);
+        setQPrevConfirmed(false);
+      } else {
+        setCPrevUrl((old) => { if (old) URL.revokeObjectURL(old); return url; });
+        setCPrevSha(sha);
+        setCPrevConfirmed(false);
+      }
+      notify("签收样张 PDF 已加载至下方，请核对后点击确认");
+    } catch (x) {
+      fail(x);
+    } finally {
+      setPrevBusy(false);
+    }
+  };
+
+  const confirmSignoffPreview = async (kind: "quote" | "contract") => {
+    const sha = kind === "quote" ? qPrevSha : cPrevSha;
+    if (!sha) return;
+    setPrevBusy(true);
+    try {
+      const endpoint = kind === "contract" ? "contract-signoff-preview-confirm" : "signoff-preview-confirm";
+      await post(`/legal-entities/${e.id}/${endpoint}/`, { preview_pdf_sha256: sha });
+      if (kind === "quote") setQPrevConfirmed(true);
+      else setCPrevConfirmed(true);
+      notify("已确认核对当前签收样张 PDF，现在可执行正式签收");
+    } catch (x) {
+      fail(x);
+    } finally {
+      setPrevBusy(false);
+    }
+  };
+
   const sign = async () => {
     try {
-      await post(`/legal-entities/${e.id}/signoff/`, { note, checklist: qChecks });
+      await post(`/legal-entities/${e.id}/signoff/`, { note, checklist: qChecks, preview_pdf_sha256: qPrevSha });
       notify("报价模板已签收：该主体可生成正式报价 PDF");
       setNote("");
       setQChecks([]);
+      setQPrevConfirmed(false);
+      setQPrevSha("");
+      setQPrevUrl((old) => { if (old) URL.revokeObjectURL(old); return ""; });
       onChanged();
     } catch (x) {
       fail(x);
@@ -471,10 +536,13 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
   };
   const signContract = async () => {
     try {
-      await post(`/legal-entities/${e.id}/signoff-contract/`, { note: cNote, checklist: cChecks });
+      await post(`/legal-entities/${e.id}/signoff-contract/`, { note: cNote, checklist: cChecks, preview_pdf_sha256: cPrevSha });
       notify("合同模板已批准：该主体可正式生成合同文档");
       setCNote("");
       setCChecks([]);
+      setCPrevConfirmed(false);
+      setCPrevSha("");
+      setCPrevUrl((old) => { if (old) URL.revokeObjectURL(old); return ""; });
       onChanged();
     } catch (x) {
       fail(x);
@@ -528,9 +596,19 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
                 </label>
               ))}
             </div>
+            <div className="actions" style={{ marginBottom: 6, flexWrap: "wrap" }}>
+              <button className="btn mini soft" disabled={prevBusy} onClick={() => loadSignoffPreview("quote")}>加载报价签收样张 PDF</button>
+              {qPrevUrl && !qPrevConfirmed && <button className="btn mini primary" disabled={prevBusy} onClick={() => confirmSignoffPreview("quote")}>确认已核对当前报价样张</button>}
+              {qPrevConfirmed && <span className="chip">✔ 已确认核对报价样张</span>}
+            </div>
+            {qPrevUrl && (
+              <div style={{ marginBottom: 8 }}>
+                <iframe src={qPrevUrl} title="报价签收样张 PDF 预览" style={{ width: "100%", height: 320, border: "1px solid #cbd5e1", borderRadius: 6 }} />
+              </div>
+            )}
             <div className="inline-form">
               <input className="input" placeholder="请由验收人填写实际核对说明（至少 6 字）" value={note} onChange={(x) => setNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
-              <button className="btn mini primary" disabled={note.trim().length < 6} onClick={sign}>负责人签收</button>
+              <button className="btn mini primary" disabled={!qPrevConfirmed || note.trim().length < 6} onClick={sign}>负责人签收</button>
             </div>
           </div>
         )}
@@ -566,9 +644,19 @@ function SignoffPanel({ e, onChanged }: { e: any; onChanged: () => void }) {
                 </label>
               ))}
             </div>
+            <div className="actions" style={{ marginBottom: 6, flexWrap: "wrap" }}>
+              <button className="btn mini soft" disabled={prevBusy} onClick={() => loadSignoffPreview("contract")}>加载合同签收样张 PDF</button>
+              {cPrevUrl && !cPrevConfirmed && <button className="btn mini primary" disabled={prevBusy} onClick={() => confirmSignoffPreview("contract")}>确认已核对当前合同样张</button>}
+              {cPrevConfirmed && <span className="chip">✔ 已确认核对合同样张</span>}
+            </div>
+            {cPrevUrl && (
+              <div style={{ marginBottom: 8 }}>
+                <iframe src={cPrevUrl} title="合同签收样张 PDF 预览" style={{ width: "100%", height: 320, border: "1px solid #cbd5e1", borderRadius: 6 }} />
+              </div>
+            )}
             <div className="inline-form">
               <input className="input" placeholder="请由审批人填写合同条款核对说明（至少 6 字）" value={cNote} onChange={(x) => setCNote(x.target.value)} style={{ minWidth: 220, flex: 1 }} />
-              <button className="btn mini primary" disabled={cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
+              <button className="btn mini primary" disabled={!cPrevConfirmed || cNote.trim().length < 6} onClick={signContract}>批准合同模板</button>
             </div>
           </div>
         )}

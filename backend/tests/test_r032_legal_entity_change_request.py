@@ -260,7 +260,7 @@ def test_r032_qa_candidate_pdf_text_matches_candidate_payload_not_stale_quote(cl
     ent.refresh_from_db()
     # 刷新签收以允许生成一份历史冻结报价
     TemplateSignoff.objects.create(
-        entity=ent, template_key=ent.template_key, template_version="2026.12-r7",
+        entity=ent, template_key=ent.template_key, template_version="2026.12-r8",
         config_sha256=ent.signoff_config_sha256(), signed_by=users["leader"], note="历史基线签收",
     )
     _, rid = make_quote(entity=ent, recipient=base["accs"][0], lines=((0, "2", "0"),), render=True)

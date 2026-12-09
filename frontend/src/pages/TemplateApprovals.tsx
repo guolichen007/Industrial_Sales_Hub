@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { dt, get, post } from "../api";
 import { useAuth } from "../auth";
 import { Chip, Field, Loading, PageHead, useLoad, useToast } from "../ui";
@@ -161,7 +162,11 @@ function PresetDiffView({ presetDetail, candidateVersion, baseVersion }: { prese
 export default function TemplateApprovals() {
   const { can } = useAuth();
   const { notify, fail } = useToast();
-  const [scope, setScope] = useState<"pending" | "mine" | "processed">("pending");
+  const [sp] = useSearchParams();
+  const initScope = sp.get("scope");
+  const [scope, setScope] = useState<"pending" | "mine" | "processed">(
+    initScope === "mine" || initScope === "processed" ? initScope : "pending",
+  );
   const [rows, reload, loading, err] = useLoad(() => get<any[]>(`/template-approvals/?scope=${scope}`), [scope]);
   const [selected, setSelected] = useState<any>(null);
   const [crDetail, setCrDetail] = useState<any>(null);

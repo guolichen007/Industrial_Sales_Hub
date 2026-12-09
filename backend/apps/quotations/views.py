@@ -844,6 +844,11 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             (preset.scope == QuotePreset.PERSONAL and latest and latest.status == QuotePresetVersion.PRIVATE)
             or (preset.scope == QuotePreset.SHARED and pub and pub.status in QuotePresetVersion.PUBLISHED_STATUSES)
         ))
+        effective_ver = (
+            latest.version
+            if (preset.scope == QuotePreset.PERSONAL and latest and latest.status == QuotePresetVersion.PRIVATE)
+            else (pub.version if (pub and pub.status in QuotePresetVersion.PUBLISHED_STATUSES) else None)
+        )
         out = {
             "id": preset.id,
             "name": preset.name,
@@ -855,6 +860,7 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             "scope_label": preset.get_scope_display(),
             "active": preset.active,
             "usable": usable,
+            "effective_version": effective_ver,
             "current_version": (pub.version if (preset.scope == QuotePreset.SHARED and not can_see_unpub and pub) else preset.current_version),
             "published_version": pub.version if pub else None,
             "published_status": pub.status if pub else None,
@@ -912,9 +918,15 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
         q_kw = (str_param(p.get("q"), "q", 100) or "").lower()
         st_kw = (str_param(p.get("supply_type"), "supply_type", 60) or "").lower()
         status_filter = (p.get("status") or "").strip().upper()
+        usable_only = p.get("usable_only") in ("1", "true", "True")
+        if usable_only:
+            qs = qs.filter(active=True)
         out = []
-        for preset in qs[:300]:
+        # R03.2-FINAL-CLOSURE：先过滤再截断（最多返回 300 条），避免模板总数 >300 时搜索遗漏符合条件的旧模板
+        for preset in qs:
             item = self._serialize(preset)
+            if usable_only and not item["usable"]:
+                continue
             if status_filter == "PUBLISHED":
                 if not item["published_version"] and item["scope"] == QuotePreset.SHARED:
                     continue
@@ -933,6 +945,8 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
                 if q_kw not in hay:
                     continue
             out.append(item)
+            if len(out) >= 300:
+                break
         return Response(out)
 
     def retrieve(self, request, pk=None):
@@ -1068,7 +1082,7 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
     def apply(self, request, pk=None):
         """应用模板创建全新报价（幂等、原子累加 usage_count）。"""
         preset = self.get_object()
-        payload = {k: v for k, v in request.data.items() if k in ("version", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
+        payload = {k: v for k, v in request.data.items() if k in ("version", "expected_version", "legal_entity", "recipient", "recipient_contact", "project", "title", "copy_prices")}
         payload["preset_id"] = preset.id
 
         def _build():

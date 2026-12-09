@@ -726,3 +726,173 @@ def withdraw_change_request(cr_id: int, user, note: str = "") -> LegalEntityChan
         cr.review_note = str(note).strip()[:300]
     cr.save(update_fields=["status", "review_note", "updated_at"])
     return cr
+
+
+def _build_direct_contract_preview_pdf(entity: LegalEntity) -> bytes:
+    """用当前正式 LegalEntity 配置渲染合同预览 PDF（带草稿水印），供首次/重签合同模板核对。"""
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from apps.contracts.models import ContractRevision
+    from apps.contracts.pdf import render_contract_pdf
+
+    sample_line = SimpleNamespace(
+        name="电动干油润滑泵站（合同签收核对样张）",
+        model="DRB-P16-25MPa",
+        spec="工作压力 25MPa，流量 16L/min",
+        unit="台",
+        qty=Decimal("1"),
+        unit_price=Decimal("11300.00"),
+        tax_rate=Decimal("0.13"),
+        line_net=Decimal("10000.00"),
+        line_tax=Decimal("1300.00"),
+        line_gross=Decimal("11300.00"),
+    )
+    info_summary = (
+        f"【合同主体核对】卖方全称：{entity.name}；简称：{entity.short_name}；"
+        f"地址：{entity.address or '—'}；电话：{entity.phone or '—'}；"
+        f"税号：{entity.tax_no or '—'}；开户行：{entity.bank_name or '—'}；账号：{entity.bank_account or '—'}。"
+    )
+    fake_doc = SimpleNamespace(
+        legal_entity=entity,
+        title="工业产品购销合同（正式签收核对样张）",
+        internal_code=f"SIGNOFF-CTR-{entity.code}",
+        customer=SimpleNamespace(name="示例买方有限公司（签收核对样张）"),
+        project=SimpleNamespace(name="合同模板签收核对样张项目（非正式合同）"),
+        signed_on=None,
+    )
+    fake_rev = SimpleNamespace(
+        document=fake_doc,
+        lines=SimpleNamespace(all=lambda: [sample_line]),
+        signed_place="北京",
+        delivery_terms="以正式合同约定为准",
+        delivery_place="买方指定地点",
+        transport_terms="汽运",
+        quality_terms="符合国家及行业标准",
+        acceptance_terms="到货开箱验收",
+        warranty_terms="交货后18个月或投运后12个月",
+        after_sales_terms="响应时间24小时",
+        payment_terms="预付30%，发货前付清余款",
+        retention_terms="无",
+        invoice_terms="13%增值税专用发票",
+        breach_terms="按双方签署正式合同条款执行",
+        dispute_terms="友好协商解决",
+        other_terms=info_summary,
+        template_version=ContractRevision.TEMPLATE_VERSION,
+    )
+    return render_contract_pdf(fake_rev, watermark=True)
+
+
+def preview_direct_signoff_pdf(entity: LegalEntity, kind: str, user) -> tuple[bytes, "TemplateSignoffPreview"]:
+    """R03.2-FINAL-CLOSURE：为当前正式配置生成签收核对样张 PDF（不自动确认，仅记录待核对哈希）。"""
+    from apps.contracts.models import ContractRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION, render_quote_pdf
+
+    from .models import TemplateSignoffPreview
+
+    if not can(user, "template.signoff") and not can(user, "template.propose"):
+        raise PermissionDenied("无权预览模板签收样张")
+    if kind == TemplateSignoffPreview.CONTRACT:
+        tpl_key = "CONTRACT"
+        tpl_ver = ContractRevision.TEMPLATE_VERSION
+        cfg_sha = entity.contract_signoff_config_sha256()
+        pdf_bytes = _build_direct_contract_preview_pdf(entity)
+    else:
+        kind = TemplateSignoffPreview.QUOTE
+        tpl_key = entity.template_key
+        tpl_ver = TEMPLATE_VERSION
+        cfg_sha = entity.signoff_config_sha256()
+        snap = _sample_snapshot_for_entity(entity)
+        snap["watermark"] = "SAMPLE"
+        pdf_bytes = render_quote_pdf(snap)
+
+    pdf_sha = sha256_bytes(pdf_bytes)
+    rec = TemplateSignoffPreview.objects.create(
+        entity=entity,
+        kind=kind,
+        template_key=tpl_key,
+        template_version=tpl_ver,
+        config_sha256=cfg_sha,
+        preview_pdf_sha256=pdf_sha,
+    )
+    return pdf_bytes, rec
+
+
+@transaction.atomic
+def confirm_direct_signoff_preview(entity: LegalEntity, kind: str, user, preview_pdf_sha256: str = "") -> "TemplateSignoffPreview":
+    """R03.2-FINAL-CLOSURE：负责人核对当前正式配置样张 PDF 后显式确认（必填 preview_pdf_sha256）。"""
+    from apps.contracts.models import ContractRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
+    from .models import TemplateSignoffPreview
+
+    if not can(user, "template.signoff"):
+        raise PermissionDenied("仅部门负责人可确认模板签收样张预览")
+    provided_sha = preview_pdf_sha256.strip() if isinstance(preview_pdf_sha256, str) else ""
+    if not provided_sha:
+        raise BusinessError("必须提供当前展示的预览 PDF 哈希（preview_pdf_sha256）。", code="preview_sha_required", http_status=400)
+
+    if kind == TemplateSignoffPreview.CONTRACT:
+        tpl_key = "CONTRACT"
+        tpl_ver = ContractRevision.TEMPLATE_VERSION
+        cfg_sha = entity.contract_signoff_config_sha256()
+    else:
+        kind = TemplateSignoffPreview.QUOTE
+        tpl_key = entity.template_key
+        tpl_ver = TEMPLATE_VERSION
+        cfg_sha = entity.signoff_config_sha256()
+
+    latest = (
+        TemplateSignoffPreview.objects.select_for_update()
+        .filter(entity=entity, kind=kind, template_key=tpl_key, template_version=tpl_ver, config_sha256=cfg_sha)
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    if not latest:
+        raise BusinessError("请先加载当前版本与配置的样张 PDF 预览，再点击确认核对。", code="preview_required", http_status=409)
+    if provided_sha != latest.preview_pdf_sha256:
+        raise BusinessError("当前展示的预览 PDF 与最新正式配置不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
+
+    latest.confirmed_by = user
+    latest.confirmed_at = timezone.now()
+    latest.save(update_fields=["confirmed_by", "confirmed_at"])
+    return latest
+
+
+def assert_direct_signoff_preview_confirmed(entity: LegalEntity, kind: str, user, preview_pdf_sha256: str = "") -> "TemplateSignoffPreview":
+    """签收门禁：严格校验当前主体、当前版本、当前正式配置哈希与当前负责人的样张预览确认记录。"""
+    from apps.contracts.models import ContractRevision
+    from apps.quotations.pdf import TEMPLATE_VERSION
+
+    from .models import TemplateSignoffPreview
+
+    if kind == TemplateSignoffPreview.CONTRACT:
+        tpl_key = "CONTRACT"
+        tpl_ver = ContractRevision.TEMPLATE_VERSION
+        cfg_sha = entity.contract_signoff_config_sha256()
+        label = "合同模板"
+    else:
+        kind = TemplateSignoffPreview.QUOTE
+        tpl_key = entity.template_key
+        tpl_ver = TEMPLATE_VERSION
+        cfg_sha = entity.signoff_config_sha256()
+        label = "报价模板"
+
+    qs = TemplateSignoffPreview.objects.filter(
+        entity=entity,
+        kind=kind,
+        template_key=tpl_key,
+        template_version=tpl_ver,
+        config_sha256=cfg_sha,
+        confirmed_by=user,
+        confirmed_at__isnull=False,
+    ).order_by("-confirmed_at", "-id")
+    rec = qs.first()
+    if not rec:
+        raise BusinessError(
+            f"请先由当前负责人在页面内加载并确认核对当前版本（{tpl_ver}）的{label}样张 PDF，再执行签收。",
+            code="preview_required",
+            http_status=409,
+        )
+    if preview_pdf_sha256 and preview_pdf_sha256.strip() != rec.preview_pdf_sha256:
+        raise BusinessError("提交的预览 PDF 哈希与当前确认记录不一致，请重新核对预览。", code="preview_mismatch", http_status=409)
+    return rec

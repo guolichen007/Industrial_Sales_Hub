@@ -203,10 +203,10 @@ export default function Dashboard() {
         <div className="sectionhead"><h2>业务待办任务</h2><small>按当前角色有效权限自动汇总</small></div>
         <div className="tagline">
           {can("template.publish") && (d.template_approvals_pending || 0) > 0 && (
-            <Link className="btn mini primary" to="/template-approvals">待审批模板申请：{d.template_approvals_pending} 项</Link>
+            <Link className="btn mini primary" to="/template-approvals?scope=pending">待审批模板申请：{d.template_approvals_pending} 项</Link>
           )}
           {can("template.propose") && !can("template.publish") && (d.my_template_submissions_pending || 0) > 0 && (
-            <Link className="btn mini soft" to="/template-approvals">我提交的待审模板：{d.my_template_submissions_pending} 项</Link>
+            <Link className="btn mini soft" to="/template-approvals?scope=mine">我提交的待审模板：{d.my_template_submissions_pending} 项</Link>
           )}
           {can("template.signoff") && (d.unsigned_quote_templates || []).length > 0 && (
             <Link className="btn mini soft" to="/settings">待签收报价模板：{(d.unsigned_quote_templates || []).length} 家</Link>
@@ -215,13 +215,13 @@ export default function Dashboard() {
             <Link className="btn mini soft" to="/settings">待批准合同模板：{(d.unsigned_contract_templates || []).length} 家</Link>
           )}
           {can("order.access") && (d.orders_pending || 0) > 0 && (
-            <Link className="btn mini soft" to="/execution">待确认合同/订单：{d.orders_pending} 份</Link>
+            <Link className="btn mini soft" to="/execution?status=DRAFT">待确认合同/订单：{d.orders_pending} 份</Link>
           )}
           {can("order.amount") && (d.orders_missing_amount || 0) > 0 && (
             <Link className="btn mini soft" to="/execution">待补充合同金额：{d.orders_missing_amount} 份</Link>
           )}
           {can("performance.approve") && (d.performance_pending || 0) > 0 && (
-            <Link className="btn mini soft" to="/performance">待核实业绩：{d.performance_pending} 条</Link>
+            <Link className="btn mini soft" to="/performance?status=PENDING">待核实业绩：{d.performance_pending} 条</Link>
           )}
           {can("finance.read") && (d.finance_retention_due || 0) > 0 && (
             <Link className="btn mini soft" to="/execution">质保金 7 天内到期/逾期：{d.finance_retention_due} 笔</Link>

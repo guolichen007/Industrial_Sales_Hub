@@ -79,7 +79,7 @@ def validate_layout_config(raw) -> dict:
     if not isinstance(raw, dict):
         raise BusinessError("版式配置必须为 JSON 对象。", code="bad_layout_config", http_status=400)
     allowed = {
-        "theme", "density", "title_align", "show_logo",
+        "theme", "density", "title_align", "show_logo", "show_c_description",
         "font_profile", "heading_scale", "logo_position", "logo_size", "amount_format", "product_column_label",
     }
     unknown = sorted(set(raw.keys()) - allowed)
@@ -102,10 +102,11 @@ def validate_layout_config(raw) -> dict:
             if not isinstance(raw[k], str) or raw[k] not in vals:
                 raise BusinessError(f"{k} 仅支持：{', '.join(vals)}", code="bad_layout_config", http_status=400)
             out[k] = raw[k]
-    if "show_logo" in raw:
-        if not isinstance(raw["show_logo"], bool):
-            raise BusinessError("show_logo 必须为布尔值（true/false）。", code="bad_layout_config", http_status=400)
-        out["show_logo"] = raw["show_logo"]
+    for bk in ("show_logo", "show_c_description"):
+        if bk in raw:
+            if not isinstance(raw[bk], bool):
+                raise BusinessError(f"{bk} 必须为布尔值（true/false）。", code="bad_layout_config", http_status=400)
+            out[bk] = raw[bk]
     return out
 
 
@@ -415,6 +416,31 @@ class LegalEntityChangeRequest(models.Model):
     class Meta:
         ordering = ["-created_at", "-id"]
         constraints = [models.UniqueConstraint(fields=["legal_entity", "version"], name="uniq_le_change_request_version")]
+
+
+class TemplateSignoffPreview(models.Model):
+    """R03.2-FINAL-CLOSURE：初始签收与版本升级重签的样张预览确认记录。
+
+    绑定 (entity, kind, template_key, template_version, config_sha256, preview_pdf_sha256, confirmed_by)。
+    旧配置、旧 PDF 或不同负责人的确认不能授权新签收。"""
+
+    QUOTE = "QUOTE"
+    CONTRACT = "CONTRACT"
+    KINDS = [(QUOTE, "报价模板"), (CONTRACT, "合同模板")]
+
+    entity = models.ForeignKey(LegalEntity, on_delete=models.CASCADE, related_name="signoff_previews")
+    kind = models.CharField("类型", max_length=16, choices=KINDS)
+    template_key = models.CharField("模板", max_length=20)
+    template_version = models.CharField("模板版本", max_length=20)
+    config_sha256 = models.CharField("配置哈希", max_length=64)
+    preview_pdf_sha256 = models.CharField("预览PDF哈希", max_length=64)
+    confirmed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        indexes = [models.Index(fields=["entity", "kind", "template_version", "config_sha256"])]
 
 
 class AccountCategory(models.Model):

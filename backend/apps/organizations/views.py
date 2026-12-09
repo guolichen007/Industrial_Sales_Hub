@@ -173,13 +173,45 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         audit(request, "create_change_request", "legal_entity_change_request", cr.id, f"发起 {entity.short_name} 配置变更申请 V{cr.version}")
         return Response(_serialize_change_request(cr, request.user), status=201)
 
+    @action(detail=True, methods=["post"], url_path="signoff-preview")
+    def signoff_preview(self, request, pk=None):
+        """R03.2-FINAL-CLOSURE：生成当前正式配置报价模板签收核对样张 PDF（带非正式样张水印）。"""
+        from django.http import HttpResponse
+        from .models import TemplateSignoffPreview
+
+        e = self.get_object()
+        pdf_bytes, rec = org_services.preview_direct_signoff_pdf(e, TemplateSignoffPreview.QUOTE, request.user)
+        audit(request, "signoff_preview", "legal_entity", e.id, f"预览报价模板签收样张 {e.short_name} · {rec.template_key}/{rec.template_version}", {"pdf_sha256": rec.preview_pdf_sha256})
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'inline; filename="signoff-{e.code}-{rec.template_version}-preview.pdf"'
+        resp["X-Preview-Pdf-Sha256"] = rec.preview_pdf_sha256
+        resp["X-Config-Sha256"] = rec.config_sha256
+        return resp
+
+    @action(detail=True, methods=["post"], url_path="signoff-preview-confirm")
+    def signoff_preview_confirm(self, request, pk=None):
+        """R03.2-FINAL-CLOSURE：负责人核对当前报价模板签收样张后显式确认。"""
+        from .models import TemplateSignoffPreview
+
+        e = self.get_object()
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64)
+        rec = org_services.confirm_direct_signoff_preview(e, TemplateSignoffPreview.QUOTE, request.user, preview_pdf_sha256=pdf_sha)
+        audit(request, "signoff_preview_confirm", "legal_entity", e.id, f"确认已核对报价模板签收样张 {e.short_name} · {rec.template_version}", {"pdf_sha256": rec.preview_pdf_sha256})
+        return Response({
+            "confirmed": True,
+            "template_version": rec.template_version,
+            "config_sha256": rec.config_sha256,
+            "preview_pdf_sha256": rec.preview_pdf_sha256,
+            "confirmed_at": rec.confirmed_at,
+        })
+
     @action(detail=True, methods=["post"])
     def signoff(self, request, pk=None):
-        """负责人签收当前模板版本 + 当前主体关键配置。仅 LEADER；必须填写签收说明（核对了哪些样张/黄金用例）。"""
+        """负责人签收当前模板版本 + 当前主体关键配置。仅 LEADER；必须先完成当前版本与配置的样张预览确认并填写签收说明。"""
         from apps.common.errors import BusinessError
         from apps.quotations.pdf import TEMPLATE_VERSION
 
-        from .models import TemplateSignoff
+        from .models import TemplateSignoff, TemplateSignoffPreview
 
         if not can(request.user, "template.signoff"):
             from rest_framework.exceptions import PermissionDenied
@@ -191,14 +223,21 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
             raise BusinessError("请写明签收依据（例如：已核对公司抬头、Logo、税率金额、商务条款与分页效果）", code="note_required")
         if e.current_signoff(TEMPLATE_VERSION):
             raise BusinessError("当前模板版本与配置已签收", code="already_signed")
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64) or ""
+        prev_rec = org_services.assert_direct_signoff_preview_confirmed(e, TemplateSignoffPreview.QUOTE, request.user, preview_pdf_sha256=pdf_sha)
         cfg = {k: getattr(e, k) for k in e.SIGNOFF_FIELDS}
         if isinstance(request.data.get("checklist"), (dict, list)):
             cfg["_checklist"] = request.data["checklist"]
+        cfg["_preview_confirmation"] = {
+            "preview_pdf_sha256": prev_rec.preview_pdf_sha256,
+            "confirmed_by": request.user.name,
+            "confirmed_at": prev_rec.confirmed_at.isoformat() if prev_rec.confirmed_at else "",
+        }
         so = TemplateSignoff.objects.create(
             entity=e, template_key=e.template_key, template_version=TEMPLATE_VERSION,
             config_sha256=e.signoff_config_sha256(), config=cfg, note=note, signed_by=request.user,
         )
-        audit(request, "signoff", "legal_entity", e.id, f"签收报价模板 {e.short_name} · {e.template_key}/{TEMPLATE_VERSION}", {"signoff_id": so.id, "note": note})
+        audit(request, "signoff", "legal_entity", e.id, f"签收报价模板 {e.short_name} · {e.template_key}/{TEMPLATE_VERSION}", {"signoff_id": so.id, "note": note, "preview_pdf_sha256": prev_rec.preview_pdf_sha256})
         return Response(LegalEntitySerializer(e, context={"request": request}).data, status=201)
 
     @action(detail=True, methods=["post"], url_path="signoff/revoke")
@@ -221,13 +260,45 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         audit(request, "signoff_revoke", "legal_entity", e.id, f"撤销报价模板签收 {e.short_name}", {"signoff_id": so.id})
         return Response(LegalEntitySerializer(e, context={"request": request}).data)
 
+    @action(detail=True, methods=["post"], url_path="contract-signoff-preview")
+    def contract_signoff_preview(self, request, pk=None):
+        """R03.2-FINAL-CLOSURE：生成当前正式配置合同模板签收核对样张 PDF（带草稿水印）。"""
+        from django.http import HttpResponse
+        from .models import TemplateSignoffPreview
+
+        e = self.get_object()
+        pdf_bytes, rec = org_services.preview_direct_signoff_pdf(e, TemplateSignoffPreview.CONTRACT, request.user)
+        audit(request, "contract_signoff_preview", "legal_entity", e.id, f"预览合同模板签收样张 {e.short_name} · CONTRACT/{rec.template_version}", {"pdf_sha256": rec.preview_pdf_sha256})
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'inline; filename="contract-signoff-{e.code}-{rec.template_version}-preview.pdf"'
+        resp["X-Preview-Pdf-Sha256"] = rec.preview_pdf_sha256
+        resp["X-Config-Sha256"] = rec.config_sha256
+        return resp
+
+    @action(detail=True, methods=["post"], url_path="contract-signoff-preview-confirm")
+    def contract_signoff_preview_confirm(self, request, pk=None):
+        """R03.2-FINAL-CLOSURE：负责人核对当前合同模板签收样张后显式确认。"""
+        from .models import TemplateSignoffPreview
+
+        e = self.get_object()
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64)
+        rec = org_services.confirm_direct_signoff_preview(e, TemplateSignoffPreview.CONTRACT, request.user, preview_pdf_sha256=pdf_sha)
+        audit(request, "contract_signoff_preview_confirm", "legal_entity", e.id, f"确认已核对合同模板签收样张 {e.short_name} · {rec.template_version}", {"pdf_sha256": rec.preview_pdf_sha256})
+        return Response({
+            "confirmed": True,
+            "template_version": rec.template_version,
+            "config_sha256": rec.config_sha256,
+            "preview_pdf_sha256": rec.preview_pdf_sha256,
+            "confirmed_at": rec.confirmed_at,
+        })
+
     @action(detail=True, methods=["post"], url_path="signoff-contract")
     def signoff_contract(self, request, pk=None):
-        """R02-09 / R03.1：负责人批准合同模板（独立于报价签收，按合同版本 + 合同主体配置哈希校验；旧版本/旧配置签收不阻止重新批准）。"""
+        """R02-09 / R03.1 / R03.2-FINAL：负责人批准合同模板（必须先完成当前版本与合同主体配置的样张预览确认）。"""
         from apps.common.errors import BusinessError
         from apps.contracts.models import ContractRevision
 
-        from .models import TemplateSignoff
+        from .models import TemplateSignoff, TemplateSignoffPreview
 
         if not can(request.user, "template.signoff"):
             from rest_framework.exceptions import PermissionDenied
@@ -239,15 +310,22 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
             raise BusinessError("请写明批准依据（例如：已核对合同主体信息、交货付款条款、违约责任与签署栏）", code="note_required")
         if e.current_contract_signoff(ContractRevision.TEMPLATE_VERSION):
             raise BusinessError("当前合同模板版本与主体配置已批准", code="already_signed")
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64) or ""
+        prev_rec = org_services.assert_direct_signoff_preview_confirmed(e, TemplateSignoffPreview.CONTRACT, request.user, preview_pdf_sha256=pdf_sha)
         cfg = {k: getattr(e, k) for k in e.CONTRACT_SIGNOFF_FIELDS}
         if isinstance(request.data.get("checklist"), (dict, list)):
             cfg["_checklist"] = request.data["checklist"]
+        cfg["_preview_confirmation"] = {
+            "preview_pdf_sha256": prev_rec.preview_pdf_sha256,
+            "confirmed_by": request.user.name,
+            "confirmed_at": prev_rec.confirmed_at.isoformat() if prev_rec.confirmed_at else "",
+        }
         so = TemplateSignoff.objects.create(
             entity=e, template_key="CONTRACT", template_version=ContractRevision.TEMPLATE_VERSION,
             config_sha256=e.contract_signoff_config_sha256(), config=cfg,
             note=note, signed_by=request.user,
         )
-        audit(request, "signoff_contract", "legal_entity", e.id, f"批准合同模板 {e.short_name} · CONTRACT/{ContractRevision.TEMPLATE_VERSION}", {"signoff_id": so.id})
+        audit(request, "signoff_contract", "legal_entity", e.id, f"批准合同模板 {e.short_name} · CONTRACT/{ContractRevision.TEMPLATE_VERSION}", {"signoff_id": so.id, "preview_pdf_sha256": prev_rec.preview_pdf_sha256})
         return Response(LegalEntitySerializer(e, context={"request": request}).data, status=201)
 
     @action(detail=True, methods=["post"], url_path="signoff-contract/revoke")

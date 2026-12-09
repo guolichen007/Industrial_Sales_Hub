@@ -740,6 +740,20 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
         if req_ver is not None and str(req_ver) != "" and int(req_ver) != pv.version:
             raise BusinessError("团队共享模板只能使用当前正式发布版本，不允许指定历史或未发布版本。", code="cannot_bypass_published_version", http_status=409)
 
+    # R03.2-FINAL-CLOSURE：行锁内校验 expected_version，防止员工查看 V3 期间负责人发布 V4 后不知情创建报价
+    exp_ver = data.get("expected_version")
+    if exp_ver is not None and str(exp_ver) != "":
+        try:
+            exp_ver_int = int(exp_ver)
+        except (TypeError, ValueError):
+            raise BusinessError("expected_version 应为整数版本号。", code="bad_version", http_status=400)
+        if exp_ver_int != pv.version:
+            raise BusinessError(
+                f"模板版本已更新为 V{pv.version}（您当前查看的是 V{exp_ver_int}），请刷新模板列表确认最新内容后再创建报价。",
+                code="preset_version_changed",
+                http_status=409,
+            )
+
     ent, rec, contact, proj, title = _validate_target_quote_parties(data)
     same_entity = ent.id == preset.legal_entity_id
     # 跨公司默认不继承价格，必须显式 copy_prices=True

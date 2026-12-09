@@ -107,17 +107,31 @@ def _runs(text: str):
     return out
 
 
-_TECH_UNIT_CORE = r"-?\d+(?:\.\d+)?(?:\s*(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%))"
-_TECH_UNIT_SPACE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s+(MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)")
+_TECH_UNIT_UNITS = r"(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)"
+_TECH_UNIT_CORE = r"(?:IP\d{2}[A-Z]?|-?\d+(?:\.\d+)?(?:\s*" + _TECH_UNIT_UNITS + r")(?:/\d+(?:\.\d+)?" + _TECH_UNIT_UNITS + r")?)"
+_TECH_UNIT_SPACE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s+(" + _TECH_UNIT_UNITS + r")")
 _TECH_UNIT_PREFIX_RE = re.compile(r"([\u4e00-\u9fff：:，,；;（(])(" + _TECH_UNIT_CORE + r")")
+_TECH_UNIT_SUFFIX_RE = re.compile(r"(" + _TECH_UNIT_CORE + r")([\u4e00-\u9fff])")
+_LONG_ASCII_CODE_RE = re.compile(r"[A-Za-z0-9_·./-]{18,}")
+
+
+def _soft_break_long_code(match: re.Match) -> str:
+    """超过 18 字符的长型号/编码在自然分隔符（-、_、/）后允许折行，但不拆开 25MPa/16L/min/380V/50Hz 等技术表达。"""
+    tok = match.group(0)
+    # 保护 L/min、r/min、m³/h、380V/50Hz 中的斜杠不被拆开
+    tok = re.sub(r"-(?=[A-Za-z0-9])", "- ", tok)
+    tok = re.sub(r"_(?=[A-Za-z0-9])", "_ ", tok)
+    return tok
 
 
 def _protect_tech_units(text: str) -> str:
-    """防止 25MPa、380V、16L/min 等技术数值与单位在窄列中被 ReportLab 任意拆行。"""
+    """防止 25MPa、380V、3.5kW、16L/min、12500N·m、IP55 等技术表达在窄列中被 ReportLab 任意拆行。"""
     if not text:
         return text
+    text = _LONG_ASCII_CODE_RE.sub(_soft_break_long_code, text)
     text = _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
     text = _TECH_UNIT_PREFIX_RE.sub(r"\1 \2", text)
+    text = _TECH_UNIT_SUFFIX_RE.sub(r"\1 \2", text)
     return text
 
 

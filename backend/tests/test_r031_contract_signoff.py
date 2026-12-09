@@ -6,6 +6,15 @@ from apps.organizations.models import TemplateSignoff
 pytestmark = pytest.mark.django_db
 
 
+def _preview_and_confirm_contract(client, ent_id):
+    rp = client.post(f"/api/legal-entities/{ent_id}/contract-signoff-preview/", {}, format="json")
+    assert rp.status_code == 200 and rp.content.startswith(b"%PDF")
+    sha = rp["X-Preview-Pdf-Sha256"]
+    rc = client.post(f"/api/legal-entities/{ent_id}/contract-signoff-preview-confirm/", {"preview_pdf_sha256": sha}, format="json")
+    assert rc.status_code == 200
+    return sha
+
+
 def test_contract_signoff_independent_and_config_bound(client_for, base):
     ent = base["ents"][0]
     TemplateSignoff.objects.filter(entity=ent, template_key="CONTRACT").delete()
@@ -23,10 +32,12 @@ def test_contract_signoff_independent_and_config_bound(client_for, base):
     # ADMIN 不能批准合同模板
     assert admin_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "管理员尝试批准合同模板"}, format="json").status_code == 403
 
-    # 2) LEADER 批准合同模板，LegalEntitySerializer 立即返回 contract_template_signed=True
+    # 2) LEADER 批准合同模板（须先完成合同样张预览确认），LegalEntitySerializer 立即返回 contract_template_signed=True
+    csha1 = _preview_and_confirm_contract(leader_c, ent.id)
     r = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {
         "note": "已核对合同主体、条款、违约责任与签署栏",
         "checklist": ["合同主体信息", "违约责任"],
+        "preview_pdf_sha256": csha1,
     }, format="json")
     assert r.status_code == 201, r.json()
     assert r.json()["contract_template_signed"] is True
@@ -48,7 +59,8 @@ def test_contract_signoff_independent_and_config_bound(client_for, base):
     assert e_cfg["contract_signoff_status"]["status"] == "CONFIG_CHANGED"
 
     # 5) 旧配置批准不阻止重新批准，历史记录保留
-    r_re = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "银行账号变更后重新核对并批准合同模板"}, format="json")
+    csha2 = _preview_and_confirm_contract(leader_c, ent.id)
+    r_re = leader_c.post(f"/api/legal-entities/{ent.id}/signoff-contract/", {"note": "银行账号变更后重新核对并批准合同模板", "preview_pdf_sha256": csha2}, format="json")
     assert r_re.status_code == 201 and r_re.json()["contract_template_signed"] is True
     hist = leader_c.get(f"/api/legal-entities/{ent.id}/signoffs/").json()
     contract_hist = [h for h in hist if h["template_key"] == "CONTRACT"]
