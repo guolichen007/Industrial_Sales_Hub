@@ -325,10 +325,13 @@ def _build_a(ctx, W):
         desc = ln.get("description") or ""
         params = "；".join(f"{p['label']}：{p['value']}{p.get('unit') or ''}" for p in ln.get("params_shown", []))
         desc = "；".join(x for x in [desc, params, ln.get("note") or ""] if x)
-        rows.append([ctx.p(i, ctx.cell_c), ctx.p_fit(ln["name"], _eff_a[1] - 4, ctx.cell_c), ctx.p_fit(ln["model"], _eff_a[2] - 4, ctx.cell_c), ctx.p_fit(desc or "—", _eff_a[3] - 4, ctx.cell_c),
+        desc_chunks = _split_long_desc_chunks(desc, max_chars=220) if len(desc) > 240 else [desc or "—"]
+        rows.append([ctx.p(i, ctx.cell_c), ctx.p_fit(ln["name"], _eff_a[1] - 4, ctx.cell_c), ctx.p_fit(ln["model"], _eff_a[2] - 4, ctx.cell_c), ctx.p_fit(desc_chunks[0], _eff_a[3] - 4, ctx.cell_c),
                      ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=False), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=False), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
+        for chunk in desc_chunks[1:]:
+            rows.append(["", "", ctx.p_fit(f"[项{i} 续]", _eff_a[2] - 4, ctx.small), ctx.p_fit(chunk, _eff_a[3] - 4, ctx.small), "", "", "", ""])
     lt = Table(rows, colWidths=cols, repeatRows=1)
     pad_a = 1.6 if ctx.compact else 2.8
     st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_a), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_a),
@@ -512,19 +515,26 @@ def _build_c(ctx, W):
     spans, prev, start, group_h = [], None, None, 0.0
     for i, (ln, rh) in enumerate(zip(snap["lines"], est_heights), 1):
         r = len(rows)
-        same = allow_global_merge and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
+        rmk_full = _c_remark(ln, show_desc=ctx.show_c_description)
+        rmk_chunks = _split_long_desc_chunks(rmk_full, max_chars=160) if len(rmk_full) > 180 else [rmk_full]
+        same = allow_global_merge and len(rmk_chunks) == 1 and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
         rows.append([ctx.p(i, ctx.cell_c), "" if same else ctx.p_fit(ln["name"], _eff_c[1] - 12, ctx.cell_c), ctx.p_fit(ln["model"], _eff_c[2] - 12, ctx.cell_c), ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
                      ctx.p(ln["qty_total"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
-                     ctx.p_fit(_c_remark(ln, show_desc=ctx.show_c_description), _eff_c[7] - 12, ctx.cell_c)])
+                     ctx.p_fit(rmk_chunks[0], _eff_c[7] - 12, ctx.cell_c)])
         if same:
             spans.append((start, r))
             group_h += rh
         else:
             start = r
             group_h = rh
-        prev = ln["name"]
+        for chunk in rmk_chunks[1:]:
+            rows.append(["", "", ctx.p_fit(f"[项{i} 续]", _eff_c[2] - 12, ctx.small), "", "", "", "", ctx.p_fit(chunk, _eff_c[7] - 12, ctx.small)])
+            prev = None
+            continue
+        if len(rmk_chunks) == 1:
+            prev = ln["name"]
     lt = Table(rows, colWidths=cols, repeatRows=1)
     st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_c), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_c)]
     merged = {}
