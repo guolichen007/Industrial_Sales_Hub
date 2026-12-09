@@ -187,6 +187,7 @@ class QuotePresetVersion(models.Model):
     REJECTED = "REJECTED"
     WITHDRAWN = "WITHDRAWN"
     LEGACY_PUBLISHED = "LEGACY_PUBLISHED"
+    ARCHIVED = "ARCHIVED"
     STATUSES = [
         (PRIVATE, "个人私有"),
         (DRAFT, "草稿"),
@@ -195,6 +196,7 @@ class QuotePresetVersion(models.Model):
         (REJECTED, "已退回"),
         (WITHDRAWN, "已撤回"),
         (LEGACY_PUBLISHED, "历史已发布"),
+        (ARCHIVED, "历史归档"),
     ]
     PUBLISHED_STATUSES = (APPROVED, LEGACY_PUBLISHED)
 

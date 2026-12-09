@@ -824,10 +824,19 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
         }
 
     def _serialize(self, preset, include_versions=False):
+        u = self.request.user
+        can_see_unpub = can(u, "template.propose") or can(u, "template.publish")
         versions = list(preset.versions.all())
         pub = preset.published_version
-        latest = next((v for v in versions if v.version == preset.current_version), None) or (versions[0] if versions else None)
-        pending = next((v for v in versions if v.status == QuotePresetVersion.PENDING), None)
+        if preset.scope == QuotePreset.SHARED and not can_see_unpub:
+            # R03.2-QA-FIX：非提案/审批角色（如 FINANCE）绝不暴露 DRAFT/PENDING/REJECTED/WITHDRAWN/ARCHIVED 等未发布版本
+            latest = pub
+            pending = None
+            visible_versions = [pub] if pub else []
+        else:
+            latest = next((v for v in versions if v.version == preset.current_version), None) or (versions[0] if versions else None)
+            pending = next((v for v in versions if v.status == QuotePresetVersion.PENDING), None)
+            visible_versions = versions
         active_ver = latest if preset.scope == QuotePreset.PERSONAL else (pub or latest)
         payload = active_ver.payload if active_ver else {}
         lines = payload.get("lines") or []
@@ -846,14 +855,14 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             "scope_label": preset.get_scope_display(),
             "active": preset.active,
             "usable": usable,
-            "current_version": preset.current_version,
+            "current_version": (pub.version if (preset.scope == QuotePreset.SHARED and not can_see_unpub and pub) else preset.current_version),
             "published_version": pub.version if pub else None,
             "published_status": pub.status if pub else None,
             "latest_version": latest.version if latest else None,
             "latest_status": latest.status if latest else None,
             "latest_status_label": latest.get_status_display() if latest else "",
-            "latest_review_note": latest.review_note if latest else "",
-            "latest_change_note": latest.change_note if latest else "",
+            "latest_review_note": latest.review_note if (latest and can_see_unpub) else "",
+            "latest_change_note": latest.change_note if (latest and can_see_unpub) else "",
             "pending_version": pending.version if pending else None,
             "usage_count": preset.usage_count,
             "last_used_at": preset.last_used_at,
@@ -868,7 +877,7 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
             "payload": payload,
         }
         if include_versions:
-            out["versions"] = [self._serialize_version(v) for v in versions]
+            out["versions"] = [self._serialize_version(v) for v in visible_versions]
         return out
 
     def list(self, request):

@@ -25,7 +25,7 @@ class LegalEntitySerializer(serializers.ModelSerializer):
     class Meta:
         model = LegalEntity
         exclude = ["template_verified"]
-        read_only_fields = ["logo_key", "logo_sha256"]
+        read_only_fields = ["code", "logo_key", "logo_sha256"]
 
     def get_template_version(self, obj):
         from apps.quotations.pdf import TEMPLATE_VERSION
@@ -134,9 +134,11 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
     http_method_names = ["get", "post", "patch"]
 
     def partial_update(self, request, *args, **kwargs):
-        """R03.2：禁止绕过变更申请直接修改签收受保护字段（SIGNOFF_FIELDS / CONTRACT_SIGNOFF_FIELDS / layout_config）。"""
+        """R03.2-QA-FIX：彻底封闭 LegalEntity.code 修改入口；禁止绕过变更申请直接修改签收受保护字段。"""
         from apps.common.errors import BusinessError
 
+        if "code" in request.data:
+            raise BusinessError("公司主体代码（code）创建后不可修改。", code="code_immutable", http_status=400)
         touched = set(request.data.keys()) & org_services.DIRECT_SIGN_PROTECTED_FIELDS
         if touched:
             raise BusinessError(
@@ -152,16 +154,18 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get", "post"], url_path="change-requests")
     def change_requests(self, request, pk=None):
-        """R03.2：获取某公司主体的配置变更申请列表，或发起新的候选变更草稿。"""
+        """R03.2：获取某公司主体的配置变更申请列表（按对象权限隔离），或发起新的候选变更草稿。"""
         entity = self.get_object()
         if request.method == "GET":
-            if not (can(request.user, "template.propose") or can(request.user, "template.publish") or can(request.user, "legal_entity.write")):
+            if not (can(request.user, "template.propose") or can(request.user, "template.publish")):
                 from rest_framework.exceptions import PermissionDenied
 
                 raise PermissionDenied()
             qs = LegalEntityChangeRequest.objects.filter(legal_entity=entity).select_related(
                 "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by", "preview_source_revision__quote"
             )
+            if not can(request.user, "template.publish"):
+                qs = qs.filter(Q(created_by=request.user) | Q(submitted_by=request.user))
             return Response([_serialize_change_request(x, request.user) for x in qs[:100]])
         updates = request.data.get("payload") if isinstance(request.data.get("payload"), dict) else None
         change_note = str_param(request.data.get("change_note"), "change_note", 300)
@@ -481,11 +485,8 @@ def _serialize_change_request(cr: LegalEntityChangeRequest, user) -> dict:
     payload_public = {k: v for k, v in (cr.payload or {}).items() if k != "logo_key"}
     payload_public["has_logo"] = bool((cr.payload or {}).get("logo_key"))
     diffs = org_services.compute_entity_diff(cr.legal_entity, cr.payload or {})
-    preview_valid = bool(
-        cr.preview_pdf_sha256
-        and cr.preview_payload_sha256 == cr.payload_sha256
-        and cr.previewed_by_id == user.id
-    )
+    preview_generated = bool(cr.preview_pdf_sha256 and cr.preview_payload_sha256 == cr.payload_sha256)
+    preview_valid = bool(preview_generated and cr.previewed_by_id == user.id and cr.previewed_at is not None)
     return {
         "id": cr.id,
         "legal_entity": cr.legal_entity_id,
@@ -513,6 +514,7 @@ def _serialize_change_request(cr: LegalEntityChangeRequest, user) -> dict:
         "previewed_by": cr.previewed_by_id,
         "previewed_by_name": cr.previewed_by.name if cr.previewed_by else "",
         "previewed_at": cr.previewed_at,
+        "preview_generated_for_current": preview_generated,
         "preview_valid_for_me": preview_valid,
         "approved_quote_signoff": cr.approved_quote_signoff_id,
         "approved_contract_signoff": cr.approved_contract_signoff_id,
@@ -528,9 +530,13 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
     http_method_names = ["get", "patch", "post"]
 
     def get_queryset(self):
-        return LegalEntityChangeRequest.objects.select_related(
+        qs = LegalEntityChangeRequest.objects.select_related(
             "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by", "preview_source_revision__quote"
         )
+        u = self.request.user
+        if not can(u, "template.publish"):
+            qs = qs.filter(Q(created_by=u) | Q(submitted_by=u))
+        return qs
 
     def retrieve(self, request, pk=None):
         return Response(_serialize_change_request(self.get_object(), request.user))
@@ -586,6 +592,15 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
         resp["X-Preview-Payload-Sha256"] = cr.preview_payload_sha256
         resp["X-Preview-Pdf-Sha256"] = cr.preview_pdf_sha256
         return resp
+
+    @action(detail=True, methods=["post"], url_path="preview-confirm")
+    def preview_confirm(self, request, pk=None):
+        """R03.2-QA-FIX：负责人查看内嵌候选 PDF 后明确确认已核对当前候选版本。"""
+        cr = self.get_object()
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64)
+        cr = org_services.confirm_change_request_preview(cr.id, request.user, preview_pdf_sha256=pdf_sha)
+        audit(request, "confirm_preview_change_request", "legal_entity_change_request", cr.id, f"确认已核对 {cr.legal_entity.short_name} 配置变更 V{cr.version} 候选 PDF", {"pdf_sha256": cr.preview_pdf_sha256})
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):

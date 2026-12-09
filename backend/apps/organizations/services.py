@@ -67,9 +67,11 @@ def change_request_payload_sha256(payload: dict) -> str:
 
 
 def validate_change_updates(updates: dict, entity: LegalEntity) -> dict:
-    """校验变更申请中的字段更新，拒绝非白名单字段、非法枚举与 Logo 字段直接注入。"""
+    """校验变更申请中的字段更新，拒绝非白名单字段、非法枚举、必填空白与 Logo 字段直接注入。"""
     if not isinstance(updates, dict):
         raise BusinessError("候选配置格式错误。", code="bad_payload", http_status=400)
+    if "code" in updates:
+        raise BusinessError("公司主体代码（code）创建后不可修改。", code="code_immutable", http_status=400)
     forbidden = sorted(set(updates.keys()) - EDITABLE_CHANGE_FIELDS)
     if forbidden:
         raise BusinessError(f"包含不允许直接变更的字段：{', '.join(forbidden)}", code="forbidden_fields", http_status=400)
@@ -100,17 +102,44 @@ def validate_change_updates(updates: dict, entity: LegalEntity) -> dict:
                     raise BusinessError("该报价编号前缀已被其他主体使用。", code="duplicate_prefix", http_status=400)
                 clean[k] = s
         else:
+            field_obj = LegalEntity._meta.get_field(k)
+            required_non_blank = not getattr(field_obj, "blank", True)
             if v is None:
+                if required_non_blank:
+                    raise BusinessError(f"字段「{FIELD_LABELS.get(k, k)}」为必填项，不能为空。", code="required_field", http_status=400)
                 clean[k] = ""
             elif not isinstance(v, str):
                 raise BusinessError(f"字段 {k} 必须为文本。", code="bad_field", http_status=400)
             else:
-                field_obj = LegalEntity._meta.get_field(k)
+                if required_non_blank and not v.strip():
+                    raise BusinessError(f"字段「{FIELD_LABELS.get(k, k)}」为必填项，不能为空或纯空格。", code="required_field", http_status=400)
                 max_len = getattr(field_obj, "max_length", None)
                 if max_len and len(v) > max_len:
                     raise BusinessError(f"字段 {FIELD_LABELS.get(k, k)} 超过最大长度 {max_len}。", code="bad_field", http_status=400)
-                clean[k] = v
+                clean[k] = v.strip() if required_non_blank else v
     return clean
+
+
+def validate_full_change_payload(payload: dict, entity: LegalEntity) -> dict:
+    """提交和审批前对完整候选 payload 做完整性校验（必填字段非空 + 合法枚举 + 长度）。"""
+    if not isinstance(payload, dict):
+        raise BusinessError("候选配置格式错误。", code="bad_payload", http_status=400)
+    non_logo = {k: v for k, v in payload.items() if k in EDITABLE_CHANGE_FIELDS}
+    # 强制核查所有必填字段（blank=False）存在于 payload 中且非空
+    for k in EDITABLE_CHANGE_FIELDS:
+        field_obj = LegalEntity._meta.get_field(k)
+        if not getattr(field_obj, "blank", True) and k not in non_logo:
+            non_logo[k] = getattr(entity, k)
+    return validate_change_updates(non_logo, entity)
+
+
+def _assert_cr_readable(cr: LegalEntityChangeRequest, user):
+    """对象级权限：负责人（template.publish）可读全部，其他提案角色仅可读自己创建或提交的申请。"""
+    if can(user, "template.publish"):
+        return
+    if can(user, "template.propose") and (cr.created_by_id == user.id or cr.submitted_by_id == user.id):
+        return
+    raise PermissionDenied("无权访问他人的公司配置变更申请")
 
 
 def compute_entity_diff(entity: LegalEntity, payload: dict) -> list[dict]:
@@ -237,6 +266,8 @@ def submit_change_request(cr_id: int, user, change_note: str = "") -> LegalEntit
         legal_entity=entity, status=LegalEntityChangeRequest.PENDING
     ).exclude(pk=cr.pk).exists():
         raise BusinessError("该公司已有一个待审核的变更申请，请待审批完成或撤回后再提交。", code="pending_exists", http_status=409)
+    # 提交前对完整候选 payload 做完整性校验
+    validate_full_change_payload(cr.payload or {}, entity)
     if change_note:
         cr.change_note = change_note.strip()[:300]
     cr.payload_sha256 = change_request_payload_sha256(cr.payload)
@@ -332,14 +363,15 @@ def _sample_snapshot_for_entity(entity: LegalEntity) -> dict:
 
 @transaction.atomic
 def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tuple[bytes, LegalEntityChangeRequest]:
-    """生成候选配置 PDF 预览（带模板审核水印），不改写任何 QuoteRevision，记录当前候选哈希与预览人。"""
+    """生成候选配置 PDF 预览（带模板审核水印），不改写任何 QuoteRevision。
+    R03.2-QA-FIX：
+    1) 以候选 payload 为最终配置来源，完整覆盖 terms/sender/price_basis/show_tax_breakdown/quote_prefix/layout_config 与所有主体字段；
+    2) 预览生成与负责人确认分离：此处仅记录 preview_payload_sha256 与 preview_pdf_sha256，不直接写入 previewed_by/previewed_at。"""
     from apps.quotations.models import QuoteRevision
     from apps.quotations.pdf import TEMPLATE_VERSION, render_quote_pdf
 
-    if not (can(user, "template.propose") or can(user, "template.publish") or can(user, "legal_entity.write")):
-        raise PermissionDenied("无权预览公司模板变更候选 PDF")
-
     cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
+    _assert_cr_readable(cr, user)
     entity = cr.legal_entity
     src_rev = None
     if source_revision_id is not None:
@@ -360,18 +392,52 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
         snap = copy.deepcopy(src_rev.snapshot) if (src_rev and src_rev.snapshot) else _sample_snapshot_for_entity(entity)
 
     payload = cr.payload or {}
-    snap["template_key"] = payload.get("template_key", entity.template_key)
+    cand_template_key = payload.get("template_key", entity.template_key)
+    cand_price_basis = payload.get("price_basis", entity.price_basis)
+    cand_show_tax = bool(payload.get("show_tax_columns", entity.show_tax_columns))
+    cand_terms = payload["default_terms"] if "default_terms" in payload else entity.default_terms
+    cand_prefix = (payload.get("quote_prefix") if "quote_prefix" in payload else entity.quote_prefix) or entity.code
+    cand_sender_name = (payload["default_sender_name"] if "default_sender_name" in payload else entity.default_sender_name) or ""
+    cand_sender_phone = (payload["default_sender_phone"] if "default_sender_phone" in payload else entity.default_sender_phone) or ""
+    cand_sender_email = (payload["default_sender_email"] if "default_sender_email" in payload else entity.default_sender_email) or ""
+
+    # 覆盖模板与计价/税列展示配置
+    snap["template_key"] = cand_template_key
     snap["template_version"] = TEMPLATE_VERSION
     snap["watermark"] = "CHANGE_PREVIEW"
     snap["layout_config"] = copy.deepcopy(payload.get("layout_config") or {})
-    if "show_tax_columns" in payload:
-        gross_basis = snap.get("pricing_policy") == "GROSS_FINAL_V1" or payload.get("price_basis", entity.price_basis) == "GROSS"
-        snap["show_tax_breakdown"] = (not gross_basis) or bool(payload["show_tax_columns"])
+    snap["price_basis"] = cand_price_basis
+    gross_basis = snap.get("pricing_policy") == "GROSS_FINAL_V1" or cand_price_basis == "GROSS"
+    snap["show_tax_breakdown"] = (not gross_basis) or cand_show_tax
+
+    # 候选默认商务条款完整覆盖快照 terms（确保预览体现候选条款而非旧报价条款）
+    snap["terms"] = cand_terms or ""
+
+    # 候选默认发件人覆盖快照 sender；缺省时按新报价创建逻辑回退至当前用户，绝不沿用历史报价旧发件人
+    fallback_name = getattr(user, "name", "") if user else ""
+    fallback_phone = getattr(user, "phone", "") if user else ""
+    fallback_email = getattr(user, "email", "") if user else ""
+    eff_phone = cand_sender_phone or fallback_phone
+    snap["sender"] = {
+        "name": cand_sender_name or fallback_name,
+        "phone": eff_phone,
+        "mobile": eff_phone,
+        "email": cand_sender_email or fallback_email,
+    }
+
+    # 候选报价编号前缀体现在审批样张编号中
+    old_code = str(snap.get("code") or "")
+    if old_code and "-" in old_code:
+        snap["code"] = f"{cand_prefix}-{old_code.split('-', 1)[1]}"
+    else:
+        snap["code"] = f"{cand_prefix}-PREVIEW-001"
+
     le_snap = dict(snap.get("legal_entity") or {})
     for k in [
         "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax",
         "email", "tax_no", "bank_name", "bank_account", "footer_note", "quote_title", "intro_text",
-        "show_tax_columns", "currency_label", "logo_key", "logo_sha256",
+        "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "default_terms",
+        "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email",
     ]:
         if k in payload:
             le_snap[k] = payload[k]
@@ -379,16 +445,36 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
     snap["legal_entity"] = le_snap
 
     pdf_bytes = render_quote_pdf(snap)
+    pdf_sha = sha256_bytes(pdf_bytes)
+    update_fields = ["preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision", "updated_at"]
+    if cr.preview_payload_sha256 != cr.payload_sha256 or cr.preview_pdf_sha256 != pdf_sha:
+        # 预览内容变化时清空旧确认，需负责人重新确认
+        cr.previewed_by = None
+        cr.previewed_at = None
+        update_fields.extend(["previewed_by", "previewed_at"])
     cr.preview_payload_sha256 = cr.payload_sha256
-    cr.preview_pdf_sha256 = sha256_bytes(pdf_bytes)
+    cr.preview_pdf_sha256 = pdf_sha
     cr.preview_source_revision = src_rev
+    cr.save(update_fields=update_fields)
+    return pdf_bytes, cr
+
+
+@transaction.atomic
+def confirm_change_request_preview(cr_id: int, user, preview_pdf_sha256: str = "") -> LegalEntityChangeRequest:
+    """R03.2-QA-FIX：负责人查看内嵌候选 PDF 后明确确认已核对当前版本，才写入 previewed_by/previewed_at。"""
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可确认候选 PDF 预览")
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.PENDING:
+        raise BusinessError("仅待审核状态的变更申请可执行预览确认。", code="invalid_status", http_status=409)
+    if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256:
+        raise BusinessError("请先加载当前候选版本的 PDF 预览，再点击确认核对。", code="preview_required", http_status=409)
+    if preview_pdf_sha256 and preview_pdf_sha256.strip() != cr.preview_pdf_sha256:
+        raise BusinessError("当前展示的预览 PDF 与最新候选版本不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
     cr.previewed_by = user
     cr.previewed_at = timezone.now()
-    cr.save(update_fields=[
-        "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
-        "previewed_by", "previewed_at", "updated_at",
-    ])
-    return pdf_bytes, cr
+    cr.save(update_fields=["previewed_by", "previewed_at", "updated_at"])
+    return cr
 
 
 def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> LegalEntityChangeRequest:
@@ -415,13 +501,12 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
         else:
             if cr.payload_sha256 != change_request_payload_sha256(cr.payload):
                 raise BusinessError("候选配置内容哈希校验失败，禁止批准。", code="hash_mismatch", http_status=409)
-            if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256 or cr.previewed_by_id != user.id:
-                raise BusinessError("请先由当前审批负责人打开并核对当前候选版本的 PDF 预览，再执行批准。", code="preview_required", http_status=409)
+            if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256 or cr.previewed_by_id != user.id or not cr.previewed_at:
+                raise BusinessError("请先由当前审批负责人打开并明确确认核对当前候选版本的 PDF 预览，再执行批准。", code="preview_required", http_status=409)
 
             payload = cr.payload or {}
-            # 校验所有非 Logo 字段合法性
-            non_logo = {k: v for k, v in payload.items() if k in EDITABLE_CHANGE_FIELDS}
-            clean = validate_change_updates(non_logo, entity)
+            # 审批前再次对完整候选 payload 做必填与合法性校验
+            clean = validate_full_change_payload(payload, entity)
 
             before_q_sha = entity.signoff_config_sha256()
             before_c_sha = entity.contract_signoff_config_sha256()

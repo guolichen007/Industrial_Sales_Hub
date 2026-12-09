@@ -1,5 +1,8 @@
 """R03.2：QuotePreset 个人模板与团队共享模板审批发布全生命周期测试。"""
+import json
+
 import pytest
+from django.test import override_settings
 
 from apps.quotations.models import QuotePreset, QuotePresetUse, QuotePresetVersion, QuoteRevision
 
@@ -108,3 +111,47 @@ def test_r032_shared_preset_approval_publish_reject_withdraw_and_conflict(client
     leg.published_version = leg_v
     leg.save(update_fields=["published_version"])
     assert a.post(f"/api/quote-presets/{leg.id}/apply/", {"legal_entity": base["ents"][0].id, "recipient": base["accs"][1].id}, format="json").status_code == 201
+
+
+@override_settings(FINANCE_QUOTE=True)
+def test_r032_qa_finance_cannot_read_unpublished_preset_versions(client_for, base, make_quote):
+    """P1：FINANCE_QUOTE 开启时，财务只能读取已发布版本，严禁泄露未发布 DRAFT/PENDING 版本的 payload 与价格。"""
+    a = client_for("assistant")
+    l = client_for("leader")
+    f = client_for("finance")
+    _, rev_id = make_quote(entity=base["ents"][0], recipient=base["accs"][0], lines=((0, "1", "0"),), render=True)
+
+    # 发布 V1
+    rp = a.post("/api/quote-presets/", {
+        "name": "财务隔离验证模板", "kind": "FULL", "scope": "SHARED",
+        "source_quote_revision": rev_id, "submit_now": True,
+    }, format="json")
+    assert rp.status_code == 201
+    pid = rp.json()["id"]
+    assert l.post(f"/api/quote-presets/{pid}/versions/1/approve/", {"review_note": "批准正式发布V1版本"}, format="json").status_code == 200
+
+    # 创建未发布 V2（含机密调价与未发布备注），提交至 PENDING
+    v1_payload = l.get(f"/api/quote-presets/{pid}/").json()["versions"][0]["payload"]
+    v2_payload = {
+        **v1_payload,
+        "lines": [{**v1_payload["lines"][0], "unit_price": "88888.88"}],
+    }
+    assert a.post(f"/api/quote-presets/{pid}/versions/", {"payload": v2_payload, "change_note": "机密未发布调价V2"}, format="json").status_code == 201
+    assert a.post(f"/api/quote-presets/{pid}/versions/2/submit/", {}, format="json").status_code == 200
+
+    # 财务读取详情：只能看到已发布 V1，严禁包含 V2 payload / 机密价格 / 变更说明
+    rf = f.get(f"/api/quote-presets/{pid}/")
+    assert rf.status_code == 200
+    fd = rf.json()
+    assert fd["published_version"] == 1
+    assert [v["version"] for v in fd["versions"]] == [1]
+    raw_f = json.dumps(fd, ensure_ascii=False)
+    assert "88888.88" not in raw_f
+    assert "机密未发布调价V2" not in raw_f
+
+    # 财务仍可正常应用已发布 V1
+    assert f.post(f"/api/quote-presets/{pid}/apply/", {"legal_entity": base["ents"][0].id, "recipient": base["accs"][1].id}, format="json").status_code == 201
+
+    # Assistant 与 Leader 仍可完整查看 V1 + V2 历史
+    assert [v["version"] for v in a.get(f"/api/quote-presets/{pid}/").json()["versions"]] == [2, 1]
+    assert [v["version"] for v in l.get(f"/api/quote-presets/{pid}/").json()["versions"]] == [2, 1]

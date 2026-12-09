@@ -136,6 +136,7 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
     show_logo: e.layout_config?.show_logo !== false,
   });
   const [changeNote, setChangeNote] = useState("");
+  const [previewUrl, setPreviewUrl] = useState("");
   const [busy, setBusy] = useState(false);
 
   const loadDraftIntoForm = (cr: any) => {
@@ -217,8 +218,11 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
       if (!r.ok) throw new Error("候选 PDF 预览生成失败");
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
-      window.open(url, "_blank", "noopener");
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setPreviewUrl((old) => {
+        if (old) URL.revokeObjectURL(old);
+        return url;
+      });
+      notify("候选 PDF 预览已加载至下方");
       reloadReqs();
     } catch (x) {
       fail(x);
@@ -330,6 +334,15 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
           </Field>
         )}
       </div>
+      {previewUrl && (
+        <div style={{ marginTop: 14 }}>
+          <div className="sectionhead" style={{ paddingBottom: 6 }}>
+            <h3 style={{ fontSize: 13 }}>候选 PDF 预览（带审批水印，未生效）</h3>
+            <a className="btn mini" href={previewUrl} target="_blank" rel="noopener noreferrer">新窗口打开</a>
+          </div>
+          <iframe src={previewUrl} title="候选 PDF 预览" style={{ width: "100%", height: 420, border: "1px solid #cbd5e1", borderRadius: 6 }} />
+        </div>
+      )}
     </Modal>
   );
 }

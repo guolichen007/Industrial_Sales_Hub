@@ -529,38 +529,109 @@ with sync_playwright() as pw:
     check("R03.1 双角色批准合同模板后接口立即返回已签收", s_cs == 201 and cs_d.get("contract_template_signed") is True and cs_d.get("contract_signoff_status", {}).get("status") == "SIGNED", (s_cs, cs_d))
     p_dual.screenshot(path=f"{OUT}/16_r031_dual_role_settings.png", full_page=True)
 
-    # ---------- R03.2：Assistant 提交团队模板 + 公司配置变更 → 双角色负责人审批中心预览 PDF 并批准 → Assistant 使用新模板 ----------
-    s_pr, pr_d = api(pas, "POST", "/quote-presets/", {
-        "name": "E2E团队标准润滑模板",
-        "kind": "FULL",
-        "scope": "SHARED",
-        "source_quote_revision": v1["id"],
-        "change_note": "E2E 首次提交团队共享模板",
-        "submit_now": True,
-    })
-    check("R03.2 商务助理提交团队共享模板待审", s_pr == 201 and pr_d.get("latest_status") == "PENDING" and pr_d.get("usable") is False, (s_pr, pr_d))
-    s_cr, cr_d = api(pas, "POST", f"/legal-entities/{ents[0]['id']}/change-requests/", {
-        "payload": {"address": "E2E 审批通过新地址 99 号", "layout_config": {"theme": "navy", "density": "compact", "title_align": "center", "show_logo": True}},
-        "change_note": "E2E 申请更新主体地址与海军蓝版式",
-    })
-    s_sub, _ = api(pas, "POST", f"/legal-entity-change-requests/{cr_d['id']}/submit/", {})
-    check("R03.2 商务助理发起并提交公司配置变更申请", s_cr == 201 and s_sub == 200, (s_cr, s_sub))
+    # ---------- R03.2：真实 UI 闭环（助理另存提交团队模板 + 公司配置变更 → 负责人看差异/内嵌预览PDF/确认/批准 → 助理用新发布模板新建报价 + 历史PDF不变） ----------
+    s_v1_before, v1_before = api(pas, "GET", f"/quote-revisions/{v1['id']}/")
+    orig_v1_pdf_sha = v1_before.get("pdf_sha256")
+
+    # 1) Assistant UI：在报价详情页点击「另存为常用模板」并提交团队共享审核
+    pas.goto(f"{BASE}/quotes/{qids[0]}")
+    pas.wait_for_selector("button:has-text('另存为常用模板')", timeout=15000)
+    pas.click("button:has-text('另存为常用模板')")
+    pas.wait_for_selector(".modal", timeout=10000)
+    pas.locator(".modal .field:has-text('模板名称') input").fill("E2E团队标准润滑模板")
+    pas.locator(".modal label:has-text('提交团队共享') input[type='radio']").check()
+    chg_note_inp = pas.locator(".modal .field:has-text('修改说明') input")
+    if chg_note_inp.count() > 0:
+        chg_note_inp.fill("E2E 真实浏览器提交团队共享模板")
+    pas.click(".modal button:has-text('保存并提交团队审核')")
+    pas.wait_for_selector(".modal", state="detached", timeout=15000)
+    check("R03.2 UI：商务助理在报价页保存并提交团队共享模板", True)
+
+    # 2) Assistant UI：在设置页发起公司配置变更草稿、预览内嵌 PDF 并提交审核
+    pas.goto(BASE + "/settings")
+    pas.wait_for_selector("text=报价模板验收", timeout=15000)
+    pas.locator("button:has-text('编辑信息与条款')").first.click()
+    pas.wait_for_selector(".modal", timeout=10000)
+    pas.locator(".modal .field:has-text('修改说明') input").fill("E2E 真实浏览器更新地址与海军蓝版式")
+    pas.locator(".modal .field:has-text('PDF 主题色') select").select_option("navy")
+    pas.locator(".modal .field:has-text('PDF 表格密度') select").select_option("compact")
+    pas.locator(".modal .field:has-text('地址（中文') textarea").fill("E2E 审批通过新地址 99 号")
+    pas.click(".modal button:has-text('保存候选草稿')")
+    pas.wait_for_selector(".modal:has-text('草稿')", timeout=15000)
+    pas.click(".modal button:has-text('预览候选 PDF')")
+    pas.wait_for_selector(".modal iframe[title='候选 PDF 预览']", timeout=20000)
+    check("R03.2 UI：商务助理保存候选草稿并在页面内嵌预览候选 PDF", pas.locator(".modal iframe[title='候选 PDF 预览']").count() == 1)
+    pas.click(".modal button:has-text('提交负责人审核')")
+    pas.wait_for_selector(".modal:has-text('待审核')", timeout=15000)
+    pas.click(".modal button:has-text('关闭')")
+    pas.wait_for_selector(".modal", state="detached", timeout=10000)
+
+    # Assistant 在「我的提交」中看到正确状态
+    pas.goto(BASE + "/template-approvals")
+    pas.wait_for_selector("text=模板审批中心", timeout=15000)
+    pas.click("button:has-text('我的提交')")
+    pas.wait_for_selector("text=E2E团队标准润滑模板", timeout=15000)
+    mine_body = pas.inner_text("body")
+    check("R03.2 UI：商务助理在「我的提交」看到两条待审核申请", "E2E团队标准润滑模板" in mine_body and "待审核" in mine_body)
+
+    # 3) Leader (ADMIN+LEADER) UI：查看团队模板版本差异并批准发布
     p_dual.goto(BASE + "/template-approvals")
     p_dual.wait_for_selector("text=模板审批中心", timeout=15000)
-    p_dual.wait_for_selector("text=E2E团队标准润滑模板", timeout=15000)
-    s_ap_p, ap_p = api(p_dual, "POST", f"/quote-presets/{pr_d['id']}/versions/1/approve/", {"review_note": "E2E 负责人核对团队模板无误批准发布"})
-    check("R03.2 负责人审批发布团队模板", s_ap_p == 200 and ap_p.get("published_version") == 1 and ap_p.get("usable") is True, (s_ap_p, ap_p))
-    r_prev = p_dual.request.post(
-        f"{BASE}/api/legal-entity-change-requests/{cr_d['id']}/preview/",
-        headers={"Content-Type": "application/json", "X-CSRFToken": p_dual.evaluate("() => (document.cookie.match(/csrftoken=([^;]+)/)||[])[1]||''")},
-        data=json.dumps({}),
-    )
-    check("R03.2 负责人预览候选变更 PDF 成功", r_prev.status == 200 and r_prev.body().startswith(b"%PDF"), r_prev.status)
-    s_ap_c, ap_c = api(p_dual, "POST", f"/legal-entity-change-requests/{cr_d['id']}/approve/", {"review_note": "E2E 负责人预览候选PDF后批准生效并自动签收"})
-    check("R03.2 负责人批准公司配置变更并自动形成有效签收", s_ap_c == 200 and ap_c.get("status") == "APPROVED" and ap_c.get("approved_quote_signoff") is not None, (s_ap_c, ap_c))
+    p_dual.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", timeout=15000)
+    p_dual.locator("tr:has-text('E2E团队标准润滑模板')").first.click()
+    p_dual.wait_for_selector("text=首次发布", timeout=15000)
+    preset_panel_txt = p_dual.inner_text("body")
+    check("R03.2 UI：负责人看到团队模板候选内容与版本对比", "商务条款" in preset_panel_txt and "产品明细" in preset_panel_txt)
+    p_dual.locator("textarea[placeholder*='审核意见']").fill("E2E 负责人核对团队模板版本差异无误批准发布")
+    p_dual.click("button:has-text('批准并发布为正式版本')")
+    p_dual.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", state="detached", timeout=15000)
+    check("R03.2 UI：负责人点击批准发布团队模板成功", True)
+
+    # 4) Leader UI：查看公司配置变更差异 → 加载内嵌候选 PDF → 确认已核对 → 批准生效并自动签收
+    p_dual.wait_for_selector("tr:has-text('公司配置变更')", timeout=15000)
+    p_dual.locator("tr:has-text('公司配置变更')").first.click()
+    p_dual.wait_for_selector("text=变更字段前后差异", timeout=15000)
+    diff_body = p_dual.inner_text("body")
+    check("R03.2 UI：负责人看到公司变更前后差异", "E2E 审批通过新地址 99 号" in diff_body)
+    approve_btn = p_dual.locator("button:has-text('批准生效并自动签收')")
+    check("R03.2 UI：未预览确认前批准按钮处于禁用状态", approve_btn.is_disabled())
+    p_dual.click("button:has-text('加载内嵌候选 PDF 预览')")
+    p_dual.wait_for_selector("iframe[title='候选 PDF 预览']", timeout=20000)
+    check("R03.2 UI：仅加载预览未确认核对前批准按钮仍禁用", approve_btn.is_disabled())
+    p_dual.click("button:has-text('确认已核对当前候选 PDF')")
+    p_dual.wait_for_selector("text=本人已确认核对当前候选 PDF", timeout=15000)
+    p_dual.locator("textarea[placeholder*='核对结果']").fill("E2E 负责人页面内嵌预览并确认候选PDF后批准生效")
+    check("R03.2 UI：确认核对并填写意见后批准按钮启用", not approve_btn.is_disabled())
+    approve_btn.click()
+    p_dual.wait_for_selector("tr:has-text('公司配置变更')", state="detached", timeout=15000)
     p_dual.screenshot(path=f"{OUT}/17_r032_template_approvals.png", full_page=True)
-    s_use, used_q = api(pas, "POST", f"/quote-presets/{pr_d['id']}/apply/", {"legal_entity": ents[0]["id"], "recipient": acc["北方重工设备有限公司"]})
-    check("R03.2 审批发布后商务助理立即使用新团队模板创建报价", s_use == 201 and used_q.get("code"), (s_use, used_q))
+
+    # 验证设置页已生效并自动签收
+    p_dual.goto(BASE + "/settings")
+    p_dual.wait_for_selector("text=报价模板验收", timeout=15000)
+    s_ents_after, ents_after = api(p_dual, "GET", "/legal-entities/")
+    ent0_after = next((e for e in ents_after if e["id"] == ents[0]["id"]), {})
+    check("R03.2 UI：批准后正式主体地址更新且自动形成有效签收", ent0_after.get("address") == "E2E 审批通过新地址 99 号" and ent0_after.get("template_ready") is True, ent0_after)
+
+    # 5) Assistant UI：返回报价中心使用新发布团队模板新建报价，并验证历史冻结 PDF 未被污染
+    pas.goto(BASE + "/quotes")
+    pas.wait_for_selector("button:has-text('常用模板')", timeout=15000)
+    pas.click("button:has-text('常用模板')")
+    pas.wait_for_selector("tr:has-text('E2E团队标准润滑模板')", timeout=15000)
+    pas.locator("tr:has-text('E2E团队标准润滑模板') button:has-text('用此模板新建')").click()
+    pas.wait_for_selector(".modal", timeout=10000)
+    rec_inp = pas.locator(".modal .field:has-text('接收客户') .searchselect input")
+    rec_inp.click()
+    rec_inp.fill("北方重工")
+    pas.wait_for_selector(".modal .searchselect .ss-row:has-text('北方重工设备有限公司')", timeout=10000)
+    pas.locator(".modal .searchselect .ss-row:has-text('北方重工设备有限公司')").first.click()
+    pas.click(".modal button:has-text('创建并编辑明细 →')")
+    pas.wait_for_url(re.compile(r"/quotes/\d+$"), timeout=15000)
+    pas.wait_for_selector("text=另存为常用模板", timeout=15000)
+    check("R03.2 UI：商务助理使用新发布团队模板创建报价并进入编辑页", "/quotes/" in pas.url and str(qids[0]) != pas.url.rsplit("/", 1)[-1], pas.url)
+
+    s_v1_after, v1_after = api(pas, "GET", f"/quote-revisions/{v1['id']}/")
+    check("R03.2 历史冻结报价 PDF SHA256 在新配置生效后保持绝对不变", s_v1_after == 200 and v1_after.get("pdf_sha256") == orig_v1_pdf_sha, (orig_v1_pdf_sha, v1_after.get("pdf_sha256")))
     c_dual.close()
 
     # ---------- 匿名 ----------

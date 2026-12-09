@@ -19,7 +19,7 @@ R031_TARGETS = [
 
 R032_TARGETS = [
     ("organizations", "0007_r032_template_workflow"),
-    ("quotations", "0009_r032_template_workflow"),
+    ("quotations", "0010_r032_qa_archived_legacy_versions"),
 ]
 
 
@@ -74,6 +74,11 @@ def test_r031_to_r032_migration_preserves_legacy_presets_and_quotes():
         assert np.published_version_id == pv2.pk
         assert np.usage_count == 5
         assert NewUse.objects.filter(pk=use.pk).exists()
+
+        nv1 = NewVer.objects.get(pk=pv1.pk)
+        assert nv1.status == NewVer.ARCHIVED
+        assert nv1.reviewed_by_id is None and nv1.reviewed_at is None
+        assert NewVer.ARCHIVED not in NewVer.PUBLISHED_STATUSES
 
         nv2 = NewVer.objects.get(pk=pv2.pk)
         assert nv2.status == NewVer.LEGACY_PUBLISHED

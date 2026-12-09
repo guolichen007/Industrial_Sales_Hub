@@ -37,7 +37,7 @@ LATEST_TARGETS = [
     ("files", "0003_r03_attachment_quote_revision_purpose"),
     ("organizations", "0007_r032_template_workflow"),
     ("performances", "0006_r03_performance_legal_entity"),
-    ("quotations", "0009_r032_template_workflow"),
+    ("quotations", "0010_r032_qa_archived_legacy_versions"),
 ]
 
 
