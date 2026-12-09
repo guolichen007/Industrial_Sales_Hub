@@ -129,11 +129,20 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
   const [basis, setBasis] = useState(e.price_basis || "NET");
   const [taxCols, setTaxCols] = useState(!!e.show_tax_columns);
   const [tpl, setTpl] = useState(e.template_key || "A");
-  const [layout, setLayout] = useState<{ theme: string; density: string; title_align: string; show_logo: boolean }>({
+  const [layout, setLayout] = useState<{
+    theme: string; density: string; title_align: string; show_logo: boolean;
+    font_profile: string; heading_scale: string; logo_position: string; logo_size: string; amount_format: string; product_column_label: string;
+  }>({
     theme: e.layout_config?.theme || "blue",
     density: e.layout_config?.density || "normal",
     title_align: e.layout_config?.title_align || "center",
     show_logo: e.layout_config?.show_logo !== false,
+    font_profile: e.layout_config?.font_profile || "default",
+    heading_scale: e.layout_config?.heading_scale || "normal",
+    logo_position: e.layout_config?.logo_position || (e.template_key === "A" ? "right" : "left"),
+    logo_size: e.layout_config?.logo_size || "md",
+    amount_format: e.layout_config?.amount_format || "decimal2",
+    product_column_label: e.layout_config?.product_column_label || "规格型号",
   });
   const [changeNote, setChangeNote] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
@@ -145,12 +154,19 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
     setFvals(Object.fromEntries(keys.map((k) => [k, pl[k] ?? e[k] ?? ""])));
     setBasis(pl.price_basis || e.price_basis || "NET");
     setTaxCols(pl.show_tax_columns !== undefined ? !!pl.show_tax_columns : !!e.show_tax_columns);
-    setTpl(pl.template_key || e.template_key || "A");
+    const targetTpl = pl.template_key || e.template_key || "A";
+    setTpl(targetTpl);
     setLayout({
       theme: pl.layout_config?.theme || "blue",
       density: pl.layout_config?.density || "normal",
       title_align: pl.layout_config?.title_align || "center",
       show_logo: pl.layout_config?.show_logo !== false,
+      font_profile: pl.layout_config?.font_profile || "default",
+      heading_scale: pl.layout_config?.heading_scale || "normal",
+      logo_position: pl.layout_config?.logo_position || (targetTpl === "A" ? "right" : "left"),
+      logo_size: pl.layout_config?.logo_size || "md",
+      amount_format: pl.layout_config?.amount_format || "decimal2",
+      product_column_label: pl.layout_config?.product_column_label || "规格型号",
     });
     setChangeNote(cr.change_note || "");
   };
@@ -312,6 +328,49 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
         <Field label="Logo 显示">
           <label className="chk"><input type="checkbox" disabled={!editable} checked={layout.show_logo} onChange={(x) => setLayout({ ...layout, show_logo: x.target.checked })} />在报价单抬头显示公司 Logo</label>
         </Field>
+        <Field label="预设字体方案">
+          <select className="select" disabled={!editable} value={layout.font_profile} onChange={(x) => setLayout({ ...layout, font_profile: x.target.value })}>
+            <option value="default">标准（default）</option>
+            <option value="classic">经典舒展（classic）</option>
+            <option value="modern">现代紧凑（modern）</option>
+          </select>
+        </Field>
+        <Field label="标题字号级别">
+          <select className="select" disabled={!editable} value={layout.heading_scale} onChange={(x) => setLayout({ ...layout, heading_scale: x.target.value })}>
+            <option value="compact">偏小（compact）</option>
+            <option value="normal">标准（normal）</option>
+            <option value="large">大号（large）</option>
+          </select>
+        </Field>
+        <Field label="Logo 位置">
+          <select className="select" disabled={!editable} value={layout.logo_position} onChange={(x) => setLayout({ ...layout, logo_position: x.target.value })}>
+            <option value="left">居左（left）</option>
+            <option value="right">居右（right）</option>
+          </select>
+        </Field>
+        <Field label="Logo 尺寸">
+          <select className="select" disabled={!editable} value={layout.logo_size} onChange={(x) => setLayout({ ...layout, logo_size: x.target.value })}>
+            <option value="sm">小（sm）</option>
+            <option value="md">中（md）</option>
+            <option value="lg">大（lg）</option>
+          </select>
+        </Field>
+        <Field label="金额显示格式">
+          <select className="select" disabled={!editable} value={layout.amount_format} onChange={(x) => setLayout({ ...layout, amount_format: x.target.value })}>
+            <option value="decimal2">两位小数千分位（推荐，如 12,345.00）</option>
+            <option value="compact">整数省略小数（如 12345）</option>
+          </select>
+        </Field>
+        {tpl === "C" && (
+          <Field label="规格列标题（模板 C）">
+            <select className="select" disabled={!editable} value={layout.product_column_label} onChange={(x) => setLayout({ ...layout, product_column_label: x.target.value })}>
+              <option value="规格型号">规格型号</option>
+              <option value="润滑部位">润滑部位</option>
+              <option value="技术规格">技术规格</option>
+              <option value="配置说明">配置说明</option>
+            </select>
+          </Field>
+        )}
         {keys.map((k) => (
           <Field key={k} label={L[k]} full={multi.has(k) || k === "name" || k === "name_en"}>
             {multi.has(k) ? (

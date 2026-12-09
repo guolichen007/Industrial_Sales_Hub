@@ -5,6 +5,7 @@
 import hashlib
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -106,11 +107,25 @@ def _runs(text: str):
     return out
 
 
+_TECH_UNIT_CORE = r"-?\d+(?:\.\d+)?(?:\s*(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%))"
+_TECH_UNIT_SPACE_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s+(MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)")
+_TECH_UNIT_PREFIX_RE = re.compile(r"([\u4e00-\u9fff：:，,；;（(])(" + _TECH_UNIT_CORE + r")")
+
+
+def _protect_tech_units(text: str) -> str:
+    """防止 25MPa、380V、16L/min 等技术数值与单位在窄列中被 ReportLab 任意拆行。"""
+    if not text:
+        return text
+    text = _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
+    text = _TECH_UNIT_PREFIX_RE.sub(r"\1 \2", text)
+    return text
+
+
 def mx(text, bold=False) -> str:
     """转义 + 中英文字体混排标记，供 Paragraph 使用。"""
     from xml.sax.saxutils import escape
 
-    text = "" if text is None else str(text)
+    text = _protect_tech_units("" if text is None else str(text))
     parts = []
     for lat, seg in _runs(text):
         e = escape(seg).replace("\n", "<br/>")

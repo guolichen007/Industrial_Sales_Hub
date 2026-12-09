@@ -40,10 +40,11 @@ from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
 from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts
 
-TEMPLATE_VERSION = "2026.12-r6"  # R03-03：三家公司字体层级与视觉区分优化（旧 r5 快照/PDF 保持原存档字节；新版本需三公司重新签收）
+TEMPLATE_VERSION = "2026.12-r7"  # R03.2-UAT-FINAL：开放有限版式配置、修复技术单位防拆行与B/C金额/列头适配（旧 r6 签收不授权 r7）
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
+SAMPLE_MARK = "非正式验收样张 · 仅供核对"
 
 INK = colors.HexColor("#1b1f24")
 GREY = colors.HexColor("#5b6470")
@@ -175,16 +176,27 @@ class _Ctx:
         self.compact = lc.get("density") == "compact"
         self.title_align = TA_LEFT if lc.get("title_align") == "left" else TA_CENTER
         self.show_logo = lc.get("show_logo", True) is not False
-        lead_delta = -1.2 if self.compact else 0.0
-        s = lambda name, **kw: ParagraphStyle(name, **{"fontName": self.F, "fontSize": 8.6, "leading": 11.6 + lead_delta, "textColor": INK, **kw})
+        self.font_profile = lc.get("font_profile") if lc.get("font_profile") in ("default", "classic", "modern") else "default"
+        self.heading_scale = {"compact": 0.90, "normal": 1.0, "large": 1.12}.get(lc.get("heading_scale"), 1.0)
+        self.logo_position = lc.get("logo_position") if lc.get("logo_position") in ("left", "right") else None
+        self.logo_scale = {"sm": 0.78, "md": 1.0, "lg": 1.22}.get(lc.get("logo_size"), 1.0)
+        self.amount_format = lc.get("amount_format") if lc.get("amount_format") in ("decimal2", "compact") else None
+        self.product_column_label = lc.get("product_column_label") if isinstance(lc.get("product_column_label"), str) and lc.get("product_column_label") else None
+        lead_delta = (-1.2 if self.compact else 0.0) + (0.8 if self.font_profile == "classic" else (-0.2 if self.font_profile == "modern" else 0.0))
+        size_delta = 0.25 if self.font_profile == "modern" else (0.15 if self.font_profile == "classic" else 0.0)
+        s = lambda name, **kw: ParagraphStyle(name, **{"fontName": self.F, "fontSize": 8.6 + size_delta, "leading": 11.6 + lead_delta, "textColor": INK, **kw})
         self.base = s("base")
-        self.small = s("small", fontSize=7.8, leading=10.4 + lead_delta, textColor=GREY)
-        self.cell = s("cell", fontSize=8.4, leading=11 + lead_delta)
-        self.cell_c = s("cellc", fontSize=8.4, leading=11 + lead_delta, alignment=TA_CENTER)
-        self.cell_r = s("cellr", fontSize=8.4, leading=11 + lead_delta, alignment=TA_RIGHT)
-        self.head = s("head", fontSize=8.2, leading=10.4 + lead_delta, alignment=TA_CENTER, fontName=self.FB)
-        self.bold_r = s("boldr", fontSize=9, leading=12 + lead_delta, alignment=TA_RIGHT, fontName=self.FB)
-        self.bold = s("bold", fontSize=9, leading=12 + lead_delta, fontName=self.FB)
+        self.small = s("small", fontSize=7.8 + size_delta, leading=10.4 + lead_delta, textColor=GREY)
+        self.cell = s("cell", fontSize=8.4 + size_delta, leading=11 + lead_delta)
+        self.cell_c = s("cellc", fontSize=8.4 + size_delta, leading=11 + lead_delta, alignment=TA_CENTER)
+        self.cell_r = s("cellr", fontSize=8.4 + size_delta, leading=11 + lead_delta, alignment=TA_RIGHT)
+        self.head = s("head", fontSize=8.2 + size_delta, leading=10.4 + lead_delta, alignment=TA_CENTER, fontName=self.FB)
+        self.bold_r = s("boldr", fontSize=9 + size_delta, leading=12 + lead_delta, alignment=TA_RIGHT, fontName=self.FB)
+        self.bold = s("bold", fontSize=9 + size_delta, leading=12 + lead_delta, fontName=self.FB)
+
+    def fmt_amount(self, v, default_compact=False):
+        use_compact = (self.amount_format == "compact") if self.amount_format else default_compact
+        return plain(v) if use_compact else money_fmt(v)
 
     def p(self, text, style=None, bold=False):
         style = style or self.base
@@ -203,16 +215,18 @@ class _Ctx:
             raise ValueError("Logo 文件校验失败（哈希不一致）")
         ir = ImageReader(io.BytesIO(data))
         w, h = ir.getSize()
-        k = min(max_w / w, max_h / h)
+        mw, mh = max_w * self.logo_scale, max_h * self.logo_scale
+        k = min(mw / w, mh / h)
         return Image(io.BytesIO(data), width=w * k, height=h * k)
 
 
 def _title(ctx, zh, en=None, size=17):
     t = ("【试用】" if ctx.trial else "") + zh
-    st = ParagraphStyle("t", fontName=ctx.FB, fontSize=size, leading=size + 4, alignment=ctx.title_align, textColor=INK)
+    sz = round(size * ctx.heading_scale, 2)
+    st = ParagraphStyle("t", fontName=ctx.FB, fontSize=sz, leading=sz + 4, alignment=ctx.title_align, textColor=INK)
     out = [Paragraph(mx(t, bold=True), st)]
     if en:
-        out.append(Paragraph(mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=size - 4, leading=size, alignment=ctx.title_align, textColor=INK)))
+        out.append(Paragraph(mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=max(9.0, sz - 4), leading=sz, alignment=ctx.title_align, textColor=INK)))
     return out
 
 
@@ -260,10 +274,16 @@ def _sender(snap):
 def _build_a(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
-    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=15.5, leading=20, textColor=ctx.palette["a"])
+    name_sz = round(15.5 * ctx.heading_scale, 2)
+    logo_left = ctx.logo_position == "left"
+    name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=name_sz, leading=name_sz + 4.5, textColor=ctx.palette["a"], alignment=TA_RIGHT if logo_left else TA_LEFT)
     logo = ctx.logo(40 * mm, 16 * mm)
-    head = Table([[Paragraph(mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
-    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    if logo_left:
+        head = Table([[logo or "", Paragraph(mx(ent["name"], bold=True), name_st)]], colWidths=[45 * mm, W - 45 * mm])
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (0, 0), "LEFT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
+    else:
+        head = Table([[Paragraph(mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     story += [head, Spacer(1, 5 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", "QUOTATION", size=18) + [Spacer(1, 3 * mm)]
     ref = snap.get("reference") or {}
     rc = _contact(snap)
@@ -288,8 +308,8 @@ def _build_a(ctx, W):
     hdr = ["项号\nItem", "产品名称\nProduct", "规格型号\nSpecification  Model", "描述说明\nDescription", "数量\nQty.", "单位\nUnit",
            "含税单价\nTax-incl. Price" if gross_final else "单价\nUnit Price", "含税总价\nTax-incl. Total" if gross_final else "总价\nTotal Price"]
     cols = [11 * mm, 30 * mm, 33 * mm, None, 16 * mm, 12 * mm, 22 * mm, 26 * mm]
-    _unit_strs = [money_fmt(ln["unit_price"]) for ln in snap["lines"]]
-    _amt_strs = [money_fmt(ln["amount"]) for ln in snap["lines"]]
+    _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=False) for ln in snap["lines"]]
+    _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=False) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 3, 4, {6: _unit_strs, 7: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
     rows = [[ctx.p(h, ctx.head) for h in hdr]]
     for i, ln in enumerate(snap["lines"], 1):
@@ -298,8 +318,8 @@ def _build_a(ctx, W):
         desc = "；".join(x for x in [desc, params, ln.get("note") or ""] if x)
         rows.append([ctx.p(i, ctx.cell_c), ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell_c), ctx.p(desc or "—", ctx.cell_c),
                      ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
-                     _fit_para(ctx, money_fmt(ln["unit_price"]), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
-                     _fit_para(ctx, money_fmt(ln["amount"]), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=False), _aw[6] - 4, ctx.cell_r),   # 单价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=False), _aw[7] - 4, ctx.cell_r)])        # 总价列（可加宽）
     lt = Table(rows, colWidths=cols, repeatRows=1)
     pad_a = 1.6 if ctx.compact else 2.8
     st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_a), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_a),
@@ -328,13 +348,21 @@ def _build_b(ctx, W):
     snap, ent = ctx.snap, ctx.ent
     story = []
     logo = ctx.logo(42 * mm, 17 * mm)
-    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=14.5, leading=18.5, textColor=ctx.palette["b"], alignment=TA_RIGHT)
-    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=9.0, leading=11.5, textColor=ctx.palette["b"], alignment=TA_RIGHT)
-    right = [Paragraph(mx(ent["name"], bold=True), nm)]
+    logo_right = ctx.logo_position == "right"
+    nm_sz = round(14.5 * ctx.heading_scale, 2)
+    en_sz = round(9.0 * ctx.heading_scale, 2)
+    nm_align = TA_LEFT if logo_right else TA_RIGHT
+    nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=nm_sz, leading=nm_sz + 4.0, textColor=ctx.palette["b"], alignment=nm_align)
+    en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=en_sz, leading=en_sz + 2.5, textColor=ctx.palette["b"], alignment=nm_align)
+    text_block = [Paragraph(mx(ent["name"], bold=True), nm)]
     if ent.get("name_en"):
-        right.append(Paragraph(mx(ent["name_en"], bold=True), en))
-    head = Table([[logo or "", right]], colWidths=[W * 0.42, W * 0.58])
-    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, LINE), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        text_block.append(Paragraph(mx(ent["name_en"], bold=True), en))
+    if logo_right:
+        head = Table([[text_block, logo or ""]], colWidths=[W * 0.58, W * 0.42])
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, LINE), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+    else:
+        head = Table([[logo or "", text_block]], colWidths=[W * 0.42, W * 0.58])
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, LINE), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
     story.append(head)
     if ctx.trial:
         story += [Spacer(1, 1 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", size=12)
@@ -356,15 +384,15 @@ def _build_b(ctx, W):
     gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     hdr = ["序号", "名称", "规格、型号", "数量", "单位", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
     cols = [12 * mm, 30 * mm, None, 15 * mm, 13 * mm, 24 * mm, 27 * mm, 22 * mm]
-    _unit_strs = [plain(ln["unit_price"]) for ln in snap["lines"]]
-    _amt_strs = [plain(ln["amount"]) for ln in snap["lines"]]
+    _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
+    _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 2, 4, {5: _unit_strs, 6: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
     rows = [[ctx.p(h, ParagraphStyle("hb", parent=ctx.head, fontSize=8.4)) for h in hdr]]
     sub_rows = []
     for i, ln in enumerate(snap["lines"], 1):
         rows.append([ctx.p(i, ctx.cell_c), ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell), ctx.p(ln["qty_total"], ctx.cell_c), ctx.p(ln["unit"], ctx.cell_c),
-                     _fit_para(ctx, plain(ln["unit_price"]), _aw[5] - 4, ctx.cell_r),   # 单价列（可加宽）
-                     _fit_para(ctx, plain(ln["amount"]), _aw[6] - 4, ctx.cell_r),        # 总价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 4, ctx.cell_r),   # 单价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 4, ctx.cell_r),        # 总价列（可加宽）
                      ctx.p(ln.get("note") or "", ctx.cell_c)])
         subs = [(f"{p['label']}:", f"{p['value']}{p.get('unit') or ''}") for p in ln.get("params_shown", [])]
         if ln.get("description"):
@@ -399,16 +427,16 @@ def _build_c(ctx, W):
     story = []
     logo = ctx.logo(36 * mm, 20 * mm)
     if logo:
-        logo.hAlign = "LEFT"
+        logo.hAlign = "RIGHT" if ctx.logo_position == "right" else "LEFT"
         story.append(logo)
     sm = ParagraphStyle("cs", parent=ctx.small, textColor=INK, fontSize=8.0, leading=10.6)
-    left = [Paragraph(mx(ent.get("name_en") or "", bold=True), ParagraphStyle("cen", parent=sm, fontName=ctx.FB, fontSize=8.8))]
+    left = [Paragraph(mx(ent.get("name_en") or "", bold=True), ParagraphStyle("cen", parent=sm, fontName=ctx.FB, fontSize=round(8.8 * ctx.heading_scale, 2)))]
     left += [Paragraph(mx(x), sm) for x in (ent.get("address_en") or "").splitlines() if x.strip()]
     if ent.get("website"):
         left.append(Paragraph(mx("Website: " + ent["website"]), sm))
     if ent.get("email"):
         left.append(Paragraph(mx("E-mail: " + ent["email"]), sm))
-    right = [Paragraph(mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=9.2))]
+    right = [Paragraph(mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=round(9.2 * ctx.heading_scale, 2)))]
     right += [Paragraph(mx(x), sm) for x in (ent.get("address") or "").splitlines() if x.strip()]
     if ent.get("phone"):
         right.append(Paragraph(mx("Tel.: " + ent["phone"]), sm))
@@ -432,10 +460,11 @@ def _build_c(ctx, W):
                             ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
     story += [it, Spacer(1, 3 * mm)] + _reference_line(ctx, include_copper=True)
     gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
-    hdr = ["序号", "名称", "润滑部位" if snap.get("part_label") is None else snap["part_label"], "单位", "数量", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
+    col3_label = ctx.product_column_label or (snap["part_label"] if snap.get("part_label") is not None else "润滑部位")
+    hdr = ["序号", "名称", col3_label, "单位", "数量", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
     cols = [11 * mm, 32 * mm, None, 12 * mm, 18 * mm, 21 * mm, 23 * mm, 24 * mm]
-    _unit_strs = [plain(ln["unit_price"]) for ln in snap["lines"]]
-    _amt_strs = [plain(ln["amount"]) for ln in snap["lines"]]
+    _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
+    _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
     cols, _aw = _layout_amount_cols(W, cols, 2, 12, {5: _unit_strs, 6: _amt_strs}, ctx.cell_c.fontSize)  # 单价/总价列默认 6+6 内边距
     rows = [[ctx.p(h, ctx.cell_c) for h in hdr]]
     spans, prev, start = [], None, None
@@ -446,8 +475,8 @@ def _build_c(ctx, W):
         same = allow_merge and prev is not None and ln["name"] == prev
         rows.append([ctx.p(i, ctx.cell_c), "" if same else ctx.p(ln["name"], ctx.cell_c), ctx.p(ln["model"], ctx.cell_c), ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
                      ctx.p(ln["qty_total"], ctx.cell_c),
-                     _fit_para(ctx, plain(ln["unit_price"]), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
-                     _fit_para(ctx, plain(ln["amount"]), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
+                     _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
                      ctx.p(_c_remark(ln), ctx.cell_c)])
         if same:
             spans.append((start, r))
@@ -482,7 +511,7 @@ def _c_remark(ln):
 def _totals_block(ctx, W, label_total, show_upper, upper_left=False, compact_numbers=False):
     snap = ctx.snap
     t = snap["totals"]
-    fmt = plain if compact_numbers else money_fmt
+    fmt = lambda v: ctx.fmt_amount(v, default_compact=compact_numbers)
     hq = int(snap.get("host_qty") or 1)
     # 先把右列金额字符串集中，用于“动态列宽 + 有限字号缩放”的单行适配（F-1）
     spec = []
@@ -547,6 +576,9 @@ def _mark_canvas(base_cls, font, kind):
     elif kind == "CHANGE_PREVIEW":
         mark = CHANGE_PREVIEW_MARK
         top = "【模板变更审批预览】候选配置样张预览，未生效，不得作为正式报价发送。"
+    elif kind == "SAMPLE":
+        mark = SAMPLE_MARK
+        top = "【非正式验收样张】仅供企业模板核对与验收，不得作为正式报价发送。"
     else:
         mark = DRAFT_MARK
         top = "【草稿预览】尚未生成冻结版本，内容可能变化，不得发送给客户。"

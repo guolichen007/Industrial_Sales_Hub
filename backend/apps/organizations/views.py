@@ -487,6 +487,9 @@ def _serialize_change_request(cr: LegalEntityChangeRequest, user) -> dict:
     diffs = org_services.compute_entity_diff(cr.legal_entity, cr.payload or {})
     preview_generated = bool(cr.preview_pdf_sha256 and cr.preview_payload_sha256 == cr.payload_sha256)
     preview_valid = bool(preview_generated and cr.previewed_by_id == user.id and cr.previewed_at is not None)
+    affects_contract = any(d["affects_contract"] for d in diffs)
+    contract_preview_generated = bool(cr.contract_preview_pdf_sha256 and cr.contract_preview_payload_sha256 == cr.payload_sha256)
+    contract_preview_valid = bool(contract_preview_generated and cr.contract_previewed_by_id == user.id and cr.contract_previewed_at is not None)
     return {
         "id": cr.id,
         "legal_entity": cr.legal_entity_id,
@@ -516,6 +519,14 @@ def _serialize_change_request(cr: LegalEntityChangeRequest, user) -> dict:
         "previewed_at": cr.previewed_at,
         "preview_generated_for_current": preview_generated,
         "preview_valid_for_me": preview_valid,
+        "affects_contract": affects_contract,
+        "contract_preview_payload_sha256": cr.contract_preview_payload_sha256,
+        "contract_preview_pdf_sha256": cr.contract_preview_pdf_sha256,
+        "contract_previewed_by": cr.contract_previewed_by_id,
+        "contract_previewed_by_name": cr.contract_previewed_by.name if cr.contract_previewed_by else "",
+        "contract_previewed_at": cr.contract_previewed_at,
+        "contract_preview_generated_for_current": contract_preview_generated,
+        "contract_preview_valid_for_me": contract_preview_valid,
         "approved_quote_signoff": cr.approved_quote_signoff_id,
         "approved_contract_signoff": cr.approved_contract_signoff_id,
         "created_at": cr.created_at,
@@ -531,7 +542,8 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
 
     def get_queryset(self):
         qs = LegalEntityChangeRequest.objects.select_related(
-            "legal_entity", "created_by", "submitted_by", "reviewed_by", "previewed_by", "preview_source_revision__quote"
+            "legal_entity", "created_by", "submitted_by", "reviewed_by",
+            "previewed_by", "contract_previewed_by", "preview_source_revision__quote"
         )
         u = self.request.user
         if not can(u, "template.publish"):
@@ -600,6 +612,29 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
         pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64)
         cr = org_services.confirm_change_request_preview(cr.id, request.user, preview_pdf_sha256=pdf_sha)
         audit(request, "confirm_preview_change_request", "legal_entity_change_request", cr.id, f"确认已核对 {cr.legal_entity.short_name} 配置变更 V{cr.version} 候选 PDF", {"pdf_sha256": cr.preview_pdf_sha256})
+        return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
+
+    @action(detail=True, methods=["post"], url_path="contract-preview")
+    def contract_preview(self, request, pk=None):
+        """R03.2-UAT-FINAL：涉及合同主体字段变更时，渲染候选合同预览 PDF（带水印）。"""
+        from django.http import HttpResponse
+
+        cr = self.get_object()
+        pdf_bytes, cr = org_services.preview_change_request_contract_pdf(cr.id, request.user)
+        audit(request, "preview_contract_change_request", "legal_entity_change_request", cr.id, f"预览 {cr.legal_entity.short_name} 配置变更 V{cr.version} 候选合同 PDF", {"pdf_sha256": cr.contract_preview_pdf_sha256})
+        resp = HttpResponse(pdf_bytes, content_type="application/pdf")
+        resp["Content-Disposition"] = f'inline; filename="change-request-{cr.legal_entity.code}-V{cr.version}-contract-preview.pdf"'
+        resp["X-Preview-Payload-Sha256"] = cr.contract_preview_payload_sha256
+        resp["X-Preview-Pdf-Sha256"] = cr.contract_preview_pdf_sha256
+        return resp
+
+    @action(detail=True, methods=["post"], url_path="contract-preview-confirm")
+    def contract_preview_confirm(self, request, pk=None):
+        """R03.2-UAT-FINAL：负责人核对候选合同预览 PDF 后显式确认。"""
+        cr = self.get_object()
+        pdf_sha = str_param(request.data.get("preview_pdf_sha256"), "preview_pdf_sha256", 64)
+        cr = org_services.confirm_change_request_contract_preview(cr.id, request.user, preview_pdf_sha256=pdf_sha)
+        audit(request, "confirm_contract_preview_change_request", "legal_entity_change_request", cr.id, f"确认已核对 {cr.legal_entity.short_name} 配置变更 V{cr.version} 候选合同 PDF", {"pdf_sha256": cr.contract_preview_pdf_sha256})
         return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
 
     @action(detail=True, methods=["post"])

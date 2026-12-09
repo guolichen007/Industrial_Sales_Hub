@@ -173,9 +173,24 @@ def test_r032_direct_patch_and_logo_blocked_and_full_change_request_flow(client_
     r_unconf = l.post(f"/api/legal-entity-change-requests/{cr_id}/approve/", {"review_note": "生成预览但未确认核对"}, format="json")
     assert r_unconf.status_code == 409 and r_unconf.json()["code"] == "preview_required"
 
-    # 负责人显式确认已核对当前候选 PDF
+    # 负责人显式确认已核对当前候选报价 PDF
     r_conf = l.post(f"/api/legal-entity-change-requests/{cr_id}/preview-confirm/", {"preview_pdf_sha256": prev_sha}, format="json")
     assert r_conf.status_code == 200 and r_conf.json()["preview_valid_for_me"] is True
+    assert r_conf.json()["affects_contract"] is True
+
+    # 涉及合同主体字段（address/bank_account）时，仅核对报价预览不得自动批准合同模板（409 contract_preview_required）
+    r_no_ctr = l.post(f"/api/legal-entity-change-requests/{cr_id}/approve/", {"review_note": "未核对合同预览尝试批准"}, format="json")
+    assert r_no_ctr.status_code == 409 and r_no_ctr.json()["code"] == "contract_preview_required"
+
+    # 负责人加载并确认候选合同 PDF 预览
+    r_cprev = l.post(f"/api/legal-entity-change-requests/{cr_id}/contract-preview/", {}, format="json")
+    assert r_cprev.status_code == 200 and r_cprev.content.startswith(b"%PDF")
+    cprev_sha = r_cprev["X-Preview-Pdf-Sha256"]
+    assert len(cprev_sha) == 64
+    assert l.post(f"/api/legal-entity-change-requests/{cr_id}/contract-preview-confirm/", {}, format="json").status_code == 400
+    assert l.post(f"/api/legal-entity-change-requests/{cr_id}/contract-preview-confirm/", {"preview_pdf_sha256": "0" * 64}, format="json").status_code == 409
+    r_cconf = l.post(f"/api/legal-entity-change-requests/{cr_id}/contract-preview-confirm/", {"preview_pdf_sha256": cprev_sha}, format="json")
+    assert r_cconf.status_code == 200 and r_cconf.json()["contract_preview_valid_for_me"] is True
 
     # 6) 负责人批准生效：原子更新主体 + 自动生成有效报价签收 + 涉及合同字段(bank_account/address)自动生成有效合同签收
     r_app = l.post(f"/api/legal-entity-change-requests/{cr_id}/approve/", {"review_note": "已核对候选PDF抬头、版式、账号与Logo，同意生效"}, format="json")
@@ -245,7 +260,7 @@ def test_r032_qa_candidate_pdf_text_matches_candidate_payload_not_stale_quote(cl
     ent.refresh_from_db()
     # 刷新签收以允许生成一份历史冻结报价
     TemplateSignoff.objects.create(
-        entity=ent, template_key=ent.template_key, template_version="2026.12-r6",
+        entity=ent, template_key=ent.template_key, template_version="2026.12-r7",
         config_sha256=ent.signoff_config_sha256(), signed_by=users["leader"], note="历史基线签收",
     )
     _, rid = make_quote(entity=ent, recipient=base["accs"][0], lines=((0, "2", "0"),), render=True)

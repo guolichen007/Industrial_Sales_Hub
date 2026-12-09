@@ -598,6 +598,12 @@ with sync_playwright() as pw:
     check("R03.2 UI：仅加载预览未确认核对前批准按钮仍禁用", approve_btn.is_disabled())
     p_dual.click("button:has-text('确认已核对当前候选 PDF')")
     p_dual.wait_for_selector("text=本人已确认核对当前候选 PDF", timeout=15000)
+    # 涉及合同主体字段（address）时，还需加载并确认候选合同 PDF 预览
+    check("R03.2 UI：涉及合同字段但未核对合同预览前批准按钮仍禁用", approve_btn.is_disabled())
+    p_dual.click("button:has-text('加载内嵌候选合同 PDF 预览')")
+    p_dual.wait_for_selector("iframe[title='候选合同 PDF 预览']", timeout=20000)
+    p_dual.click("button:has-text('确认已核对当前候选合同 PDF')")
+    p_dual.wait_for_selector("text=本人已确认核对当前候选合同 PDF", timeout=15000)
     p_dual.locator("textarea[placeholder*='核对结果']").fill("E2E 负责人页面内嵌预览并确认候选PDF后批准生效")
     check("R03.2 UI：确认核对并填写意见后批准按钮启用", not approve_btn.is_disabled())
     approve_btn.click()

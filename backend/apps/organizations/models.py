@@ -56,6 +56,12 @@ def normalize_name(name: str) -> str:
 LAYOUT_THEMES = ("blue", "navy", "teal", "slate")
 LAYOUT_DENSITIES = ("normal", "compact")
 LAYOUT_TITLE_ALIGNS = ("left", "center")
+LAYOUT_FONT_PROFILES = ("default", "classic", "modern")
+LAYOUT_HEADING_SCALES = ("compact", "normal", "large")
+LAYOUT_LOGO_POSITIONS = ("left", "right")
+LAYOUT_LOGO_SIZES = ("sm", "md", "lg")
+LAYOUT_AMOUNT_FORMATS = ("decimal2", "compact")
+LAYOUT_PRODUCT_COL_LABELS = ("规格型号", "润滑部位", "技术规格", "配置说明")
 DEFAULT_LAYOUT_CONFIG = {
     "theme": "blue",
     "density": "normal",
@@ -72,23 +78,30 @@ def validate_layout_config(raw) -> dict:
         return {}
     if not isinstance(raw, dict):
         raise BusinessError("版式配置必须为 JSON 对象。", code="bad_layout_config", http_status=400)
-    allowed = {"theme", "density", "title_align", "show_logo"}
+    allowed = {
+        "theme", "density", "title_align", "show_logo",
+        "font_profile", "heading_scale", "logo_position", "logo_size", "amount_format", "product_column_label",
+    }
     unknown = sorted(set(raw.keys()) - allowed)
     if unknown:
         raise BusinessError(f"版式配置包含不支持的字段：{', '.join(unknown)}", code="bad_layout_config", http_status=400)
     out = {}
-    if "theme" in raw:
-        if not isinstance(raw["theme"], str) or raw["theme"] not in LAYOUT_THEMES:
-            raise BusinessError(f"theme 仅支持：{', '.join(LAYOUT_THEMES)}", code="bad_layout_config", http_status=400)
-        out["theme"] = raw["theme"]
-    if "density" in raw:
-        if not isinstance(raw["density"], str) or raw["density"] not in LAYOUT_DENSITIES:
-            raise BusinessError(f"density 仅支持：{', '.join(LAYOUT_DENSITIES)}", code="bad_layout_config", http_status=400)
-        out["density"] = raw["density"]
-    if "title_align" in raw:
-        if not isinstance(raw["title_align"], str) or raw["title_align"] not in LAYOUT_TITLE_ALIGNS:
-            raise BusinessError(f"title_align 仅支持：{', '.join(LAYOUT_TITLE_ALIGNS)}", code="bad_layout_config", http_status=400)
-        out["title_align"] = raw["title_align"]
+    enum_specs = (
+        ("theme", LAYOUT_THEMES),
+        ("density", LAYOUT_DENSITIES),
+        ("title_align", LAYOUT_TITLE_ALIGNS),
+        ("font_profile", LAYOUT_FONT_PROFILES),
+        ("heading_scale", LAYOUT_HEADING_SCALES),
+        ("logo_position", LAYOUT_LOGO_POSITIONS),
+        ("logo_size", LAYOUT_LOGO_SIZES),
+        ("amount_format", LAYOUT_AMOUNT_FORMATS),
+        ("product_column_label", LAYOUT_PRODUCT_COL_LABELS),
+    )
+    for k, vals in enum_specs:
+        if k in raw:
+            if not isinstance(raw[k], str) or raw[k] not in vals:
+                raise BusinessError(f"{k} 仅支持：{', '.join(vals)}", code="bad_layout_config", http_status=400)
+            out[k] = raw[k]
     if "show_logo" in raw:
         if not isinstance(raw["show_logo"], bool):
             raise BusinessError("show_logo 必须为布尔值（true/false）。", code="bad_layout_config", http_status=400)
@@ -387,6 +400,11 @@ class LegalEntityChangeRequest(models.Model):
     preview_source_revision = models.ForeignKey("quotations.QuoteRevision", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     previewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     previewed_at = models.DateTimeField(null=True, blank=True)
+
+    contract_preview_payload_sha256 = models.CharField("已预览合同候选哈希", max_length=64, blank=True)
+    contract_preview_pdf_sha256 = models.CharField("合同预览PDF哈希", max_length=64, blank=True)
+    contract_previewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    contract_previewed_at = models.DateTimeField(null=True, blank=True)
 
     approved_quote_signoff = models.ForeignKey(TemplateSignoff, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     approved_contract_signoff = models.ForeignKey(TemplateSignoff, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")

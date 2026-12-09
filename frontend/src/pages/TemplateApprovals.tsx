@@ -8,15 +8,16 @@ function getCsrfToken(): string {
   return m ? decodeURIComponent(m[1]) : "";
 }
 
-async function fetchPreviewPdf(crId: number, sourceRevisionId?: number): Promise<{ url: string; pdfSha: string }> {
-  const resp = await fetch(`/api/legal-entity-change-requests/${crId}/preview/`, {
+async function fetchPreviewPdf(crId: number, kind: "quote" | "contract" = "quote", sourceRevisionId?: number): Promise<{ url: string; pdfSha: string }> {
+  const endpoint = kind === "contract" ? "contract-preview" : "preview";
+  const resp = await fetch(`/api/legal-entity-change-requests/${crId}/${endpoint}/`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-CSRFToken": getCsrfToken() },
-    body: JSON.stringify(sourceRevisionId ? { source_revision_id: sourceRevisionId } : {}),
+    body: JSON.stringify(kind === "quote" && sourceRevisionId ? { source_revision_id: sourceRevisionId } : {}),
   });
   if (!resp.ok) {
-    let msg = "预览生成失败";
+    let msg = kind === "contract" ? "合同预览生成失败" : "预览生成失败";
     try {
       const d = await resp.json();
       msg = d.message || msg;
@@ -166,6 +167,7 @@ export default function TemplateApprovals() {
   const [crDetail, setCrDetail] = useState<any>(null);
   const [presetDetail, setPresetDetail] = useState<any>(null);
   const [previewState, setPreviewState] = useState<{ crId: number; url: string; pdfSha: string } | null>(null);
+  const [contractPreviewState, setContractPreviewState] = useState<{ crId: number; url: string; pdfSha: string } | null>(null);
   const [reviewNote, setReviewNote] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -179,9 +181,14 @@ export default function TemplateApprovals() {
       if (old?.url) URL.revokeObjectURL(old.url);
       return null;
     });
+    setContractPreviewState((old) => {
+      if (old?.url) URL.revokeObjectURL(old.url);
+      return null;
+    });
   };
 
   useEffect(() => () => { if (previewState?.url) URL.revokeObjectURL(previewState.url); }, [previewState?.url]);
+  useEffect(() => () => { if (contractPreviewState?.url) URL.revokeObjectURL(contractPreviewState.url); }, [contractPreviewState?.url]);
 
   const pickRow = async (row: any) => {
     const key = rowKey(row);
@@ -229,14 +236,14 @@ export default function TemplateApprovals() {
     const seq = ++reqSeqRef.current;
     setBusy(true);
     try {
-      clearPreview();
-      const { url, pdfSha } = await fetchPreviewPdf(targetRow.id);
+      setPreviewState((old) => { if (old?.url) URL.revokeObjectURL(old.url); return null; });
+      const { url, pdfSha } = await fetchPreviewPdf(targetRow.id, "quote");
       if (activeKeyRef.current !== key || reqSeqRef.current !== seq) {
         URL.revokeObjectURL(url);
         return;
       }
       setPreviewState({ crId: targetRow.id, url, pdfSha });
-      notify("候选 PDF 已在页面内加载，请核对内容后点击“确认已核对当前候选 PDF”");
+      notify("候选报价 PDF 已在页面内加载，请核对内容后点击“确认已核对当前候选 PDF”");
       await refreshSelected(targetRow, key, seq);
     } catch (e) {
       if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
@@ -249,7 +256,7 @@ export default function TemplateApprovals() {
   const handleConfirmPreview = async () => {
     if (!selected || selected.type !== "LEGAL_ENTITY_CHANGE") return;
     if (!previewState || previewState.crId !== selected.id || !previewState.pdfSha) {
-      fail(new Error("请先加载当前申请的候选 PDF 预览"));
+      fail(new Error("请先加载当前申请的候选报价 PDF 预览"));
       return;
     }
     const targetRow = selected;
@@ -261,7 +268,55 @@ export default function TemplateApprovals() {
       if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
       setCrDetail(updated);
       reload();
-      notify("已确认核对当前候选 PDF，现在可以执行批准");
+      notify("已确认核对当前候选报价 PDF");
+    } catch (e) {
+      if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
+      fail(e);
+    } finally {
+      if (activeKeyRef.current === key && reqSeqRef.current === seq) setBusy(false);
+    }
+  };
+
+  const handleLoadContractPreview = async () => {
+    if (!selected || selected.type !== "LEGAL_ENTITY_CHANGE") return;
+    const targetRow = selected;
+    const key = rowKey(targetRow);
+    const seq = ++reqSeqRef.current;
+    setBusy(true);
+    try {
+      setContractPreviewState((old) => { if (old?.url) URL.revokeObjectURL(old.url); return null; });
+      const { url, pdfSha } = await fetchPreviewPdf(targetRow.id, "contract");
+      if (activeKeyRef.current !== key || reqSeqRef.current !== seq) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      setContractPreviewState({ crId: targetRow.id, url, pdfSha });
+      notify("候选合同 PDF 已在页面内加载，请核对主体与账户信息后点击“确认已核对当前候选合同 PDF”");
+      await refreshSelected(targetRow, key, seq);
+    } catch (e) {
+      if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
+      fail(e);
+    } finally {
+      if (activeKeyRef.current === key && reqSeqRef.current === seq) setBusy(false);
+    }
+  };
+
+  const handleConfirmContractPreview = async () => {
+    if (!selected || selected.type !== "LEGAL_ENTITY_CHANGE") return;
+    if (!contractPreviewState || contractPreviewState.crId !== selected.id || !contractPreviewState.pdfSha) {
+      fail(new Error("请先加载当前申请的候选合同 PDF 预览"));
+      return;
+    }
+    const targetRow = selected;
+    const key = rowKey(targetRow);
+    const seq = ++reqSeqRef.current;
+    setBusy(true);
+    try {
+      const updated = await post(`/legal-entity-change-requests/${targetRow.id}/contract-preview-confirm/`, { preview_pdf_sha256: contractPreviewState.pdfSha });
+      if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
+      setCrDetail(updated);
+      reload();
+      notify("已确认核对当前候选合同 PDF");
     } catch (e) {
       if (activeKeyRef.current !== key || reqSeqRef.current !== seq) return;
       fail(e);
@@ -345,7 +400,11 @@ export default function TemplateApprovals() {
   const crMatches = selected?.type === "LEGAL_ENTITY_CHANGE" && crDetail?.id === selected.id;
   const presetMatches = selected?.type === "QUOTE_PRESET_VERSION" && presetDetail?.id === selected.preset_id;
   const activePreviewUrl = crMatches && previewState && previewState.crId === selected.id ? previewState.url : "";
+  const activeContractPreviewUrl = crMatches && contractPreviewState && contractPreviewState.crId === selected.id ? contractPreviewState.url : "";
   const crPreviewConfirmed = crMatches && !!crDetail?.preview_valid_for_me;
+  const crAffectsContract = crMatches && !!crDetail?.affects_contract;
+  const crContractPreviewConfirmed = crMatches && !!crDetail?.contract_preview_valid_for_me;
+  const crReadyToApprove = crMatches && crPreviewConfirmed && (!crAffectsContract || crContractPreviewConfirmed);
 
   const resetSelection = () => {
     activeKeyRef.current = "";
@@ -444,6 +503,27 @@ export default function TemplateApprovals() {
                       />
                     </div>
                   )}
+                  {crAffectsContract && (
+                    <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px dashed #cbd5e1" }}>
+                      <div className="actions" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+                        <button className="btn soft" disabled={busy} onClick={handleLoadContractPreview}>加载内嵌候选合同 PDF 预览</button>
+                        {activeContractPreviewUrl && <a className="btn mini" href={activeContractPreviewUrl} target="_blank" rel="noopener noreferrer">新窗口查看合同</a>}
+                        {canPublish && isPending && activeContractPreviewUrl && !crContractPreviewConfirmed && (
+                          <button className="btn primary" disabled={busy} onClick={handleConfirmContractPreview}>确认已核对当前候选合同 PDF</button>
+                        )}
+                        {crContractPreviewConfirmed ? <span className="chip">✔ 本人已确认核对当前候选合同 PDF</span> : <span className="chip amber">涉及合同主体字段：批准前须同步核对候选合同 PDF</span>}
+                      </div>
+                      {activeContractPreviewUrl && (
+                        <div style={{ marginBottom: 12 }}>
+                          <iframe
+                            src={activeContractPreviewUrl}
+                            title="候选合同 PDF 预览"
+                            style={{ width: "100%", height: 420, border: "1px solid #cbd5e1", borderRadius: 6 }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="sub" style={{ marginBottom: 10 }}>正在加载当前申请详情…</div>
@@ -456,7 +536,7 @@ export default function TemplateApprovals() {
                         <textarea className="input textarea" style={{ minHeight: 70 }} value={reviewNote} onChange={(e) => setReviewNote(e.target.value)} placeholder="请填写核对结果或退回原因…" />
                       </Field>
                       <div className="actions" style={{ marginTop: 8 }}>
-                        <button className="btn primary" disabled={busy || !crMatches || reviewNote.trim().length < 6 || !crPreviewConfirmed} onClick={handleApprove}>批准生效并自动签收</button>
+                        <button className="btn primary" disabled={busy || !crReadyToApprove || reviewNote.trim().length < 6} onClick={handleApprove}>批准生效并自动签收</button>
                         <button className="btn warn" disabled={busy || !crMatches || reviewNote.trim().length < 6} onClick={handleReject}>退回修改</button>
                       </div>
                     </>

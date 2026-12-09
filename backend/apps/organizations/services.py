@@ -196,16 +196,22 @@ def update_change_request(cr_id: int, updates: dict, user, change_note=None) -> 
     cr.payload_sha256 = change_request_payload_sha256(payload)
     if change_note is not None:
         cr.change_note = str(change_note).strip()[:300]
-    # 修改候选内容后强制清空旧预览，要求负责人重新预览
+    # 修改候选内容后强制清空旧预览（报价 + 合同），要求负责人重新预览与确认
     cr.preview_payload_sha256 = ""
     cr.preview_pdf_sha256 = ""
     cr.preview_source_revision = None
     cr.previewed_by = None
     cr.previewed_at = None
+    cr.contract_preview_payload_sha256 = ""
+    cr.contract_preview_pdf_sha256 = ""
+    cr.contract_previewed_by = None
+    cr.contract_previewed_at = None
     cr.save(update_fields=[
         "payload", "payload_sha256", "change_note",
         "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
-        "previewed_by", "previewed_at", "updated_at",
+        "previewed_by", "previewed_at",
+        "contract_preview_payload_sha256", "contract_preview_pdf_sha256",
+        "contract_previewed_by", "contract_previewed_at", "updated_at",
     ])
     return cr
 
@@ -244,10 +250,16 @@ def upload_change_request_logo(cr_id: int, file_obj, user) -> LegalEntityChangeR
     cr.preview_source_revision = None
     cr.previewed_by = None
     cr.previewed_at = None
+    cr.contract_preview_payload_sha256 = ""
+    cr.contract_preview_pdf_sha256 = ""
+    cr.contract_previewed_by = None
+    cr.contract_previewed_at = None
     cr.save(update_fields=[
         "payload", "payload_sha256",
         "preview_payload_sha256", "preview_pdf_sha256", "preview_source_revision",
-        "previewed_by", "previewed_at", "updated_at",
+        "previewed_by", "previewed_at",
+        "contract_preview_payload_sha256", "contract_preview_pdf_sha256",
+        "contract_previewed_by", "contract_previewed_at", "updated_at",
     ])
     return cr
 
@@ -480,6 +492,106 @@ def confirm_change_request_preview(cr_id: int, user, preview_pdf_sha256: str = "
     return cr
 
 
+def preview_change_request_contract_pdf(cr_id: int, user) -> tuple[bytes, LegalEntityChangeRequest]:
+    """R03.2-UAT-FINAL：涉及合同主体字段时，渲染候选合同样张 PDF（含草稿水印与候选主体开票/地址/账户信息），记录候选合同预览哈希。"""
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from apps.contracts.models import ContractRevision
+    from apps.contracts.pdf import render_contract_pdf
+
+    cr = LegalEntityChangeRequest.objects.select_related("legal_entity").get(pk=cr_id)
+    _assert_cr_readable(cr, user)
+    entity = cr.legal_entity
+    payload = cr.payload or {}
+
+    cand_ent = SimpleNamespace(
+        code=entity.code,
+        name=payload.get("name", entity.name),
+        short_name=payload.get("short_name", entity.short_name),
+        address=payload.get("address", entity.address),
+        phone=payload.get("phone", entity.phone),
+        tax_no=payload.get("tax_no", entity.tax_no),
+        bank_name=payload.get("bank_name", entity.bank_name),
+        bank_account=payload.get("bank_account", entity.bank_account),
+    )
+    sample_line = SimpleNamespace(
+        name="电动干油润滑泵站（候选合同样张）",
+        model="DRB-P16-25MPa",
+        spec="工作压力 25MPa，流量 16L/min",
+        unit="台",
+        qty=Decimal("1"),
+        unit_price=Decimal("11300.00"),
+        tax_rate=Decimal("0.13"),
+        line_net=Decimal("10000.00"),
+        line_tax=Decimal("1300.00"),
+        line_gross=Decimal("11300.00"),
+    )
+    cand_info_summary = (
+        f"【候选合同主体核对】卖方全称：{cand_ent.name}；简称：{cand_ent.short_name}；"
+        f"地址：{cand_ent.address or '—'}；电话：{cand_ent.phone or '—'}；"
+        f"税号：{cand_ent.tax_no or '—'}；开户行：{cand_ent.bank_name or '—'}；账号：{cand_ent.bank_account or '—'}。"
+    )
+    fake_doc = SimpleNamespace(
+        legal_entity=cand_ent,
+        title="工业产品购销合同（候选主体审批预览样张）",
+        internal_code=f"PREVIEW-CTR-{cand_ent.code}-V{cr.version}",
+        customer=SimpleNamespace(name="示例买方有限公司（审批样张）"),
+        project=SimpleNamespace(name="合同模板主体核对样张项目（非正式合同）"),
+        signed_on=None,
+    )
+    fake_rev = SimpleNamespace(
+        document=fake_doc,
+        lines=SimpleNamespace(all=lambda: [sample_line]),
+        signed_place="北京",
+        delivery_terms="以正式合同约定为准",
+        delivery_place="买方指定地点",
+        transport_terms="汽运",
+        quality_terms="符合国家及行业标准",
+        acceptance_terms="到货开箱验收",
+        warranty_terms="交货后18个月或投运后12个月",
+        after_sales_terms="响应时间24小时",
+        payment_terms="预付30%，发货前付清余款",
+        retention_terms="无",
+        invoice_terms="13%增值税专用发票",
+        breach_terms="按双方签署正式合同条款执行",
+        dispute_terms="友好协商解决",
+        other_terms=cand_info_summary,
+        template_version=ContractRevision.TEMPLATE_VERSION,
+    )
+    pdf_bytes = render_contract_pdf(fake_rev, watermark=True)
+    pdf_sha = sha256_bytes(pdf_bytes)
+    update_fields = ["contract_preview_payload_sha256", "contract_preview_pdf_sha256", "updated_at"]
+    if cr.contract_preview_payload_sha256 != cr.payload_sha256 or cr.contract_preview_pdf_sha256 != pdf_sha:
+        cr.contract_previewed_by = None
+        cr.contract_previewed_at = None
+        update_fields.extend(["contract_previewed_by", "contract_previewed_at"])
+    cr.contract_preview_payload_sha256 = cr.payload_sha256
+    cr.contract_preview_pdf_sha256 = pdf_sha
+    cr.save(update_fields=update_fields)
+    return pdf_bytes, cr
+
+
+@transaction.atomic
+def confirm_change_request_contract_preview(cr_id: int, user, preview_pdf_sha256: str = "") -> LegalEntityChangeRequest:
+    """R03.2-UAT-FINAL：负责人查看候选合同预览 PDF 后明确确认已核对合同主体变更，才写入 contract_previewed_by/at。"""
+    if not can(user, "template.publish"):
+        raise PermissionDenied("仅部门负责人可确认候选合同预览")
+    provided_sha = preview_pdf_sha256.strip() if isinstance(preview_pdf_sha256, str) else ""
+    if not provided_sha:
+        raise BusinessError("必须提供当前展示的合同预览 PDF 哈希（preview_pdf_sha256）。", code="preview_sha_required", http_status=400)
+    cr = LegalEntityChangeRequest.objects.select_for_update(of=("self",)).select_related("legal_entity").get(pk=cr_id)
+    if cr.status != LegalEntityChangeRequest.PENDING:
+        raise BusinessError("仅待审核状态的变更申请可执行合同预览确认。", code="invalid_status", http_status=409)
+    if not cr.contract_preview_pdf_sha256 or cr.contract_preview_payload_sha256 != cr.payload_sha256:
+        raise BusinessError("请先加载当前候选版本的合同预览 PDF，再点击确认核对。", code="contract_preview_required", http_status=409)
+    if provided_sha != cr.contract_preview_pdf_sha256:
+        raise BusinessError("当前展示的合同预览 PDF 与最新候选版本不一致，请重新加载预览。", code="preview_mismatch", http_status=409)
+    cr.contract_previewed_by = user
+    cr.contract_previewed_at = timezone.now()
+    cr.save(update_fields=["contract_previewed_by", "contract_previewed_at", "updated_at"])
+    return cr
+
+
 def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> LegalEntityChangeRequest:
     """R03.2：原子审批公司配置变更申请：锁主体与申请→校验状态/基线哈希/预览/字段→更新主体→自动形成报价/合同签收。"""
     from apps.contracts.models import ContractRevision
@@ -505,16 +617,29 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
             if cr.payload_sha256 != change_request_payload_sha256(cr.payload):
                 raise BusinessError("候选配置内容哈希校验失败，禁止批准。", code="hash_mismatch", http_status=409)
             if not cr.preview_pdf_sha256 or cr.preview_payload_sha256 != cr.payload_sha256 or cr.previewed_by_id != user.id or not cr.previewed_at:
-                raise BusinessError("请先由当前审批负责人打开并明确确认核对当前候选版本的 PDF 预览，再执行批准。", code="preview_required", http_status=409)
+                raise BusinessError("请先由当前审批负责人打开并明确确认核对当前候选版本的报价 PDF 预览，再执行批准。", code="preview_required", http_status=409)
 
             payload = cr.payload or {}
             # 审批前再次对完整候选 payload 做必填与合法性校验
             clean = validate_full_change_payload(payload, entity)
+            diffs = compute_entity_diff(entity, payload)
+            affects_contract = any(d["affects_contract"] for d in diffs)
+            if affects_contract:
+                if (
+                    not cr.contract_preview_pdf_sha256
+                    or cr.contract_preview_payload_sha256 != cr.payload_sha256
+                    or cr.contract_previewed_by_id != user.id
+                    or not cr.contract_previewed_at
+                ):
+                    raise BusinessError(
+                        "本次变更涉及合同主体字段，请先加载并确认核对候选合同预览 PDF，再执行批准（不能仅凭报价预览自动批准合同模板）。",
+                        code="contract_preview_required",
+                        http_status=409,
+                    )
 
             before_q_sha = entity.signoff_config_sha256()
             before_c_sha = entity.contract_signoff_config_sha256()
             had_quote_signoff = entity.current_signoff(TEMPLATE_VERSION) is not None
-            had_contract_signoff = entity.current_contract_signoff(ContractRevision.TEMPLATE_VERSION) is not None
 
             for k, v in clean.items():
                 setattr(entity, k, v)
@@ -541,7 +666,7 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
                 )
 
             c_so = None
-            if after_c_sha != before_c_sha or (not had_contract_signoff and after_c_sha != before_c_sha):
+            if after_c_sha != before_c_sha:
                 c_cfg = {k: getattr(entity, k) for k in entity.CONTRACT_SIGNOFF_FIELDS}
                 c_so = TemplateSignoff.objects.create(
                     entity=entity,
@@ -549,7 +674,7 @@ def approve_legal_entity_change_request(cr_id: int, user, review_note: str) -> L
                     template_version=ContractRevision.TEMPLATE_VERSION,
                     config_sha256=after_c_sha,
                     config=c_cfg,
-                    note=f"变更申请 V{cr.version} 审批通过自动批准合同主体：{note}"[:300],
+                    note=f"变更申请 V{cr.version} 审批通过（已核对合同预览）自动批准合同主体：{note}"[:300],
                     signed_by=user,
                     change_request=cr,
                 )

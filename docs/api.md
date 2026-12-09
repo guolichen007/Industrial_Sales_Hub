@@ -113,7 +113,7 @@
 |---|---|---|---|---|
 | PATCH/POST | `quote-presets/{id}/versions/{v}/` `…/submit/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS（个人模板仅创建者） | 提交/编辑草稿：LE AS；审批/退回/停用共享：LE | 个人模板 PRIVATE 立即可用；团队模板 DRAFT→PENDING→APPROVED/REJECTED/WITHDRAWN；`apply/` 严格走 `published_version` |
 | GET/POST | `legal-entities/{id}/change-requests/` | LE AS | LE AS | 发起或查看公司正式模板/主体配置变更候选申请（直接 PATCH 签收字段与旧 Logo 接口返回 409 `change_request_required`） |
-| GET/PATCH/POST | `legal-entity-change-requests/{id}/` `…/logo/` `…/submit/` `…/preview/` `…/preview-confirm/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS（AS 仅本人） | 提案/预览：LE AS；确认预览/审批/退回：LE | 候选编辑（含受限 `layout_config` 与必填校验）→ 内嵌候选 PDF 预览（带审核水印）→ 负责人确认核对 → 批准原子更新主体并自动生成报价/合同有效签收；基线冲突标记 `STALE` 返回 409 |
+| GET/PATCH/POST | `legal-entity-change-requests/{id}/` `…/logo/` `…/submit/` `…/preview/` `…/preview-confirm/` `…/contract-preview/` `…/contract-preview-confirm/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS（AS 仅本人） | 提案/预览：LE AS；确认预览/审批/退回：LE | 候选编辑（含受限 `layout_config` 与必填校验）→ 内嵌候选报价/合同 PDF 预览（带审核水印）→ 负责人确认核对（必填 `preview_pdf_sha256`）→ 批准原子更新主体并自动生成报价/合同有效签收；基线冲突标记 `STALE` 返回 409 |
 | GET | `template-approvals/?scope=pending\|mine\|processed` | LE AS | — | 只读统一模板审批中心（聚合团队报价模板版本与公司配置变更申请） |
 
 | POST | `import-batches/preview/` `import-batches/{id}/commit/` | — | LE AS | |

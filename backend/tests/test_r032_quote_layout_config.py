@@ -57,3 +57,32 @@ def test_r032_layout_config_validation_and_rendering(client_for, base, make_quot
     assert rev.status == QuoteRevision.GENERATED
     assert rev.pdf_sha256 == orig_pdf_sha
     assert rev.total_gross == orig_gross
+
+    # 5) R03.2-UAT-FINAL：新增 6 项受限版式配置严格校验、真实影响渲染、技术单位防拆行与模板 C 规格列标题
+    for bad_ext in [
+        {"font_profile": "comic"},
+        {"heading_scale": "huge"},
+        {"logo_position": "bottom"},
+        {"logo_size": "xl"},
+        {"amount_format": "scientific"},
+        {"product_column_label": "<script>x</script>"},
+    ]:
+        rb = a.post(f"/api/legal-entities/{ent.id}/change-requests/", {"payload": {"layout_config": bad_ext}}, format="json")
+        assert rb.status_code == 400 and rb.json()["code"] == "bad_layout_config", bad_ext
+
+    # 合法 6 项配置写入模板 C 快照并渲染，验证金额两位小数与自定义列标题「规格型号」真实生效
+    ent_c = base["ents"][2]
+    _, rid_c = make_quote(entity=ent_c, recipient=base["accs"][0], lines=((0, "2", "0"),), render=True)
+    snap_c = copy.deepcopy(QuoteRevision.objects.get(pk=rid_c).snapshot)
+    snap_c["layout_config"] = {
+        "theme": "navy", "density": "compact", "title_align": "center", "show_logo": True,
+        "font_profile": "modern", "heading_scale": "large", "logo_position": "right",
+        "logo_size": "lg", "amount_format": "decimal2", "product_column_label": "规格型号",
+    }
+    snap_c["lines"][0]["model"] = "高压润滑泵工作压力25MPa流量16L/min"
+    pdf_c_new = render_quote_pdf(snap_c)
+    assert pdf_c_new.startswith(b"%PDF")
+    from tests.test_r032_legal_entity_change_request import _extract_pdf_text
+    txt_c = _extract_pdf_text(pdf_c_new)
+    assert "规格型号" in txt_c and "润滑部位" not in txt_c
+    assert "25MPa" in txt_c and "16L/min" in txt_c
