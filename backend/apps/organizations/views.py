@@ -21,6 +21,7 @@ class LegalEntitySerializer(serializers.ModelSerializer):
     contract_template_signed = serializers.SerializerMethodField()
     contract_signoff = serializers.SerializerMethodField()
     contract_signoff_status = serializers.SerializerMethodField()
+    has_logo = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
@@ -58,24 +59,40 @@ class LegalEntitySerializer(serializers.ModelSerializer):
     def get_contract_signoff_status(self, obj):
         return obj.contract_signoff_status()
 
+    def get_has_logo(self, obj):
+        return bool(obj.logo_key)
+
 
 class LegalEntityPublicSerializer(serializers.ModelSerializer):
     """无报价/配置权限的角色只看到公司名称与模板标识（用于订单登记、案例署名下拉）。
     R02-02：增加 template_ready 布尔（模板是否已签收），修复 R01 压测中财务列表无 signoff 字段的交互缺口——
-    不暴露签收人/时间等管理字段。"""
+    不暴露签收人/时间等管理字段，也不暴露私有 storage key。"""
 
     template_ready = serializers.SerializerMethodField()
     contract_template_signed = serializers.SerializerMethodField()
+    has_logo = serializers.SerializerMethodField()
+    template_version = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
-        fields = ["id", "code", "name", "short_name", "template_key", "active", "template_ready", "contract_template_signed"]
+        fields = [
+            "id", "code", "name", "short_name", "name_en", "template_key", "active",
+            "template_ready", "contract_template_signed", "has_logo", "template_version",
+        ]
 
     def get_contract_template_signed(self, obj):
         return obj.current_contract_signoff() is not None
 
     def get_template_ready(self, obj):
         return obj.current_signoff() is not None
+
+    def get_has_logo(self, obj):
+        return bool(obj.logo_key)
+
+    def get_template_version(self, obj):
+        from apps.quotations.pdf import TEMPLATE_VERSION
+
+        return TEMPLATE_VERSION
 
 
 class BusinessOptionSerializer(serializers.ModelSerializer):
@@ -384,7 +401,7 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         from apps.common.pdfkit import read_private
 
         e = self.get_object()
-        if not e.logo_key or not can(request.user, "legal_entity.write"):
+        if not e.logo_key or not (can(request.user, "legal_entity.write") or can(request.user, "quote.access")):
             from rest_framework.exceptions import NotFound
 
             raise NotFound()

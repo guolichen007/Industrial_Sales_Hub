@@ -38,6 +38,10 @@ FIELD_LABELS = {
     "quote_title": "报价单标题",
     "intro_text": "开头语",
     "default_terms": "默认商务条款",
+    "default_valid_days": "默认有效期(天)",
+    "default_delivery_terms": "默认交货期",
+    "default_payment_terms": "默认付款方式",
+    "default_warranty": "默认质保期",
     "footer_note": "页脚说明",
     "quote_prefix": "报价编号前缀",
     "default_sender_name": "默认发件人姓名",
@@ -90,6 +94,17 @@ def validate_change_updates(updates: dict, entity: LegalEntity) -> dict:
         elif k == "show_tax_columns":
             if not isinstance(v, bool):
                 raise BusinessError("show_tax_columns 必须为布尔值。", code="bad_field", http_status=400)
+            clean[k] = v
+        elif k == "default_valid_days":
+            if isinstance(v, bool) or not isinstance(v, int):
+                try:
+                    if isinstance(v, bool):
+                        raise ValueError()
+                    v = int(v)
+                except (TypeError, ValueError):
+                    raise BusinessError("默认有效期必须为整数（1～365 天）。", code="bad_field", http_status=400)
+            if not (1 <= v <= 365):
+                raise BusinessError("默认有效期应在 1～365 天之间。", code="bad_field", http_status=400)
             clean[k] = v
         elif k == "quote_prefix":
             s = (str(v).strip() if v is not None else "")
@@ -331,21 +346,22 @@ def _sample_snapshot_for_entity(entity: LegalEntity) -> dict:
         "project": {"id": None, "code": "SAMPLE", "name": "模板审批样张项目（非正式报价）"},
         "title": "模板审批样张（非正式报价）",
         "quote_date": timezone.localdate().isoformat(),
-        "valid_days": 30,
-        "delivery_terms": "合同生效后 30 天",
-        "payment_terms": "预付 30%，发货前付清",
-        "warranty": "质保 12 个月",
+        "valid_days": entity.default_valid_days or 30,
+        "delivery_terms": entity.default_delivery_terms or "合同生效后 30 天",
+        "payment_terms": entity.default_payment_terms or "预付 30%，发货前付清",
+        "warranty": entity.default_warranty or "质保 12 个月",
         "terms": entity.default_terms or "1. 本页仅作模板审批样张预览，非正式报价。",
         "remark": "",
         "reference": {"copper": "", "fx": "", "valid_until": "", "note": ""},
         "brand_summary": "Bolenteck",
         "host_qty": 1,
         "host_label": "台",
-        "show_upper_amount": True,
+        "show_upper_amount": entity.template_key != "A",
         "prepared_by": "系统样张",
         "lines": [
             {
                 "model": "LUB-320",
+                "part_location": "行走机构",
                 "name": "集中润滑系统（模板审批样张）",
                 "brand": "Bolenteck",
                 "description": "模板审批样张，非正式报价",
@@ -412,6 +428,10 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
     cand_price_basis = payload.get("price_basis", entity.price_basis)
     cand_show_tax = bool(payload.get("show_tax_columns", entity.show_tax_columns))
     cand_terms = payload["default_terms"] if "default_terms" in payload else entity.default_terms
+    cand_valid_days = payload["default_valid_days"] if "default_valid_days" in payload else (entity.default_valid_days or 30)
+    cand_delivery_terms = payload["default_delivery_terms"] if "default_delivery_terms" in payload else entity.default_delivery_terms
+    cand_payment_terms = payload["default_payment_terms"] if "default_payment_terms" in payload else entity.default_payment_terms
+    cand_warranty = payload["default_warranty"] if "default_warranty" in payload else entity.default_warranty
     cand_prefix = (payload.get("quote_prefix") if "quote_prefix" in payload else entity.quote_prefix) or entity.code
     cand_sender_name = (payload["default_sender_name"] if "default_sender_name" in payload else entity.default_sender_name) or ""
     cand_sender_phone = (payload["default_sender_phone"] if "default_sender_phone" in payload else entity.default_sender_phone) or ""
@@ -425,9 +445,23 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
     snap["price_basis"] = cand_price_basis
     gross_basis = snap.get("pricing_policy") == "GROSS_FINAL_V1" or cand_price_basis == "GROSS"
     snap["show_tax_breakdown"] = (not gross_basis) or cand_show_tax
+    snap["show_upper_amount"] = cand_template_key != "A"
 
-    # 候选默认商务条款完整覆盖快照 terms（确保预览体现候选条款而非旧报价条款）
+    # 候选默认商务条款与默认商务字段完整覆盖快照（确保预览体现候选配置而非旧报价）
     snap["terms"] = cand_terms or ""
+    snap["valid_days"] = int(cand_valid_days or 30)
+    if cand_delivery_terms:
+        snap["delivery_terms"] = cand_delivery_terms
+    elif "default_delivery_terms" in payload:
+        snap["delivery_terms"] = ""
+    if cand_payment_terms:
+        snap["payment_terms"] = cand_payment_terms
+    elif "default_payment_terms" in payload:
+        snap["payment_terms"] = ""
+    if cand_warranty:
+        snap["warranty"] = cand_warranty
+    elif "default_warranty" in payload:
+        snap["warranty"] = ""
 
     # 候选默认发件人覆盖快照 sender；缺省时按新报价创建逻辑回退至当前用户，绝不沿用历史报价旧发件人
     fallback_name = getattr(user, "name", "") if user else ""
@@ -453,6 +487,7 @@ def preview_change_request_pdf(cr_id: int, user, source_revision_id=None) -> tup
         "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax",
         "email", "tax_no", "bank_name", "bank_account", "footer_note", "quote_title", "intro_text",
         "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "default_terms",
+        "default_valid_days", "default_delivery_terms", "default_payment_terms", "default_warranty",
         "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email",
     ]:
         if k in payload:

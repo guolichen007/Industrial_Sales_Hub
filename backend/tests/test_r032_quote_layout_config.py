@@ -80,6 +80,7 @@ def test_r032_layout_config_validation_and_rendering(client_for, base, make_quot
         "logo_size": "lg", "amount_format": "decimal2", "product_column_label": "规格型号",
     }
     snap_c["lines"][0]["model"] = "高压润滑泵工作压力25MPa流量16L/min"
+    snap_c["lines"][0]["part_location"] = "高压润滑泵工作压力25MPa流量16L/min"
     pdf_c_new = render_quote_pdf(snap_c)
     assert pdf_c_new.startswith(b"%PDF")
     from tests.test_r032_legal_entity_change_request import _extract_pdf_text

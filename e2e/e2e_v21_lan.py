@@ -333,14 +333,25 @@ with sync_playwright() as pw:
     pas.goto(BASE + "/quotes")
     pas.wait_for_selector("button:has-text('+ 新建报价')", timeout=15000)
     pas.click("button:has-text('+ 新建报价')")
-    pas.wait_for_selector(".modal:has-text('选择创建来源')", timeout=10000)
-    pas.screenshot(path=f"{OUT}/18_r032_new_quote_unified.png", full_page=True)
-    check("R03.2 统一「+ 新建报价」进入模板优先来源选择且保留「直接创建空白报价」入口", pas.locator(".modal button:has-text('直接创建空白报价')").count() >= 1)
-    pas.click(".modal button:has-text('取消')")
-    pas.wait_for_selector(".modal", state="detached", timeout=10000)
-    pas.click("button:has-text('+ 空白报价')")
-    pas.wait_for_selector(".modal")
-    check("R02/R03 保留直接「+ 空白报价」入口且含服务端搜索框（SearchSelect）", pas.locator(".modal .searchselect input").count() >= 1)
+    pas.wait_for_url(re.compile(r"/quotes/new/template"), timeout=10000)
+    pas.wait_for_selector("[data-template-card='A']", timeout=10000)
+    pas.screenshot(path=f"{OUT}/18_r10_company_template_select.png", full_page=True)
+    check(
+        "R10 独立公司模板选择页展示三家公司版式卡片且不自动选中第一家",
+        pas.locator("[data-template-card]").count() == 3 and "已选公司版式模板" not in pas.inner_text("body"),
+    )
+    pas.click("[data-template-card='A'] button:has-text('使用此模板')")
+    pas.wait_for_selector("text=已选公司版式模板", timeout=10000)
+    pas.click("button:has-text('空白报价')")
+    pas.screenshot(path=f"{OUT}/19_r10_source_and_customer.png", full_page=True)
+    check(
+        "R10 选定公司后清晰区分业务内容来源（常用/历史/空白）且含服务端搜索框（SearchSelect）",
+        pas.locator("button:has-text('常用业务模板')").count() >= 1
+        and pas.locator("button:has-text('空白报价')").count() >= 1
+        and pas.locator(".searchselect input").count() >= 1,
+    )
+    pas.click("a:has-text('取消')")
+    pas.wait_for_url(re.compile(r"/quotes$"), timeout=10000)
     s, qi2 = api(pas, "POST", "/quotations/", {"project": pid, "recipient": acc["华东港口产业集团"], "legal_entity": ents[0]["id"]})
     import datetime as _dt
     want = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=8)).date().isoformat()

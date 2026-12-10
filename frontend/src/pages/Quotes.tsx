@@ -42,10 +42,6 @@ function NewQuote({
   }, [projectId]);
 
   useEffect(() => {
-    if (ents && !entity) setEntity(ents.filter((e) => e.active)[0]?.id || "");
-  }, [ents, entity]);
-
-  useEffect(() => {
     if (!project) {
       setPartyHint("");
       return;
@@ -358,14 +354,16 @@ function PresetVersionsModal({ presetId, onClose, onChanged }: { presetId: numbe
   );
 }
 
-function PresetLibrary({
+export function PresetLibrary({
   ents,
+  defaultEntityId,
   onApply,
   pickerMode = false,
   onPickHistory,
   onPickBlank,
 }: {
   ents: any[];
+  defaultEntityId?: number;
   onApply: (preset: any) => void;
   pickerMode?: boolean;
   onPickHistory?: () => void;
@@ -377,7 +375,10 @@ function PresetLibrary({
   const [scope, setScope] = useState("");
   const [status, setStatus] = useState("");
   const [sort, setSort] = useState("usage");
-  const [entity, setEntity] = useState("");
+  const [entity, setEntity] = useState(defaultEntityId ? String(defaultEntityId) : "");
+  useEffect(() => {
+    if (defaultEntityId) setEntity(String(defaultEntityId));
+  }, [defaultEntityId]);
   const [supplyType, setSupplyType] = useState("");
   const [active, setActive] = useState("1");
   const [dateFrom, setDateFrom] = useState("");
@@ -614,41 +615,21 @@ function PriceHistory({ ents }: { ents: any[] }) {
 }
 
 export default function Quotes() {
+  const nav = useNavigate();
   const [sp, setSp] = useSearchParams();
   const [presetProject, setPresetProject] = useState<number | undefined>(() => Number(sp.get("project")) || undefined);
-  const [modal, setModal] = useState<null | { kind: "choose" } | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(
-    () => {
-      if (sp.get("new") !== "1") return null;
-      const src = sp.get("source");
-      if (src === "blank") return { kind: "blank" };
-      if (src === "history") return { kind: "history" };
-      return { kind: "choose" };
-    },
-  );
+  const [modal, setModal] = useState<null | { kind: "choose" } | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(null);
   useEffect(() => {
     if (sp.get("new") === "1") {
-      // R03.2-FINAL-CLOSURE：先完整捕获 project / source / preset 创建上下文，再清理 URL，避免刷新或同路由再次进入丢失上下文
-      const pid = Number(sp.get("project")) || undefined;
-      const src = sp.get("source");
-      const presetId = Number(sp.get("preset")) || undefined;
-      setPresetProject(pid);
-      if (presetId) {
-        get<any>(`/quote-presets/${presetId}/`)
-          .then((p) => {
-            if (p?.usable) setModal({ kind: "preset", preset: p });
-            else setModal({ kind: "choose" });
-          })
-          .catch(() => setModal({ kind: "choose" }));
-      } else if (src === "blank") {
-        setModal({ kind: "blank" });
-      } else if (src === "history") {
-        setModal({ kind: "history" });
-      } else {
-        setModal({ kind: "choose" });
-      }
-      setSp({}, { replace: true });
+      // R10 P3：所有新建入口统一经过独立公司模板选择页，并保留 project / source / preset 上下文
+      const params = new URLSearchParams();
+      if (sp.get("project")) params.set("project", sp.get("project")!);
+      if (sp.get("source")) params.set("source", sp.get("source")!);
+      if (sp.get("preset")) params.set("preset", sp.get("preset")!);
+      const qstr = params.toString();
+      nav(`/quotes/new/template${qstr ? `?${qstr}` : ""}`, { replace: true });
     }
-  }, [sp, setSp]);
+  }, [sp, setSp, nav]);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [entity, setEntity] = useState("");
@@ -660,10 +641,10 @@ export default function Quotes() {
   const [view, setView] = useState<"list" | "presets" | "history">("list");
   return (
     <>
-      <PageHead k="QUOTATION CENTER" title="报价中心" sub="模板优先创建 · 历史报价复用 · 三公司固定模板 · 生成即冻结版本">
-        <button className="btn primary" onClick={() => setModal({ kind: "choose" })}>+ 新建报价</button>
-        <button className="btn" onClick={() => setModal({ kind: "blank" })}>+ 空白报价</button>
-        <button className="btn" onClick={() => setModal({ kind: "history" })}>历史报价复用</button>
+      <PageHead k="QUOTATION CENTER" title="报价中心" sub="先选公司版式模板 · 再选业务内容来源 · 生成即冻结版本">
+        <button className="btn primary" onClick={() => nav("/quotes/new/template")}>+ 新建报价</button>
+        <button className="btn" onClick={() => nav("/quotes/new/template?source=blank")}>+ 空白报价</button>
+        <button className="btn" onClick={() => nav("/quotes/new/template?source=history")}>历史报价复用</button>
       </PageHead>
       <div className="tabbar" style={{ marginBottom: 10 }}>
         <button className={view === "list" ? "active" : ""} onClick={() => setView("list")}>报价单</button>

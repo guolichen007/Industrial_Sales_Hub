@@ -311,7 +311,7 @@ export default function ProjectDetail() {
         {editable && <button className="btn" onClick={() => setModal("edit")}>编辑项目</button>}
         {editable && can("update.presale.write") && <button className="btn soft" onClick={() => setModal("PRESALE")}>+ 售前跟进</button>}
         {canExec && <button className="btn soft" onClick={() => setModal("EXECUTION")}>+ 执行进展</button>}
-        {can("quote.access") && <button className="btn primary" onClick={() => nav(`/quotes?new=1&project=${pid}`)}>+ 为此项目报价</button>}
+        {can("quote.access") && <button className="btn primary" onClick={() => nav(`/quotes/new/template?project=${pid}`)}>+ 为此项目报价</button>}
         {can("order.confirm") && <button className="btn dark" onClick={() => setModal("order")}>登记合同/订单</button>}
         {can("project.handoff") && !p.sales_locked_at && <button className="btn warn" onClick={handoff}>中标确认 · 转交商务</button>}
         {can("project.handoff_revert") && p.sales_locked_at && <button className="btn mini" onClick={revertHandoff}>撤销中标</button>}

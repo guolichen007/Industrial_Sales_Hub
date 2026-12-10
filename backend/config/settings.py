@@ -33,7 +33,7 @@ from urllib.parse import unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 # R03.2-FINAL-CLOSURE：候选版本标识（单一来源：healthz/public-info/系统状态均读取此处；不打 Git Tag）
-APP_VERSION = "2.3.0-rc1+ish-r03.2-final"
+APP_VERSION = "2.3.0-rc1+ish-r03.2-r10"
 DEV_SECRET = "dev-only-insecure-key-change-me"
 
 

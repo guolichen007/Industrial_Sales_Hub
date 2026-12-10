@@ -34,7 +34,7 @@ STATUS_LABELS = dict(Quote._meta.get_field("status").choices)
 class QuoteLineSerializer(serializers.ModelSerializer):
     class Meta:
         model = QuoteLine
-        fields = ["id", "sort", "product", "supply_option", "supply_type", "model", "name", "brand", "description", "params", "visible_param_keys", "unit", "qty", "multiplier", "unit_price", "price_confirmed", "tax_rate", "discount_rate", "line_net", "line_tax", "line_gross", "remark"]
+        fields = ["id", "sort", "product", "supply_option", "supply_type", "model", "part_location", "name", "brand", "description", "params", "visible_param_keys", "unit", "qty", "multiplier", "unit_price", "price_confirmed", "tax_rate", "discount_rate", "line_net", "line_tax", "line_gross", "remark"]
         read_only_fields = ["line_net", "line_tax", "line_gross", "product"]
 
     def validate(self, data):
@@ -63,12 +63,13 @@ class RevisionSerializer(serializers.ModelSerializer):
     code = serializers.CharField(read_only=True)
     total_upper = serializers.SerializerMethodField()
     generated_by_name = serializers.CharField(source="generated_by.name", read_only=True, default="")
+    company_defaults = serializers.SerializerMethodField()
 
     class Meta:
         model = QuoteRevision
         fields = ["id", "quote", "version", "code", "status", "is_trial", "quote_date", "valid_days", "delivery_terms", "payment_terms", "warranty", "host_qty", "host_label", "terms", "remark", "show_upper_amount",
                   "ref_copper_price", "ref_exchange_rate", "ref_valid_until", "ref_note", "price_basis", "pricing_policy", "sender_name", "sender_phone", "sender_email", "lock_version",
-                  "total_net", "total_tax", "total_gross", "total_upper", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_by_name", "generated_at", "created_at", "lines"]
+                  "total_net", "total_tax", "total_gross", "total_upper", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_by_name", "generated_at", "created_at", "company_defaults", "lines"]
         read_only_fields = ["quote", "version", "status", "is_trial", "price_basis", "pricing_policy", "lock_version", "total_net", "total_tax", "total_gross", "snapshot_sha256", "template_key", "template_version", "pdf_sha256", "pdf_size", "last_error", "generated_at"]
 
     def validate_sender_name(self, v):
@@ -85,6 +86,24 @@ class RevisionSerializer(serializers.ModelSerializer):
 
     def get_total_upper(self, obj):
         return rmb_upper(obj.total_gross)
+
+    def get_company_defaults(self, obj):
+        ent = obj.quote.legal_entity
+        return {
+            "legal_entity_id": ent.id,
+            "template_key": ent.template_key,
+            "legal_entity_name": ent.name,
+            "legal_entity_short_name": ent.short_name,
+            "valid_days": ent.default_valid_days or 30,
+            "delivery_terms": ent.default_delivery_terms or "",
+            "payment_terms": ent.default_payment_terms or "",
+            "warranty": ent.default_warranty or "",
+            "terms": ent.default_terms or "",
+            "sender_name": ent.default_sender_name or "",
+            "sender_phone": ent.default_sender_phone or "",
+            "sender_email": ent.default_sender_email or "",
+            "show_upper_amount": ent.template_key != "A",
+        }
 
     def validate_quote_date(self, v):
         import datetime
@@ -209,11 +228,24 @@ class QuoteViewSet(viewsets.ModelViewSet):
 
         def _create(code):
             q = s.save(code=code, owner=self.request.user)
-            # R02-03：新报价 = 最终含税口径（GROSS_FINAL_V1）+ 主体默认发件人（本版本可覆盖）
-            QuoteRevision.objects.create(quote=q, version=1, quote_date=timezone.localdate(), terms=q.legal_entity.default_terms,
-                                         price_basis=q.legal_entity.price_basis, pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
-                                         sender_name=ent.default_sender_name, sender_phone=ent.default_sender_phone, sender_email=ent.default_sender_email,
-                                         created_by=self.request.user)
+            # R02-03 + R10 P0：新报价 = 最终含税口径（GROSS_FINAL_V1）+ 完整加载主体默认商务条款与默认发件人
+            QuoteRevision.objects.create(
+                quote=q,
+                version=1,
+                quote_date=timezone.localdate(),
+                valid_days=ent.default_valid_days or 30,
+                delivery_terms=ent.default_delivery_terms or "",
+                payment_terms=ent.default_payment_terms or "",
+                warranty=ent.default_warranty or "",
+                terms=ent.default_terms or "",
+                show_upper_amount=(ent.template_key != "A"),
+                price_basis=ent.price_basis,
+                pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
+                sender_name=ent.default_sender_name,
+                sender_phone=ent.default_sender_phone,
+                sender_email=ent.default_sender_email,
+                created_by=self.request.user,
+            )
             return q
 
         q = create_with_code(lambda: services.next_quote_code_for(ent), _create, serializer=s)

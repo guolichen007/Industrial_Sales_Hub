@@ -246,7 +246,7 @@ def test_signoff_anti_resurrection_and_version_binding_and_no_op_cr(client_for, 
     assert ent.current_signoff() is None, "旧版 r8 签收绝不能授权新版 r9！"
     assert ent.quote_signoff_status()["status"] == "VERSION_CHANGED"
     assert ent.quote_signoff_status()["previous_version"] == "2026.12-r8"
-    assert ent.quote_signoff_status()["current_version"] == "2026.12-r9"
+    assert ent.quote_signoff_status()["current_version"] == "2026.12-r10"
     # 直接签收路径：仅存在 r8 预览确认记录时，不能授权 r9 签收（409 preview_required）
     from apps.organizations.models import TemplateSignoffPreview
     from django.utils import timezone as dj_tz
@@ -380,6 +380,7 @@ def test_pdf_narrow_col_tech_tokens_b_multipage_and_c_same_name_and_multi_unit(b
     base_ln = copy.deepcopy(snap_c["lines"][0])
     base_ln["name"] = "集中干油润滑系统"
     base_ln["model"] = "DRB-P16-25MPa-380V/50Hz"
+    base_ln["part_location"] = "DRB-P16-25MPa-380V/50Hz"
     base_ln["description"] = "工作压力25MPa流量16L/min功率3.5kW力矩12500N·m防护IP55"
     snap_c["lines"] = [copy.deepcopy(base_ln) for _ in range(14)]
     pdf_c = render_quote_pdf(snap_c)
@@ -407,7 +408,7 @@ def test_pdf_narrow_col_tech_tokens_b_multipage_and_c_same_name_and_multi_unit(b
             exp_c = _expected_token_count(snap_c, unit_tok)
             actual_cnt = sum(ln.count(unit_tok) for ln in lines)
             assert actual_cnt == exp_c, f"模板C技术表达 {unit_tok} 预期完整出现 {exp_c} 次，实测 {actual_cnt} 次（存在拆行或丢失）"
-        assert "单套含税合计" in full and "2台含税总计" in full
+        assert "合计" in full and "2台总计" in full
         assert "工作压力" in full
         with tempfile.NamedTemporaryFile(suffix=".pdf") as fb:
             fb.write(pdf_b)
@@ -424,7 +425,7 @@ def test_pdf_narrow_col_tech_tokens_b_multipage_and_c_same_name_and_multi_unit(b
         txt_c = _extract_pdf_text(pdf_c)
         for unit_tok in ("25MPa", "16L/min", "3.5kW", "12500N·m", "IP55", "380V"):
             assert txt_c.count(unit_tok) == _expected_token_count(snap_c, unit_tok)
-        assert "单套含税合计" in txt_c and "2台含税总计" in txt_c
+        assert "合计" in txt_c and "2台总计" in txt_c
         txt_b = _extract_pdf_text(pdf_b)
         assert "[项1]" in txt_b
         for unit_tok in ("25MPa", "3.5kW", "380V", "16L/min", "IP55"):

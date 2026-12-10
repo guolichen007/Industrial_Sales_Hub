@@ -173,7 +173,7 @@ export default function Dashboard() {
     return (
       <>
         <PageHead k="CONTRACT & DELIVERY" title="合同确认与交付执行" sub="财务制作报价、确认合同/订单（不录合同金额）、维护交付与资金状态及回款/开票/质保金执行记录。">
-          {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes?new=1")}>+ 新建报价</button>}
+          {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes/new/template")}>+ 新建报价</button>}
         </PageHead>
         <Kpis items={[["待确认合同/订单", d.orders_pending, "确认后自动建立执行节点"], ["质保金 7 天内到期/逾期", d.finance_retention_due ?? 0, "含逾期未收质保金"], ["收款/开票异常合同", d.finance_anomalies ?? 0, "超收或超开票需核查"], ["已确认业绩", d.performance_confirmed, "安全视图（无金额）"]]} />
         <div className="split">
@@ -191,7 +191,7 @@ export default function Dashboard() {
       <PageHead k={leader ? "MANAGEMENT OVERVIEW" : "BUSINESS ASSISTANT"} title={leader ? "经营与项目总览" : "商务协作工作台"} sub={leader ? "全部业务、异常项目、确认与撤销、业绩汇总、出具主体与公开案例管理" : "待报价与即将过期报价、合同确认、执行节点、业绩补录"}>
         {can("user.manage") && <Link className="btn" to="/settings">系统管理与账号 →</Link>}
         {can("project.create") && <button className="btn" onClick={() => nav("/projects?new=1")}>+ 创建项目</button>}
-        {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes?new=1")}>+ 新建报价</button>}
+        {can("quote.access") && <button className="btn primary" onClick={() => nav("/quotes/new/template")}>+ 新建报价</button>}
       </PageHead>
       <Kpis items={[
         ["草稿报价", d.quotes_draft, `共 ${d.quote_count} 份报价`],

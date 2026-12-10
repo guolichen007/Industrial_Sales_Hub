@@ -82,6 +82,8 @@ def make_quote(client_for, base):
             # R02-03：新口径行编辑拒绝旧 discount_rate 参数（折扣经 apply-discount 一次性改价）
             # R03-01：新增产品行需明确录入含税单价以确认价格
             body = {"product": base["prods"][pidx].id, "qty": qty, "unit_price": str(base["prods"][pidx].base_price)}
+            if entity.template_key == "C":
+                body["part_location"] = "行走机构"
             if disc not in ("0", "0.00", 0, None):
                 r = c.post(f"/api/quote-revisions/{rid}/lines/", {**body, "discount_rate": disc}, format="json")
                 assert r.status_code == 400, r.content  # 旧参数被明确拒绝

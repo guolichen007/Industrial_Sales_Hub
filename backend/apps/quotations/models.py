@@ -102,6 +102,7 @@ class QuoteLine(models.Model):
     supply_option = models.ForeignKey("organizations.BusinessOption", null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
     supply_type = models.CharField("供货产品类型", max_length=60, blank=True)
     model = models.CharField("型号", max_length=80)
+    part_location = models.CharField("润滑部位", max_length=120, blank=True, default="")
     name = models.CharField("名称", max_length=100)
     brand = models.CharField("品牌", max_length=40, blank=True)
     description = models.TextField("技术说明", blank=True)

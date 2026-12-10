@@ -61,7 +61,7 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     # 3) 签收后正式报价成功
     q = asst_c.post("/api/quotations/", {"project": base["p_sales"].id, "recipient": base["accs"][0].id, "legal_entity": ent.id}, format="json").json()
     rid = q["latest"]["id"]
-    asst_c.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1", "unit_price": "10000"}, format="json")
+    asst_c.post(f"/api/quote-revisions/{rid}/lines/", {"product": base["prods"][0].id, "qty": "1", "unit_price": "10000", "part_location": "行走机构"}, format="json")
     assert asst_c.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
 
     # 4) 修改地址后旧签收失效（CONFIG_CHANGED），且旧签收不阻止重新签收（R03.2 直接 PATCH 返回 409 change_request_required）
@@ -118,9 +118,9 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     assert e_ver["signoff"] is None
     assert e_ver["signoff_status"]["status"] == "VERSION_CHANGED"
     assert e_ver["signoff_status"]["previous_version"] == "2026.12-r5"
-    assert e_ver["signoff_status"]["current_version"] == "2026.12-r9"
+    assert e_ver["signoff_status"]["current_version"] == "2026.12-r10"
     # 重签 r9 成功且保留 r5 历史记录
     sha5 = _preview_and_confirm_quote(dual_c, ent.id)
     assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "升级 r9 后重新核对签收", "checklist": list(QUOTE_SIGNOFF_CHECKLIST), "preview_pdf_sha256": sha5}, format="json").status_code == 201
     hist = leader_c.get(f"/api/legal-entities/{ent.id}/signoffs/").json()
-    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r9"}
+    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r10"}

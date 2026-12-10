@@ -13,7 +13,8 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
   const { can } = useAuth();
   const revId = rev.id;
   const grossFinal = rev.pricing_policy === "GROSS_FINAL_V1";
-  // R02-03 / R03.1：未确认且为 0 的单价显示为空，避免误显示为已确认 0 元；空输入不得直接确认零价
+  const isTemplateC = (rev.company_defaults?.template_key || rev.template_key) === "C";
+  // R02-03 / R03.1 / R10：未确认且为 0 的单价显示为空，避免误显示为已确认 0 元；C 模板支持独立润滑部位字段
   const pick = (l: any) => ({
     qty: l.qty,
     multiplier: l.multiplier,
@@ -21,6 +22,7 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
     tax_rate: l.tax_rate,
     remark: l.remark,
     unit: l.unit,
+    part_location: l.part_location || "",
   });
   const [v, setV] = useState(pick(line));
   useEffect(() => setV(pick(line)), [line]);
@@ -67,6 +69,7 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
         <div>
           <b>{line.name}</b> <span className="sub">{line.model}{line.brand && ` · ${line.brand}`}{line.supply_type && ` · ${line.supply_type}`}</span>
           {line.price_confirmed === false && <span className="chip amber" style={{ marginLeft: 6 }}>单价待确认</span>}
+          {isTemplateC && !String(line.part_location || "").trim() && <span className="chip amber" style={{ marginLeft: 6 }}>润滑部位待填</span>}
         </div>
         <div className="rowactions">
           <span className="num" style={{ fontWeight: 700 }}>{line.price_confirmed === false ? "待确认" : money(line.line_gross)}</span>
@@ -108,7 +111,8 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
         {inp("unit_price", grossFinal ? "最终含税单价" : rev.price_basis === "GROSS" ? "含税单价" : "未税单价", grossFinal ? "折扣经“批量折扣”一次性并入" : "")}
         {inp("tax_rate", "税率", "0.13=13%")}
       </div>
-      <div className="lineedit" style={{ gridTemplateColumns: "3fr 1fr 1fr" }}>
+      <div className="lineedit" style={{ gridTemplateColumns: isTemplateC ? "2fr 2fr 1fr 1fr" : "3fr 1fr 1fr" }}>
+        {isTemplateC && inp("part_location", "润滑部位 *", "C模板正式生成必填")}
         {inp("remark", "行备注")}
         <div><label>未税金额</label><div className="num" style={{ padding: "10px 0" }}>{money(line.line_net)}</div></div>
         <div><label>税额</label><div className="num" style={{ padding: "10px 0" }}>{money(line.line_tax)}</div></div>
@@ -134,13 +138,13 @@ function ProductPicker({ onPick, onQuickCreate, onClose }: { onPick: (id: number
 }
 
 /** 临时行/手工行表单：默认“同时存入产品库”（自动生成 SKU，只需类别与基础身份），取消勾选则只加入本报价（不入库）。 */
-function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }: { revId: number; lockVersion: number; onSavedProduct: (id: number) => void; onSaved: () => void; onClose: () => void }) {
+function CustomLineForm({ revId, lockVersion, isTemplateC, onSavedProduct, onSaved, onClose }: { revId: number; lockVersion: number; isTemplateC?: boolean; onSavedProduct: (id: number) => void; onSaved: () => void; onClose: () => void }) {
   const { notify, fail } = useToast();
   const [busy, setBusy] = useState(false);
   const [sync, setSync] = useState(false);
   const [rid] = useState(newRequestId);
   const [cats] = useLoad(() => get<any[]>("/product-categories/"), []);
-  const f = useForm({ name: "", model: "", qty: "1", unit: "项", unit_price: "", remark: "", category: "" });
+  const f = useForm({ name: "", model: "", part_location: "", qty: "1", unit: "项", unit_price: "", remark: "", category: "" });
   const save = async () => {
     if (busy) return;
     setBusy(true);
@@ -153,7 +157,7 @@ function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }
         const o = await post<any>("/quotations/quick-create-product/", { model: f.v.model || f.v.name, name: f.v.name, category: Number(f.v.category), request_id: rid });
         onSavedProduct(o.id);
       } else {
-        const body: any = { name: f.v.name, model: f.v.model || "—", qty: f.v.qty, unit: f.v.unit, remark: f.v.remark, expected_version: lockVersion };
+        const body: any = { name: f.v.name, model: f.v.model || "—", part_location: f.v.part_location || "", qty: f.v.qty, unit: f.v.unit, remark: f.v.remark, expected_version: lockVersion };
         if (f.v.unit_price !== "") body.unit_price = f.v.unit_price;
         await post(`/quote-revisions/${revId}/lines/`, body);
         onSaved();
@@ -175,6 +179,7 @@ function CustomLineForm({ revId, lockVersion, onSavedProduct, onSaved, onClose }
           <Field label="类别 *" full><select className="select" {...f.bind("category")}><option value="">请选择</option>{(cats || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         )}
         <Field label="型号"><input className="input" {...f.bind("model")} /></Field>
+        {isTemplateC && <Field label="润滑部位" hint="科莱德模板必填"><input className="input" {...f.bind("part_location")} placeholder="例如：行走机构" /></Field>}
         <Field label="数量"><input className="input" {...f.bind("qty")} /></Field>
         <Field label="单位"><input className="input" {...f.bind("unit")} /></Field>
         <Field label="含税单价（元）" hint="留空则标记为待确认单价"><input className="input" {...f.bind("unit_price")} /></Field>
@@ -435,8 +440,32 @@ export default function QuoteEditor() {
           </div>
         </div>
         <div className="grid" style={{ alignContent: "start" }}>
-          <div className="card cardpad" key={`terms-${rev.id}-${rev.status}`}>
-            <div className="sectionhead"><h2>商务条款</h2></div>
+          <div className="card cardpad" key={`terms-${rev.id}-${rev.status}-${rev.lock_version}`}>
+            <div className="sectionhead">
+              <h2>商务条款</h2>
+              {editable && rev.company_defaults && (
+                <button
+                  className="btn mini"
+                  onClick={() => {
+                    if (!confirm(`确认将商务条款、有效期、交货期、付款方式、质保期与发件人恢复为「${rev.company_defaults.legal_entity_short_name}」的公司默认配置？`)) return;
+                    const d = rev.company_defaults;
+                    saveRev({
+                      valid_days: d.valid_days,
+                      delivery_terms: d.delivery_terms,
+                      payment_terms: d.payment_terms,
+                      warranty: d.warranty,
+                      terms: d.terms,
+                      sender_name: d.sender_name,
+                      sender_phone: d.sender_phone,
+                      sender_email: d.sender_email,
+                      show_upper_amount: d.show_upper_amount,
+                    });
+                  }}
+                >
+                  恢复公司默认
+                </button>
+              )}
+            </div>
             <div className="fieldset" style={{ gridTemplateColumns: "1fr 1fr" }}>
               <Field label="发件人姓名" hint="对外报价单上的联系人（默认为出具主体配置；实际操作用户仍记录在审计中）"><input className="input" disabled={!editable} defaultValue={rev.sender_name} onBlur={(e) => e.target.value !== (rev.sender_name || "") && saveRev({ sender_name: e.target.value })} /></Field>
               <Field label="发件人电话"><input className="input" disabled={!editable} defaultValue={rev.sender_phone} onBlur={(e) => e.target.value !== (rev.sender_phone || "") && saveRev({ sender_phone: e.target.value })} /></Field>
@@ -449,10 +478,16 @@ export default function QuoteEditor() {
               <Field label="付款方式" full><input className="input" disabled={!editable} defaultValue={rev.payment_terms} onBlur={(e) => e.target.value !== rev.payment_terms && saveRev({ payment_terms: e.target.value })} placeholder="例如：预付 30%，发货前付清" /></Field>
               <Field label="其他条款（每行一条）" full><textarea className="input textarea" style={{ minHeight: 110 }} disabled={!editable} defaultValue={rev.terms} onBlur={(e) => e.target.value !== rev.terms && saveRev({ terms: e.target.value })} /></Field>
               <Field label="备注" full><textarea className="input textarea" disabled={!editable} defaultValue={rev.remark} onBlur={(e) => e.target.value !== rev.remark && saveRev({ remark: e.target.value })} /></Field>
-              <Field label="参考铜价（手工录入，仅印刷）" full><input className="input" disabled={!editable} defaultValue={rev.ref_copper_price} placeholder="例如：1# 电解铜 78,500 元/吨" onBlur={(e) => e.target.value !== rev.ref_copper_price && saveRev({ ref_copper_price: e.target.value })} /></Field>
-              <Field label="参考汇率"><input className="input" disabled={!editable} defaultValue={rev.ref_exchange_rate} placeholder="例如：USD/CNY 7.12" onBlur={(e) => e.target.value !== rev.ref_exchange_rate && saveRev({ ref_exchange_rate: e.target.value })} /></Field>
-              <Field label="参考值有效期至"><input className="input" type="date" disabled={!editable} defaultValue={rev.ref_valid_until || ""} onBlur={(e) => e.target.value !== (rev.ref_valid_until || "") && saveRev({ ref_valid_until: e.target.value || null })} /></Field>
-              <label className="chk formfield full"><input type="checkbox" disabled={!editable} checked={rev.show_upper_amount} onChange={(e) => saveRev({ show_upper_amount: e.target.checked })} />报价单显示大写金额</label>
+              {(rev.company_defaults?.template_key || rev.template_key) === "A" && (
+                <>
+                  <Field label="参考铜价（手工录入，仅印刷）" full><input className="input" disabled={!editable} defaultValue={rev.ref_copper_price} placeholder="例如：1# 电解铜 78,500 元/吨" onBlur={(e) => e.target.value !== rev.ref_copper_price && saveRev({ ref_copper_price: e.target.value })} /></Field>
+                  <Field label="参考汇率"><input className="input" disabled={!editable} defaultValue={rev.ref_exchange_rate} placeholder="例如：USD/CNY 7.12" onBlur={(e) => e.target.value !== rev.ref_exchange_rate && saveRev({ ref_exchange_rate: e.target.value })} /></Field>
+                  <Field label="参考值有效期至"><input className="input" type="date" disabled={!editable} defaultValue={rev.ref_valid_until || ""} onBlur={(e) => e.target.value !== (rev.ref_valid_until || "") && saveRev({ ref_valid_until: e.target.value || null })} /></Field>
+                </>
+              )}
+              {(rev.company_defaults?.template_key || rev.template_key) !== "A" && (
+                <label className="chk formfield full"><input type="checkbox" disabled={!editable} checked={rev.show_upper_amount} onChange={(e) => saveRev({ show_upper_amount: e.target.checked })} />报价单显示大写金额</label>
+              )}
             </div>
           </div>
           <div className="card cardpad">
@@ -488,7 +523,7 @@ export default function QuoteEditor() {
       {presetOpen && <SavePresetModal rev={rev} onClose={() => setPresetOpen(false)} />}
       {pickModal === "pick" && <ProductPicker onPick={addLine} onQuickCreate={() => setPickModal("quick-product")} onClose={() => setPickModal(null)} />}
       {pickModal === "quick-product" && <QuickProductForm onSaved={(o) => addLine(o.id)} onClose={() => setPickModal("pick")} />}
-      {pickModal === "custom" && <CustomLineForm revId={rev.id} lockVersion={rev.lock_version} onSavedProduct={addLine} onSaved={() => get(`/quote-revisions/${rev.id}/`).then(setRev).catch(fail)} onClose={() => setPickModal(null)} />}
+      {pickModal === "custom" && <CustomLineForm revId={rev.id} lockVersion={rev.lock_version} isTemplateC={(rev.company_defaults?.template_key || rev.template_key) === "C"} onSavedProduct={addLine} onSaved={() => get(`/quote-revisions/${rev.id}/`).then(setRev).catch(fail)} onClose={() => setPickModal(null)} />}
       {assignOpen && (
         <Modal title="关联项目（补关联真实项目）" onClose={() => setAssignOpen(false)}>
           <SearchSelect

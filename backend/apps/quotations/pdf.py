@@ -40,7 +40,16 @@ from apps.common import pdfkit
 from apps.common.money import D, rmb_upper
 from apps.common.pdfkit import draw_mixed, make_numbered_canvas, mx, register_fonts, wrap_mixed_text
 
-TEMPLATE_VERSION = "2026.12-r9"  # R03.2 最终收口版：跨列技术说明行（SPAN）、高度驱动分页、按行分块零拆行与多台四口径标注
+from .templates_spec import (
+    DEFAULT_INTRO_B,
+    assemble_terms_a,
+    assemble_terms_bc,
+    assemble_terms_for_template,
+    c_part_location,
+    sanitize_footer_note,
+)
+
+TEMPLATE_VERSION = "2026.12-r10"  # R10 三家公司原始 Excel 保真版：A/B/C 独立版式、条款组装、润滑部位独立列、三套脱敏 Excel 与独立模板选择页
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
@@ -267,23 +276,12 @@ def _reference_line(ctx, include_copper):
     return [Paragraph(mx("；".join(parts) + "。上述参考值仅作报价依据说明，价格以本报价单所列为准。"), ctx.small), Spacer(1, 2 * mm)]
 
 
-def _terms(snap, header_has_commercial=False):
-    """条款：交货期/付款/质保/有效期 + 自由条款（每行一条），保持样张“注：1. …”的编号习惯。
-    header_has_commercial=True（模板 A：抬头已有交货/付款/质保/有效期字段）时只输出自由条款，避免重复。"""
-    out = []
-    terms_text = [x.strip() for x in (snap.get("terms") or "").splitlines() if x.strip()]
-    if header_has_commercial:
-        return terms_text
-    joined = "".join(terms_text)
-    if snap.get("delivery_terms") and "交货" not in joined:
-        out.append(f"交货期：{snap['delivery_terms']}")
-    if snap.get("payment_terms") and "付款" not in joined:
-        out.append(f"付款方式：{snap['payment_terms']}")
-    if snap.get("warranty") and "质保" not in joined:
-        out.append(f"质保期：{snap['warranty']}")
-    if "有效期" not in joined:
-        out.append(f"报价有效期：自报价日期起 {snap['valid_days']} 天。")
-    return out + terms_text
+def _terms(snap, header_has_commercial=False, template_key=None):
+    """R10 公司模板专用条款组装器：
+    - A：完整英文自由条款（General / Exchange rate / Metal Price）；
+    - B / C：固定公司条款与本次报价动态交货/付款/有效期/质保字段实时组合，杜绝改了字段条款仍残留旧值。"""
+    tk = template_key or snap.get("template_key") or ("A" if header_has_commercial else "B")
+    return assemble_terms_for_template(snap, tk)
 
 
 def _contact(snap):
@@ -330,9 +328,8 @@ def _build_a(ctx, W):
                             ("LINEBELOW", (0, 0), (-1, -2), 0.25, colors.HexColor("#d5dbe2")),
                             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 1.4 if ctx.compact else 2.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.4 if ctx.compact else 2.2), ("LEFTPADDING", (0, 0), (-1, -1), 1)]))
     story += [it, Spacer(1, 2 * mm)] + _reference_line(ctx, include_copper=False) + [Spacer(1, 2 * mm)]
-    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     hdr = ["项号\nItem", "产品名称\nProduct", "规格型号\nSpecification  Model", "描述说明\nDescription", "数量\nQty.", "单位\nUnit",
-           "含税单价\nTax-incl. Price" if gross_final else "单价\nUnit Price", "含税总价\nTax-incl. Total" if gross_final else "总价\nTotal Price"]
+           "单价\nUnit Price", "总价\nTotal Price"]
     cols = [11 * mm, 30 * mm, 33 * mm, None, 16 * mm, 12 * mm, 22 * mm, 26 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=False) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=False) for ln in snap["lines"]]
@@ -376,18 +373,26 @@ def _build_a(ctx, W):
         st.append(("BACKGROUND", (0, sr), (-1, sr), colors.HexColor("#fafbfd")))
     lt.setStyle(TableStyle(st))
     story.append(lt)
-    story += _totals_block(ctx, W, label_total="总价：", show_upper=snap.get("show_upper_amount"))
-    # 英文商务条款（原文由主体默认条款提供，每行一条；空行分段）
+    t = snap["totals"]
+    story += _totals_block(ctx, W, items=[("总价：", ctx.fmt_amount(t["gross"], default_compact=False))], show_upper=False)
+    # 英文商务条款（三段英文 General / Exchange rate / Metal Price + 公司英文名与地址落款）
     tst = ParagraphStyle("tc", parent=ctx.base, fontSize=8.4, leading=11.4)
-    block = [Spacer(1, 4 * mm), ctx.p("Terms and conditions:", ctx.bold)]
-    for line in _terms(snap, header_has_commercial=True):
-        block.append(Paragraph(mx(line), tst))
+    tst_link = ParagraphStyle("tcl", parent=tst, textColor=ctx.palette["a"])
+    terms_lines = assemble_terms_a(snap)
+    term_paras = []
+    for line in terms_lines:
+        st_l = tst_link if line.lower().startswith(("http://", "https://")) else tst
+        term_paras.append(Paragraph(mx(line), st_l))
     if snap.get("remark"):
-        block.append(Paragraph(mx("Remark / 备注：" + snap["remark"]), tst))
-    story.append(KeepTogether(block))
-    tail = [x for x in [ent.get("name_en"), (("Address: " + ent["address_en"]) if ent.get("address_en") else "")] if x]
-    if tail:
-        story += [Spacer(1, 3 * mm)] + [Paragraph(mx(x), tst) for x in tail]
+        term_paras.append(Paragraph(mx("Remark / 备注：" + snap["remark"]), tst))
+    tail_paras = [Paragraph(mx(x), tst) for x in [ent.get("name_en"), (("Address: " + ent["address_en"]) if ent.get("address_en") else "")] if x]
+    block = [Spacer(1, 4 * mm), ctx.p("Terms and conditions:", ctx.bold)] + term_paras
+    if tail_paras:
+        block += [Spacer(1, 3 * mm)] + tail_paras
+    if len(block) <= 18:
+        story.append(KeepTogether(block))
+    else:
+        story += block[:-3] + [KeepTogether(block[-3:])]
     return story
 
 
@@ -407,10 +412,10 @@ def _build_b(ctx, W):
         text_block.append(Paragraph(mx(ent["name_en"], bold=True), en))
     if logo_right:
         head = Table([[text_block, logo or ""]], colWidths=[W * 0.58, W * 0.42])
-        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, LINE), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LINEBELOW", (0, 0), (-1, 0), 1.4, ctx.palette["b"]), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
     else:
         head = Table([[logo or "", text_block]], colWidths=[W * 0.42, W * 0.58])
-        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LINEBELOW", (0, 0), (-1, 0), 0.8, LINE), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LINEBELOW", (0, 0), (-1, 0), 1.4, ctx.palette["b"]), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
     story.append(head)
     if ctx.trial:
         story += [Spacer(1, 1 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", size=12)
@@ -426,11 +431,10 @@ def _build_b(ctx, W):
     it = Table(data, colWidths=[13 * mm, W * 0.5 - 13 * mm, 13 * mm, W * 0.5 - 13 * mm])
     it.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
     story += [Spacer(1, 1.5 * mm), it, Spacer(1, 4 * mm)]
-    intro = Table([[ctx.p(ent.get("intro_text") or "感谢您对我公司产品的关注，有关报价如下："), ctx.p(f"币种：{ent.get('currency_label') or '人民币（元）'}", ctx.cell_r)]], colWidths=[W * 0.7, W * 0.3])
+    intro = Table([[ctx.p(ent.get("intro_text") or DEFAULT_INTRO_B), ctx.p(f"币种：{ent.get('currency_label') or '人民币（元）'}", ctx.cell_r)]], colWidths=[W * 0.7, W * 0.3])
     intro.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
-    story += [intro, Spacer(1, 2 * mm)] + _reference_line(ctx, include_copper=True)
-    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
-    hdr = ["序号", "名称", "规格、型号", "数量", "单位", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
+    story += [intro, Spacer(1, 2 * mm)]
+    hdr = ["序号", "名称", "规格、型号", "数量", "单位", "单价", "总价", "备注"]
     cols = [12 * mm, 30 * mm, None, 15 * mm, 13 * mm, 24 * mm, 27 * mm, 22 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
@@ -505,9 +509,16 @@ def _build_b(ctx, W):
         st.append(("NOSPLIT", (0, ns_a), (-1, ns_b)))
     lt.setStyle(TableStyle(st))
     story.append(lt)
-    story += _totals_block(ctx, W, label_total="合计：", show_upper=True, upper_left=True, compact_numbers=True)
-    story += _note_block(ctx, W)
-    story += [Spacer(1, 6 * mm), ctx.p("此致"), Spacer(1, 4 * mm), Paragraph(mx(ent["name"]), ParagraphStyle("sg", parent=ctx.base, leftIndent=12 * mm))]
+    t = snap["totals"]
+    totals_flow = _totals_block(ctx, W, items=[("合计：", ctx.fmt_amount(t["gross"], default_compact=True))], show_upper=True, upper_left=True)
+    notes_flow = _note_block(ctx, W, template_key="B")
+    sign_block = [Spacer(1, 6 * mm), ctx.p("此致"), Spacer(1, 4 * mm), Paragraph(mx(ent["name"]), ParagraphStyle("sg", parent=ctx.base, leftIndent=12 * mm))]
+    if notes_flow and len(assemble_terms_bc(snap, "B")) <= 8:
+        story += totals_flow + [KeepTogether(notes_flow + sign_block)]
+    elif len(notes_flow) >= 2:
+        story += totals_flow + notes_flow[:-2] + [KeepTogether(notes_flow[-2:] + sign_block)]
+    else:
+        story += totals_flow + notes_flow + [KeepTogether(sign_block)]
     return story
 
 
@@ -548,10 +559,9 @@ def _build_c(ctx, W):
     it = Table(info, colWidths=[24 * mm, W * 0.62 - 24 * mm, 20 * mm, W * 0.38 - 20 * mm])
     it.setStyle(TableStyle([("SPAN", (2, 1), (3, 1)), ("SPAN", (2, 2), (3, 2)), ("SPAN", (2, 3), (3, 3)), ("SPAN", (2, 4), (3, 4)),
                             ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
-    story += [it, Spacer(1, 3 * mm)] + _reference_line(ctx, include_copper=True)
-    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
+    story += [it, Spacer(1, 3 * mm)]
     col3_label = ctx.product_column_label or (snap["part_label"] if snap.get("part_label") is not None else "润滑部位")
-    hdr = ["序号", "名称", col3_label, "单位", "数量", "含税单价" if gross_final else "单价", "含税总价" if gross_final else "总价", "备注"]
+    hdr = ["序号", "名称", col3_label, "单位", "数量", "单价", "总价", "备注"]
     cols = [11 * mm, 32 * mm, None, 12 * mm, 18 * mm, 21 * mm, 23 * mm, 24 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
@@ -569,7 +579,7 @@ def _build_c(ctx, W):
         rmk_para = ctx.p_fit(rmk_full, _eff_c[7] - 12, ctx.cell_c)
         use_span_c = bool(rmk_full) and ctx.para_height(rmk_para, _eff_c[7] - 12) > 38.0
         name_p = ctx.p_fit(ln["name"], _eff_c[1] - 12, ctx.cell_c)
-        model_p = ctx.p_fit(ln["model"], _eff_c[2] - 12, ctx.cell_c)
+        loc_p = ctx.p_fit(c_part_location(ln), _eff_c[2] - 12, ctx.cell_c)
         if use_span_c and ctx.show_c_description and ln.get("description"):
             main_rmk_p = ctx.p_fit(rmk_short or "详见下方说明", _eff_c[7] - 12, ctx.small)
             span_text_c = ln["description"]
@@ -581,20 +591,19 @@ def _build_c(ctx, W):
             span_text_c = ""
         rh = max(
             ctx.para_height(name_p, _eff_c[1] - 12),
-            ctx.para_height(model_p, _eff_c[2] - 12),
+            ctx.para_height(loc_p, _eff_c[2] - 12),
             ctx.para_height(main_rmk_p, _eff_c[7] - 12),
         ) + 2 * pad_c
         span_chunks = ctx.fit_chunks(span_text_c, span_w_c, ctx.small, max_lines_per_chunk=8) if span_text_c else []
         sub_h = sum(ctx.para_height(p_obj, span_w_c) + 2 * pad_c for p_obj in span_chunks)
         est_heights.append(rh + sub_h)
-        line_plans.append((name_p, model_p, main_rmk_p, span_chunks, rh))
-    total_est_h = sum(est_heights)
-    allow_global_merge = total_est_h <= 145 * mm
+        line_plans.append((name_p, loc_p, main_rmk_p, span_chunks, rh))
+    # R10：长清单情况下仍应保留每组同名连续产品合并，仅对单组高度设置安全上限，不因总表长而整体取消合并
     spans, span_rows_c, prev, start, group_h = [], [], None, None, 0.0
-    for i, (ln, (name_p, model_p, main_rmk_p, span_chunks, rh)) in enumerate(zip(snap["lines"], line_plans), 1):
+    for i, (ln, (name_p, loc_p, main_rmk_p, span_chunks, rh)) in enumerate(zip(snap["lines"], line_plans), 1):
         r = len(rows)
-        same = allow_global_merge and not span_chunks and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
-        rows.append([ctx.p(i, ctx.cell_c), "" if same else name_p, model_p, ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
+        same = not span_chunks and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
+        rows.append([ctx.p(i, ctx.cell_c), "" if same else name_p, loc_p, ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
                      ctx.p(ln["qty_total"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
@@ -627,12 +636,17 @@ def _build_c(ctx, W):
         st.append(("BACKGROUND", (0, sr), (-1, sr), colors.HexColor("#fafbfd")))
     lt.setStyle(TableStyle(st))
     story.append(lt)
-    totals_flow = _totals_block(ctx, W, label_total="合计：", show_upper=True, upper_left=True, compact_numbers=True)
-    notes_flow = _note_block(ctx, W)
+    t = snap["totals"]
+    hq = int(snap.get("host_qty") or 1)
+    c_totals = [("合计：", ctx.fmt_amount(t["set_gross"], default_compact=True))]
+    if hq > 1:
+        c_totals.append((f"{hq}{snap.get('host_label') or '台'}总计：", ctx.fmt_amount(t["gross"], default_compact=True)))
+    totals_flow = _totals_block(ctx, W, items=c_totals, show_upper=True, upper_left=True)
+    notes_flow = _note_block(ctx, W, template_key="C")
     sign = Table([["", ctx.p(ent["name"])], ["", ctx.p(snap["quote_date"])]], colWidths=[W * 0.62, W * 0.38])
     sign.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
     # 避免末尾仅公司名与日期孤立占满一页：常规条款整体分组；条款较多时将末 2 条与落款绑定；无条款时将合计末项与落款绑定
-    if notes_flow and len(_terms(snap)) <= 8:
+    if notes_flow and len(assemble_terms_bc(snap, "C")) <= 8:
         story += totals_flow + [KeepTogether(notes_flow + [Spacer(1, 6 * mm), sign])]
     elif len(notes_flow) >= 2:
         story += totals_flow + notes_flow[:-2] + [KeepTogether(notes_flow[-2:] + [Spacer(1, 6 * mm), sign])]
@@ -652,29 +666,12 @@ def _c_remark(ln, show_desc=False):
 
 
 # ============================================================ 共用：合计、大写、注
-def _totals_block(ctx, W, label_total, show_upper, upper_left=False, compact_numbers=False):
+def _totals_block(ctx, W, items, show_upper=False, upper_left=False):
+    """R10：接收各公司模板明确指定的汇总项目列表 items=[(label, formatted_amount), ...]，
+    不再由全局 GROSS_FINAL_V1 自动覆盖客户可见标签。保留动态列宽 + 单行字号适配（F-1）。"""
     snap = ctx.snap
     t = snap["totals"]
-    fmt = lambda v: ctx.fmt_amount(v, default_compact=compact_numbers)
-    hq = int(snap.get("host_qty") or 1)
-    # 先把右列金额字符串集中，用于“动态列宽 + 有限字号缩放”的单行适配（F-1）
-    spec = []
-    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
-    if snap.get("show_tax_breakdown"):
-        # 多台情况下明确区分单套未税、单套税额、单套含税、整单含税口径
-        spec.append(("单套未税合计：" if hq > 1 else "未税合计：", fmt(t["set_net"])))
-        spec.append(("单套税额：" if hq > 1 else "税额：", fmt(t["set_tax"])))
-        if not gross_final:
-            label_total = label_total.rstrip("：") + "（含税）："
-    if gross_final:
-        # R02-03 / R03.2-FINAL-CLOSURE：多台报价清晰区分「单套含税合计」与「N台含税总计」
-        label_total = ("单套含税" if hq > 1 else "含税") + label_total
-    elif hq > 1:
-        label_total = "单套" + label_total
-    spec.append((label_total, fmt(t["set_gross"])))
-    if hq > 1:
-        tot_lbl = f"{hq}{snap.get('host_label') or '台'}{'含税' if gross_final else ''}总计："
-        spec.append((tot_lbl, fmt(t["gross"])))
+    spec = list(items)
 
     base = ctx.bold_r.fontSize
     amounts = [a for _lbl, a in spec]
@@ -703,8 +700,8 @@ def _totals_block(ctx, W, label_total, show_upper, upper_left=False, compact_num
     return out
 
 
-def _note_block(ctx, W):
-    items = _terms(ctx.snap)
+def _note_block(ctx, W, template_key="B"):
+    items = assemble_terms_bc(ctx.snap, template_key)
     if ctx.snap.get("remark"):
         items.append("备注：" + ctx.snap["remark"])
     rows = [[ctx.p(f"{i}", ctx.cell_c), ctx.p(x)] for i, x in enumerate(items, 1)]
@@ -762,7 +759,8 @@ def render_quote_pdf(snap: dict) -> bytes:
     W = A4[0] - 28 * mm
     story = BUILDERS.get(snap["template_key"], _build_a)(ctx, W)
     footer = f"{ent.get('short_name') or ent['name']} · {snap['code']} · 模板 {snap['template_key']}/{TEMPLATE_VERSION}"
-    footer += " · 试用（未签收）" if ctx.trial else (f" · {ent.get('footer_note')}" if ent.get("footer_note") else "")
+    clean_footer = sanitize_footer_note(ent.get("footer_note") or "")
+    footer += " · 试用（未签收）" if ctx.trial else (f" · {clean_footer}" if clean_footer else "")
     canvas_cls = make_numbered_canvas(footer, ctx.F)
     if ctx.watermark:
         canvas_cls = _mark_canvas(canvas_cls, ctx.F, ctx.watermark)

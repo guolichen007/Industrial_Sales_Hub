@@ -10,6 +10,7 @@ import Customers from "./pages/Customers";
 import Products from "./pages/Products";
 import Quotes from "./pages/Quotes";
 import QuoteEditor from "./pages/QuoteEditor";
+import QuoteTemplateSelect from "./pages/QuoteTemplateSelect";
 import Execution from "./pages/Execution";
 import Contracts from "./pages/Contracts";
 import Performance from "./pages/Performance";
@@ -200,6 +201,7 @@ export default function App() {
             <Route path="/products" element={<Guard cap="product.write"><Products /></Guard>} />
             <Route path="/inquiries" element={<Navigate to="/quotes" replace />} />
             <Route path="/quotes" element={<Guard cap="quote.access"><Quotes /></Guard>} />
+            <Route path="/quotes/new/template" element={<Guard cap="quote.access"><QuoteTemplateSelect /></Guard>} />
             <Route path="/quotes/:id" element={<Guard cap="quote.access"><QuoteEditor /></Guard>} />
             <Route path="/execution" element={<Guard cap="project.read"><Execution /></Guard>} />
             <Route path="/contracts" element={<Guard cap="contract.doc"><Contracts /></Guard>} />

@@ -122,7 +122,7 @@ function UserForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
 function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSaved: () => void }) {
   const { notify, fail } = useToast();
   const { can } = useAuth();
-  const keys = ["name", "short_name", "name_en", "address", "address_en", "phone", "fax", "email", "website", "tax_no", "bank_name", "bank_account", "currency_label", "quote_title", "intro_text", "footer_note", "default_terms", "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email"] as const;
+  const keys = ["name", "short_name", "name_en", "address", "address_en", "phone", "fax", "email", "website", "tax_no", "bank_name", "bank_account", "currency_label", "quote_title", "intro_text", "footer_note", "default_valid_days", "default_delivery_terms", "default_payment_terms", "default_warranty", "default_terms", "quote_prefix", "default_sender_name", "default_sender_phone", "default_sender_email"] as const;
   const [reqs, reloadReqs] = useLoad(() => get<any[]>(`/legal-entities/${e.id}/change-requests/`), [e.id]);
   const [activeCr, setActiveCr] = useState<any>(null);
   const [fvals, setFvals] = useState<Record<string, string>>(Object.fromEntries(keys.map((k) => [k, e[k] || ""])));
@@ -267,7 +267,9 @@ function EntityForm({ e, onClose, onSaved }: { e: any; onClose: () => void; onSa
   };
 
   const L: Record<string, string> = { name: "公司全称（中文）", short_name: "简称", name_en: "英文全称", address: "地址（中文，可多行）", address_en: "英文地址（可多行）", phone: "电话", fax: "传真", email: "邮箱", website: "网址",
-    tax_no: "税号", bank_name: "开户行", bank_account: "账号", currency_label: "币种说明", quote_title: "报价单标题", intro_text: "开头语", footer_note: "页脚说明", default_terms: "默认商务条款（每行一条）",
+    tax_no: "税号", bank_name: "开户行", bank_account: "账号", currency_label: "币种说明", quote_title: "报价单标题", intro_text: "开头语", footer_note: "页脚说明",
+    default_valid_days: "默认有效期（天）", default_delivery_terms: "默认交货期", default_payment_terms: "默认付款方式", default_warranty: "默认质保期",
+    default_terms: "默认商务条款（每行一条）",
     quote_prefix: "报价编号前缀", default_sender_name: "默认发件人姓名", default_sender_phone: "默认发件人电话", default_sender_email: "默认发件人邮箱" };
   const multi = new Set(["default_terms", "address", "address_en"]);
   const editable = !activeCr || activeCr.status === "DRAFT";

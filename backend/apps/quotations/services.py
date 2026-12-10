@@ -161,7 +161,7 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
             pct = format((D(ln.discount_rate) * 100).normalize(), "f")
             note = "；".join(x for x in [note, f"优惠：{pct}%"] if x)
         lines.append({
-            "model": ln.model, "name": ln.name, "brand": ln.brand, "description": ln.description,
+            "model": ln.model, "part_location": ln.part_location or "", "name": ln.name, "brand": ln.brand, "description": ln.description,
             "supply_option_id": ln.supply_option_id, "supply_type": ln.supply_type or "",
             "price_confirmed": bool(ln.price_confirmed),
             "params_shown": shown, "unit": ln.unit, "qty": _s(ln.qty), "multiplier": _s(ln.multiplier), "qty_total": _qty_text(ln), "unit_price": _s(ln.unit_price),
@@ -187,7 +187,8 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
         "pricing_policy": rev.pricing_policy,
         "show_tax_breakdown": (not gross_basis) or bool(ent.show_tax_columns),
         "legal_entity": {k: getattr(ent, k) for k in ["code", "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax", "email", "tax_no", "bank_name", "bank_account",
-                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "layout_config"]},
+                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "layout_config",
+                                                       "default_terms", "default_valid_days", "default_delivery_terms", "default_payment_terms", "default_warranty"]},
         "layout_config": dict(ent.layout_config or {}),
         "recipient": {"id": q.recipient_id, "name": q.recipient.name},
         "recipient_contact": {"name": c.name, "position": c.position, "mobile": c.mobile, "phone": c.phone, "email": c.email} if c else None,
@@ -263,6 +264,14 @@ def generate_revision(rev_id: int, user, trial: bool = False) -> QuoteRevision:
                     code="unconfirmed_price",
                     http_status=400,
                 )
+            if ent.template_key == "C":
+                missing_loc = [i for i, ln in enumerate(lines_mem, 1) if not (ln.part_location or "").strip()]
+                if missing_loc:
+                    raise BusinessError(
+                        f"科莱德模板（C）第 {', '.join(map(str, missing_loc))} 行尚未填写润滑部位，请补充后再生成正式 PDF。",
+                        code="part_location_required",
+                        http_status=400,
+                    )
         for ln in lines_mem:
             recalc_line(ln, rev.price_basis, rev.pricing_policy)
         t = compute_totals(lines_mem, rev.host_qty)
@@ -331,29 +340,30 @@ def create_next_revision(quote: Quote, user, source_revision_id=None) -> QuoteRe
             raise BusinessError("只能从已冻结（已生成）的历史版本复制。", code="not_frozen", http_status=400)
     else:
         source = latest
+    ent = quote.legal_entity
     new = QuoteRevision.objects.create(
         quote=quote,
         version=(latest.version + 1) if latest else 1,
         quote_date=timezone.localdate(),
-        valid_days=source.valid_days if source else 30,
-        delivery_terms=source.delivery_terms if source else "",
-        payment_terms=source.payment_terms if source else "",
-        terms=source.terms if source else quote.legal_entity.default_terms,
+        valid_days=source.valid_days if source else (ent.default_valid_days or 30),
+        delivery_terms=source.delivery_terms if source else (ent.default_delivery_terms or ""),
+        payment_terms=source.payment_terms if source else (ent.default_payment_terms or ""),
+        terms=source.terms if source else ent.default_terms,
         remark=source.remark if source else "",
-        show_upper_amount=source.show_upper_amount if source else True,
+        show_upper_amount=source.show_upper_amount if source else (ent.template_key != "A"),
         ref_copper_price=source.ref_copper_price if source else "",
         ref_exchange_rate=source.ref_exchange_rate if source else "",
         ref_valid_until=source.ref_valid_until if source else None,
         ref_note=source.ref_note if source else "",
-        warranty=source.warranty if source else "",
+        warranty=source.warranty if source else (ent.default_warranty or ""),
         host_qty=source.host_qty if source else 1,
         host_label=source.host_label if source else "",
-        price_basis=quote.legal_entity.price_basis,
+        price_basis=ent.price_basis,
         # R02-03：新版本继承来源发件人（可再改）与定价策略
         pricing_policy=source.pricing_policy if source else QuoteRevision.PRICING_GROSS_FINAL,
-        sender_name=source.sender_name if source else "",
-        sender_phone=source.sender_phone if source else "",
-        sender_email=source.sender_email if source else "",
+        sender_name=source.sender_name if source else ent.default_sender_name,
+        sender_phone=source.sender_phone if source else ent.default_sender_phone,
+        sender_email=source.sender_email if source else ent.default_sender_email,
         created_by=user,
     )
     if source:
@@ -383,6 +393,7 @@ def _clean_preset_line(raw: dict) -> dict:
         "supply_option_id": raw.get("supply_option_id"),
         "supply_type": str(raw.get("supply_type") or "")[:60],
         "model": str(raw.get("model") or "—")[:80],
+        "part_location": str(raw.get("part_location") or "")[:120],
         "name": str(raw.get("name") or "")[:100],
         "brand": str(raw.get("brand") or "")[:40],
         "description": str(raw.get("description") or ""),
@@ -460,6 +471,7 @@ def build_preset_payload_from_revision(rev: QuoteRevision, kind: str) -> dict:
                     "supply_option_id": sl.get("supply_option_id") if "supply_option_id" in sl else (dl.supply_option_id if dl else None),
                     "supply_type": sl.get("supply_type") if "supply_type" in sl else (dl.supply_type if dl else ""),
                     "model": sl.get("model", "—"),
+                    "part_location": sl.get("part_location") if "part_location" in sl else (dl.part_location if dl else ""),
                     "name": sl.get("name", ""),
                     "brand": sl.get("brand", ""),
                     "description": sl.get("description", ""),
@@ -490,6 +502,7 @@ def build_preset_payload_from_revision(rev: QuoteRevision, kind: str) -> dict:
                     "supply_option_id": ln.supply_option_id,
                     "supply_type": ln.supply_type,
                     "model": ln.model,
+                    "part_location": ln.part_location or "",
                     "name": ln.name,
                     "brand": ln.brand,
                     "description": ln.description,
@@ -771,7 +784,19 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
 
     payload = pv.payload or {}
     comm = payload.get("commercial") or {}
-    terms_text = (comm.get("terms") or "") if same_entity else (ent.default_terms or comm.get("terms") or "")
+    if same_entity:
+        eff_valid_days = int(comm.get("valid_days") or ent.default_valid_days or 30)
+        eff_delivery = comm.get("delivery_terms") if comm.get("delivery_terms") is not None else (ent.default_delivery_terms or "")
+        eff_payment = comm.get("payment_terms") if comm.get("payment_terms") is not None else (ent.default_payment_terms or "")
+        eff_warranty = comm.get("warranty") if comm.get("warranty") is not None else (ent.default_warranty or "")
+        terms_text = comm.get("terms") or ""
+    else:
+        # R10 P0：跨公司使用业务模板时，不静默继承来源公司的商务条款与商务默认值，统一加载目标公司默认值
+        eff_valid_days = int(ent.default_valid_days or 30)
+        eff_delivery = ent.default_delivery_terms or ""
+        eff_payment = ent.default_payment_terms or ""
+        eff_warranty = ent.default_warranty or ""
+        terms_text = ent.default_terms or ""
 
     def _create(code):
         q = Quote.objects.create(
@@ -780,13 +805,14 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
         )
         rev = QuoteRevision.objects.create(
             quote=q, version=1, quote_date=timezone.localdate(),
-            valid_days=int(comm.get("valid_days") or 30),
-            delivery_terms=comm.get("delivery_terms") or "",
-            payment_terms=comm.get("payment_terms") or "",
-            warranty=comm.get("warranty") or "",
+            valid_days=eff_valid_days,
+            delivery_terms=eff_delivery,
+            payment_terms=eff_payment,
+            warranty=eff_warranty,
             terms=terms_text,
             host_qty=int(comm.get("host_qty") or 1),
             host_label=comm.get("host_label") or "",
+            show_upper_amount=(ent.template_key != "A"),
             price_basis=ent.price_basis,
             pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
             sender_name=ent.default_sender_name,
@@ -814,7 +840,7 @@ def apply_preset(preset_id: int, data: dict, user, request_id: str = "") -> Quot
                 QuoteLine.objects.create(
                     revision=rev, sort=idx, product_id=pid,
                     supply_option_id=soid, supply_type=ln.get("supply_type") or "",
-                    model=ln.get("model") or "—", name=ln.get("name") or "",
+                    model=ln.get("model") or "—", part_location=ln.get("part_location") or "", name=ln.get("name") or "",
                     brand=ln.get("brand") or "", description=ln.get("description") or "",
                     params=ln.get("params") or [], visible_param_keys=ln.get("visible_param_keys") or [],
                     unit=ln.get("unit") or "台", qty=D(ln.get("qty", "1")),
@@ -871,14 +897,14 @@ def copy_quote_from_revision(source_rev_id: int, data: dict, user) -> Quote:
         )
         rev = QuoteRevision.objects.create(
             quote=q, version=1, quote_date=timezone.localdate(),
-            valid_days=src.valid_days,
-            delivery_terms=src.delivery_terms if same_entity else "",
-            payment_terms=src.payment_terms if same_entity else "",
-            warranty=src.warranty if same_entity else "",
-            terms=src.terms if same_entity else ent.default_terms,
+            valid_days=src.valid_days if same_entity else (ent.default_valid_days or 30),
+            delivery_terms=src.delivery_terms if same_entity else (ent.default_delivery_terms or ""),
+            payment_terms=src.payment_terms if same_entity else (ent.default_payment_terms or ""),
+            warranty=src.warranty if same_entity else (ent.default_warranty or ""),
+            terms=src.terms if same_entity else (ent.default_terms or ""),
             host_qty=src.host_qty,
             host_label=src.host_label,
-            show_upper_amount=src.show_upper_amount,
+            show_upper_amount=src.show_upper_amount if same_entity else (ent.template_key != "A"),
             price_basis=ent.price_basis,
             pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
             sender_name=(src.sender_name or ent.default_sender_name) if same_entity else ent.default_sender_name,
@@ -896,7 +922,7 @@ def copy_quote_from_revision(source_rev_id: int, data: dict, user) -> Quote:
             QuoteLine.objects.create(
                 revision=rev, sort=idx, product_id=ln.product_id,
                 supply_option_id=ln.supply_option_id, supply_type=ln.supply_type,
-                model=ln.model, name=ln.name, brand=ln.brand, description=ln.description,
+                model=ln.model, part_location=ln.part_location or "", name=ln.name, brand=ln.brand, description=ln.description,
                 params=ln.params, visible_param_keys=ln.visible_param_keys,
                 unit=ln.unit, qty=ln.qty, multiplier=ln.multiplier,
                 unit_price=unit_price, price_confirmed=price_confirmed,

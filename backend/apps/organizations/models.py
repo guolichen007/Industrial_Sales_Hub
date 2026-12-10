@@ -122,7 +122,7 @@ class LegalEntity(models.Model):
     price_basis = models.CharField("单价口径", max_length=8, choices=[("NET", "未税单价，逐行计税"), ("GROSS", "含税单价，倒算税额")], default="NET")
     quote_title = models.CharField("报价单标题", max_length=40, default="报　价　单")
     intro_text = models.CharField("开头语", max_length=200, default="感谢贵司的信任与支持，现将相关产品报价如下：")
-    show_tax_columns = models.BooleanField("显示税率/税额列", default=True)
+    show_tax_columns = models.BooleanField("显示税率/税额列", default=False)
     template_verified = models.BooleanField("（已废弃，RC1 勾选）RC2 起以 TemplateSignoff 签收记录为准", default=False)  # 保留列：不做破坏性迁移
     name_en = models.CharField("英文全称", max_length=150, blank=True)
     address_en = models.CharField("英文地址", max_length=250, blank=True)
@@ -138,6 +138,10 @@ class LegalEntity(models.Model):
     bank_name = models.CharField("开户行", max_length=120, blank=True)
     bank_account = models.CharField("账号", max_length=60, blank=True)
     default_terms = models.TextField("默认商务条款", blank=True)
+    default_valid_days = models.PositiveIntegerField("默认有效期(天)", default=30)
+    default_delivery_terms = models.CharField("默认交货期", max_length=200, blank=True)
+    default_payment_terms = models.CharField("默认付款方式", max_length=200, blank=True)
+    default_warranty = models.CharField("默认质保期", max_length=100, blank=True)
     footer_note = models.CharField("页脚说明", max_length=200, blank=True)
     # R02-03：主体独立报价编号前缀与默认发件人（真实值由业务人员配置；历史主体前缀可为空，回退使用 code）
     quote_prefix = models.CharField("报价编号前缀", max_length=10, blank=True, null=True, unique=True)
@@ -174,6 +178,10 @@ class LegalEntity(models.Model):
         "quote_title",
         "intro_text",
         "default_terms",
+        "default_valid_days",
+        "default_delivery_terms",
+        "default_payment_terms",
+        "default_warranty",
         "footer_note",
         "logo_sha256",
         "quote_prefix",

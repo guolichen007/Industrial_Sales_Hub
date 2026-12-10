@@ -223,12 +223,12 @@ def test_template_a_bilingual_spec_layout(client_for, base):
     t = _flat(c.get(f"/api/quote-revisions/{rid}/pdf/").content)
     for s in ["报价单", "QUOTATION", "项目名称/ProjectName", "发往/To", "收件人/Attn", "发件人/Sender", "交货条款/DeliveryTerms", "修订版号/RevisionNo.", "Rev1.0",
               "报价编号/QuotationNo.", "铜价(人民币/吨)/Cu(CNY/Ton)", "110500", "产品品牌/ProductBrand", "演示牌", "货币/Currency", "质保期/WP", "12个月",
-              "付款方式/PaymentTerms", "报价有效期/OfferValidityDays", "报价日期/DateOfOffer", "项号", "Item", "规格型号", "Specification", "描述说明", "Description", "含税单价", "含税总价",  # R02-03：含税表头（r5，中文列名抽取稳定）
+              "付款方式/PaymentTerms", "报价有效期/OfferValidityDays", "报价日期/DateOfOffer", "项号", "Item", "规格型号", "Specification", "描述说明", "Description", "单价", "UnitPrice", "总价", "TotalPrice",
               "3x50mm²", "动力电缆C级阻燃", "Termsandconditions:", "DemoCableEquipment(Example)Co.,Ltd.", "Address:Building0"]:
         assert s in t, s
-    # R02-03：最终含税口径——单价即含税价；610×385.16=234,947.60，740×136.55=101,047.00；
-    # 合计区标签“含税总价：”，并保留未税合计/税额拆分
-    assert "234,947.60" in t and "101,047.00" in t and "含税总价" in t and "未税合计" in t and "税额" in t
+    # R10：A 模板对齐原始 Bolenteck Excel —— 单价/总价无含税前缀，仅显示总价，不显示未税/税额拆分与人民币大写
+    assert "234,947.60" in t and "101,047.00" in t and "总价：" in t and "335,994.60" in t
+    assert "含税单价" not in t and "未税合计" not in t and "人民币金额(大写)" not in t
 
 
 @pytest.mark.django_db
@@ -266,9 +266,9 @@ def test_template_c_parts_points_and_multi_unit_total(client_for, base):
     sign_template(ent, User.objects.get(username="leader"))
     c = client_for("assistant")
     _, rid = _quote(c, base, ent, [
-        {"name": "防爆单线电动润滑系统", "model": "行走机构", "unit": "套", "qty": "1", "unit_price": "68000", "params": [{"key": "pts", "label": "润滑点数", "value": "48", "unit": "个润滑点"}]},
-        {"name": "防爆单线电动润滑系统", "model": "回转+俯仰机构", "unit": "套", "qty": "1", "unit_price": "65000", "params": [{"key": "pts", "label": "润滑点数", "value": "30", "unit": "个润滑点"}]},
-        {"name": "手动润滑系统", "model": "斗轮机构", "unit": "套", "qty": "1", "unit_price": "12000", "params": [{"key": "pts", "label": "润滑点数", "value": "2", "unit": "个润滑点"}]},
+        {"name": "防爆单线电动润滑系统", "model": "KLD-01", "part_location": "行走机构", "unit": "套", "qty": "1", "unit_price": "68000", "params": [{"key": "pts", "label": "润滑点数", "value": "48", "unit": "个润滑点"}]},
+        {"name": "防爆单线电动润滑系统", "model": "KLD-02", "part_location": "回转+俯仰机构", "unit": "套", "qty": "1", "unit_price": "65000", "params": [{"key": "pts", "label": "润滑点数", "value": "30", "unit": "个润滑点"}]},
+        {"name": "手动润滑系统", "model": "KLD-03", "part_location": "斗轮机构", "unit": "套", "qty": "1", "unit_price": "12000", "params": [{"key": "pts", "label": "润滑点数", "value": "2", "unit": "个润滑点"}]},
     ], host_qty=2, host_label="台斗轮", terms="以上报价含增值税13%专用发票。")
     r = c.post(f"/api/quote-revisions/{rid}/render/")
     assert r.status_code == 200
@@ -277,8 +277,9 @@ def test_template_c_parts_points_and_multi_unit_total(client_for, base):
     t = _flat(c.get(f"/api/quote-revisions/{rid}/pdf/").content)
     for s in ["DemoLubrication(Example)Co.,Ltd.", "Website:www.example.cn", "E-mail:info@example.cn", "Fax:000-0000-101", "报价单", "项目：", "报价单号：", "To/致：", "Tel/座机：",
               "Mobile/移动：", "Attn/联系人：", "From/自：", "Email/邮箱：", "润滑部位", "行走机构", "回转+俯仰机构", "斗轮机构", "48个润滑点", "30个润滑点", "2个润滑点",
-              "单套含税合计：145000", "2台斗轮含税总计：290000", "人民币金额(大写)：贰拾玖万元整", "注："]:
+              "合计：145000", "2台斗轮总计：290000", "人民币金额(大写)：贰拾玖万元整", "注："]:
         assert s in t, s
+    assert "单套含税合计" not in t and "2台斗轮含税总计" not in t
     assert t.count("防爆单线电动润滑系统") == 1  # 连续同名系统合并单元格
 
 
@@ -287,12 +288,28 @@ def test_template_c_parts_points_and_multi_unit_total(client_for, base):
 def test_long_list_pagination_per_template(client_for, base, code):
     ent = LegalEntity.objects.get(code=code)
     c = client_for("assistant")
-    lines = [{"name": f"长清单测试项{i}", "model": f"M-{i:03d}-ABCDEFGHIJKLMNOPQRSTUVWXYZ", "unit": "件", "qty": "1", "unit_price": "10", "description": "说明" * 20,
-              "params": [{"key": "a", "label": "参数", "value": f"{i}", "unit": "mm²"}]} for i in range(1, 46)]
+    lines = [
+        {
+            "name": f"长清单测试项{i}",
+            "model": f"M-{i:03d}-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "part_location": f"部位-{i:02d}" if code == "C" else "",
+            "unit": "件",
+            "qty": "1",
+            "unit_price": "10",
+            "description": "说明" * 20,
+            "params": [{"key": "a", "label": "参数", "value": f"{i}", "unit": "mm²"}],
+        }
+        for i in range(1, 46)
+    ]
     _, rid = _quote(c, base, ent, lines, host_qty=3)
     assert c.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
     pdf = c.get(f"/api/quote-revisions/{rid}/pdf/").content
     t = _flat(pdf)
     n = len(re.findall(rb"/Type /Page[^s]", pdf))
     assert n >= 2 and f"第{n}页/共{n}页" in t and "长清单测试项45" in t
-    assert "3台含税总计：" in t
+    if code == "C":
+        assert "3台总计：" in t
+    elif code == "B":
+        assert "合计：1350" in t
+    else:
+        assert "总价：1,350.00" in t

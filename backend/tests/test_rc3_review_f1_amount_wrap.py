@@ -78,26 +78,18 @@ def _assert_amount_layout(pdf, snap):
         assert [cell[2] for cell in cells] == amounts, (model, amounts, cells)
         assert 0 < cells[0][0] < cells[0][1] <= cells[1][0] < cells[1][1] < float(page.get("width")), (model, cells)
 
-    gross_final = snap.get("pricing_policy") == "GROSS_FINAL_V1"
     host_qty = int(snap.get("host_qty") or 1)
-    label = "总价" if snap["template_key"] == "A" else "合计"
     totals = snap["totals"]
+    tk = snap["template_key"]
     expected = []
-    if snap.get("show_tax_breakdown"):
-        expected += [
-            ("单套未税合计" if host_qty > 1 else "未税合计", totals["set_net"]),
-            ("单套税额" if host_qty > 1 else "税额", totals["set_tax"]),
-        ]
-        if not gross_final:
-            label += "（含税）"
-    if gross_final:
-        # R02-03 / R03.2-FINAL-HOTFIX：新报价一律最终含税口径，多台明确区分「单套含税」与「N台含税总计」
-        label = ("单套含税" if host_qty > 1 else "含税") + label
-    elif host_qty > 1:
-        label = "单套" + label
-    expected.append((label, totals["set_gross"]))
-    if host_qty > 1:
-        expected.append((f"{host_qty}{snap.get('host_label') or '台'}{'含税' if gross_final else ''}总计", totals["gross"]))
+    if tk == "A":
+        expected.append(("总价", totals["gross"]))
+    elif tk == "B":
+        expected.append(("合计", totals["gross"]))
+    else:
+        expected.append(("合计", totals["set_gross"]))
+        if host_qty > 1:
+            expected.append((f"{host_qty}{snap.get('host_label') or '台'}总计", totals["gross"]))
     for label, amount in expected:
         label_pattern = r"\s*".join(map(re.escape, f"{label}："))
         pattern = rf"\s*{label_pattern}\s*{re.escape(fmt(amount))}\s*"
@@ -108,9 +100,9 @@ def _assert_amount_layout(pdf, snap):
 
 # ------------------------------------------------------------------ 单元：适配函数确定性 + 阻断
 def test_template_version_bumped_for_layout_change():
-    # R03.2 最终收口换版契约：2026.12-r8 → 2026.12-r9（跨列技术说明行 SPAN、按行分块零拆行、多台四口径标注）；旧快照原样读取，不重渲染。
+    # R10 换版契约：2026.12-r9 → 2026.12-r10（A/B/C 三套原始 Excel 保真实现与独立条款组装）；旧快照原样读取，不重渲染。
     # 本断言保留“版式/口径变更必须显式升级模板版本”的门禁语义。
-    assert TEMPLATE_VERSION == "2026.12-r9"
+    assert TEMPLATE_VERSION == "2026.12-r10"
 
 
 
@@ -156,7 +148,7 @@ def test_amounts_stay_on_single_line(client_for, base, users, code, basis, tag, 
     ent.save()
     sign_template(ent, users["leader"])
     c = client_for("assistant")
-    rid = _make_quote(c, base, ent, [{"name": "大额物料", "model": "X-1", "unit": "台", "qty": "1", "unit_price": unit_price}], host_qty=host_qty)
+    rid = _make_quote(c, base, ent, [{"name": "大额物料", "model": "X-1", "part_location": "X-1" if code == "C" else "", "unit": "台", "qty": "1", "unit_price": unit_price}], host_qty=host_qty)
     r = c.post(f"/api/quote-revisions/{rid}/render/")
     assert r.status_code == 200, r.content[:300]
     pdf = c.get(f"/api/quote-revisions/{rid}/pdf/").content
@@ -178,8 +170,8 @@ def test_long_45_lines_with_large_amount_still_single_line(client_for, base, use
     ent.save()
     sign_template(ent, users["leader"])
     c = client_for("assistant")
-    lines = [{"name": f"清单项{i}", "model": f"M-{i:03d}", "unit": "件", "qty": "2", "unit_price": str(10 + i)} for i in range(44)]
-    lines.append({"name": "大额行", "model": "BIG", "unit": "台", "qty": "1", "unit_price": "2261699465.25"})
+    lines = [{"name": f"清单项{i}", "model": f"M-{i:03d}", "part_location": f"M-{i:03d}" if code == "C" else "", "unit": "件", "qty": "2", "unit_price": str(10 + i)} for i in range(44)]
+    lines.append({"name": "大额行", "model": "BIG", "part_location": "BIG" if code == "C" else "", "unit": "台", "qty": "1", "unit_price": "2261699465.25"})
     rid = _make_quote(c, base, ent, lines, host_qty=2)
     assert c.post(f"/api/quote-revisions/{rid}/render/").status_code == 200
     pdf = c.get(f"/api/quote-revisions/{rid}/pdf/").content
