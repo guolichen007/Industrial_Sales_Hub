@@ -2,7 +2,11 @@
 import base64
 import concurrent.futures
 import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import zlib
 
 import pytest
@@ -57,6 +61,23 @@ def _all_page_streams(pdf_bytes: bytes) -> str:
 
 
 def _extract_all_text(pdf_bytes: bytes) -> str:
+    return _extract_pdf_text(pdf_bytes)
+
+
+def _extract_raw_pdf_text(pdf_bytes: bytes) -> str:
+    """按内容流顺序提取文字（Poppler 可用时用 pdftotext -raw，避免 -layout 窄列水平交错；不可用时回退 ToUnicode CMap 解码）。"""
+    if shutil.which("pdftotext"):
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+                f.write(pdf_bytes)
+                tmp_path = f.name
+            res = subprocess.run(["pdftotext", "-raw", tmp_path, "-"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
     return _extract_pdf_text(pdf_bytes)
 
 
@@ -175,7 +196,7 @@ def test_r12_concurrent_abc_rendering_no_font_pollution_and_text_intact():
     def _run(item):
         tk, snap = item
         data = render_quote_pdf(snap)
-        return tk, _pdf_font_names(data), _all_page_streams(data), _extract_all_text(data)
+        return tk, _pdf_font_names(data), _all_page_streams(data), _extract_raw_pdf_text(data)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(_run, tasks))
@@ -190,8 +211,7 @@ def test_r12_concurrent_abc_rendering_no_font_pollution_and_text_intact():
             "C": "科莱德工业设备（北京）有限公司",
         }[tk]
         assert expected_entity in compact_txt
-        # pdftotext -layout 在窄列换行时会与同行相邻列交错输出，逐段核验产品名与关键字符完整
-        assert "防爆" in compact_txt and "润滑系统" in compact_txt
+        assert "防爆单线电动润滑系统" in compact_txt
         if tk in ("A", "B"):
             assert "25MPa" in txt
         else:
