@@ -135,9 +135,9 @@ def test_r02_existing_data_migrates_safely_to_r031():
             size=len(att_bytes), sha256=att_sha, storage_key=att_key, klass="INTERNAL", uploaded_by=u_leader,
         )
 
-        # 3) 执行 R03 + R03.1 增量迁移
+        # 3) 执行完整连续增量迁移至当前最新 Schema（覆盖 R02 → R03.1 → R03.2 → R10/R11）
         executor = MigrationExecutor(connection)
-        executor.migrate(LATEST_TARGETS)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
         # 4) 使用最新 ORM 模型全面验证数据完整性
         from apps.accounts.models import User as NewUser
@@ -189,5 +189,6 @@ def test_r02_existing_data_migrates_safely_to_r031():
         preset = QuotePreset.objects.create(name="迁移后新建模板", legal_entity_id=ent.id, kind="TERMS_ONLY", created_by=nu_leader)
         assert preset.pk is not None
     finally:
-        # 无论测试是否异常，确保测试库迁移状态回到最新
-        MigrationExecutor(connection).migrate(LATEST_TARGETS)
+        # 无论测试是否异常，确保测试库迁移状态回到当前最新 Schema（leaf_nodes），绝不污染后续测试
+        exec_fin = MigrationExecutor(connection)
+        exec_fin.migrate(exec_fin.loader.graph.leaf_nodes())

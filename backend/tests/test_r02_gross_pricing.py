@@ -160,6 +160,7 @@ def test_R02_03_pdf_headers_and_no_discount_leak(client_for, base):
     from apps.common.pdfkit import read_private
     pdf = read_private(rev.pdf_storage_key)
     t = re.sub(r"[ \t]+", "", _text(pdf))
-    assert "含税单价" in t and "含税总价" in t and "950.00" in t and "2,850.00" in t
+    # R10/R11：A 模板对齐原始 Bolenteck Excel 表头（单价/总价，无含税前缀），同时严禁泄露内部原价与折扣比例
+    assert "单价" in t and "总价" in t and "950.00" in t and "2,850.00" in t
     assert "优惠" not in t and "5%" not in t  # 折扣细节不输出到客户 PDF
     assert "1000.00" not in t  # 内部原价不泄露

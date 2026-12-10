@@ -143,16 +143,16 @@ def _build_xlsx_a(wb: Workbook, snap: dict, status: str):
     med_blue = Side(style="medium", color=blue_brand)
     grid_border = Border(left=thin_black, right=thin_black, top=thin_black, bottom=thin_black)
 
-    f_co = Font(name="Microsoft YaHei", size=18, bold=True, color=blue_brand)
-    f_title = Font(name="SimSun", size=20, bold=True, color="000000")
-    f_lbl = Font(name="SimSun", size=11, bold=False, color="000000")
-    f_val = Font(name="SimSun", size=11, bold=False, color="000000")
-    f_hdr = Font(name="SimSun", size=11, bold=True, color="000000")
-    f_cell = Font(name="SimSun", size=11, bold=False, color="000000")
+    f_co = Font(name="宋体", size=18, bold=True, color=blue_brand)
+    f_title = Font(name="宋体", size=20, bold=True, color="000000")
+    f_lbl = Font(name="宋体", size=11, bold=False, color="000000")
+    f_val = Font(name="宋体", size=11, bold=False, color="000000")
+    f_hdr = Font(name="宋体", size=11, bold=True, color="000000")
+    f_cell = Font(name="宋体", size=11, bold=False, color="000000")
     f_amt = Font(name="Calibri", size=11, bold=True, color="000000")
-    f_term = Font(name="Calibri", size=11, bold=False, color="000000")
+    f_term = Font(name="宋体", size=11, bold=False, color="000000")
     f_link = Font(name="Calibri", size=11, bold=False, color=blue_brand, underline="single")
-    f_bold = Font(name="SimSun", size=11, bold=True, color="000000")
+    f_bold = Font(name="宋体", size=11, bold=True, color="000000")
 
     # 行 1-2：中文公司名左上，Logo 右上
     ws.merge_cells("A1:H2")
@@ -333,14 +333,14 @@ def _build_xlsx_b(wb: Workbook, snap: dict, status: str):
     med_black = Side(style="medium", color="1B1F24")
     med_blue = Side(style="medium", color=blue_b)
 
-    f_co_zh = Font(name="Microsoft YaHei", size=16, bold=True, color=blue_b)
+    f_co_zh = Font(name="黑体", size=16, bold=True, color=blue_b)
     f_co_en = Font(name="Calibri", size=10.5, bold=True, color=blue_b)
-    f_lbl = Font(name="Microsoft YaHei", size=10, bold=False, color="000000")
-    f_blue_lbl = Font(name="Microsoft YaHei", size=10, bold=False, color=blue_b)
-    f_hdr = Font(name="Microsoft YaHei", size=10.5, bold=True, color="000000")
-    f_cell = Font(name="Microsoft YaHei", size=10.5, bold=False, color="000000")
-    f_param = Font(name="Microsoft YaHei", size=9.5, bold=False, color="333333")
-    f_bold = Font(name="Microsoft YaHei", size=10.5, bold=True, color="000000")
+    f_lbl = Font(name="黑体", size=10, bold=False, color="000000")
+    f_blue_lbl = Font(name="黑体", size=10, bold=False, color=blue_b)
+    f_hdr = Font(name="黑体", size=10.5, bold=True, color="000000")
+    f_cell = Font(name="黑体", size=10.5, bold=False, color="000000")
+    f_param = Font(name="黑体", size=9.5, bold=False, color="333333")
+    f_bold = Font(name="黑体", size=10.5, bold=True, color="000000")
 
     # 行 1-3：左侧 FIELD Logo，右侧中英文公司名，蓝色分隔线
     xl_logo = _load_logo_image(ent, 145, 58)
@@ -507,7 +507,7 @@ def _build_xlsx_b(wb: Workbook, snap: dict, status: str):
     ws.row_dimensions[r].height = 18
     r += 2
     ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=6)
-    ws.cell(r, 2, _safe_text(ent.get("name") or "")).font = Font(name="Microsoft YaHei", size=11, bold=False, color="000000")
+    ws.cell(r, 2, _safe_text(ent.get("name") or "")).font = Font(name="黑体", size=11, bold=False, color="000000")
     ws.row_dimensions[r].height = 20
 
     _setup_print(ws, "I", r, "13:13")
@@ -549,13 +549,13 @@ def _build_xlsx_c(wb: Workbook, snap: dict, status: str):
 
     f_en_co = Font(name="Arial", size=10, bold=True, color="000000")
     f_en = Font(name="Arial", size=9.5, bold=False, color="000000")
-    f_zh_co = Font(name="Microsoft YaHei", size=10, bold=True, color="000000")
-    f_zh = Font(name="Microsoft YaHei", size=9.5, bold=False, color="000000")
-    f_blue = Font(name="Microsoft YaHei", size=9.5, bold=True, color=blue_c)
-    f_title = Font(name="Microsoft YaHei", size=18, bold=True, color="000000")
-    f_cell = Font(name="Microsoft YaHei", size=10, bold=False, color="000000")
-    f_rmk = Font(name="Microsoft YaHei", size=9, bold=False, color="000000")
-    f_bold = Font(name="Microsoft YaHei", size=10, bold=True, color="000000")
+    f_zh_co = Font(name="楷体", size=10, bold=True, color="000000")
+    f_zh = Font(name="楷体", size=9.5, bold=False, color="000000")
+    f_blue = Font(name="楷体", size=9.5, bold=True, color=blue_c)
+    f_title = Font(name="楷体", size=18, bold=True, color="000000")
+    f_cell = Font(name="楷体", size=10, bold=False, color="000000")
+    f_rmk = Font(name="楷体", size=9, bold=False, color="000000")
+    f_bold = Font(name="楷体", size=10, bold=True, color="000000")
 
     # 行 1-4：左上 KLD Logo
     for rr in range(1, 5):

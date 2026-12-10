@@ -85,8 +85,10 @@ def _pages(pdf):
 def test_each_template_short_and_long(client_for, base, code):
     ent = LegalEntity.objects.get(code=code)
     c = client_for("assistant")
-    short = _make(client_for, base, ent, STRESS_LINES[:2])
-    long_ = _make(client_for, base, ent, [dict(STRESS_LINES[i % 5], name=f"{STRESS_LINES[i % 5]['name']}-{i + 1}") for i in range(40)])
+    short_lines = [dict(ln, part_location=f"部位-{idx}" if code == "C" else "") for idx, ln in enumerate(STRESS_LINES[:2], 1)]
+    long_lines = [dict(STRESS_LINES[i % 5], name=f"{STRESS_LINES[i % 5]['name']}-{i + 1}", part_location=f"部位-{i + 1}" if code == "C" else "") for i in range(40)]
+    short = _make(client_for, base, ent, short_lines)
+    long_ = _make(client_for, base, ent, long_lines)
     ps = c.get(f"/api/quote-revisions/{short}/pdf/").content
     pl = c.get(f"/api/quote-revisions/{long_}/pdf/").content
     assert _pages(ps) == 1 and _pages(pl) >= 3
@@ -94,7 +96,11 @@ def test_each_template_short_and_long(client_for, base, code):
     n = _pages(pl)
     assert f"第{n}页/共{n}页" in t and "第1页/共" in t
     rev = QuoteRevision.objects.get(pk=long_)
-    assert rmb_upper(rev.total_gross) in t
+    if code == "A":
+        # R10/R11：A 模板按原始 Bolenteck 规范不显示人民币大写，仅显示总价
+        assert rmb_upper(rev.total_gross) not in t
+    else:
+        assert rmb_upper(rev.total_gross) in t
 
 
 def test_special_characters_render_and_are_extractable(client_for, base):
@@ -116,7 +122,7 @@ def test_gross_basis_and_no_tax_column_template(client_for, base, users):
     ent.price_basis, ent.show_tax_columns, ent.quote_title = "GROSS", False, "产 品 报 价 单"
     ent.save()
     sign_template(ent, users["leader"])
-    rid = _make(client_for, base, ent, [{"name": "电缆", "model": "C", "unit": "米", "qty": "120", "multiplier": "2", "unit_price": "113", "tax_rate": "0.13"}])
+    rid = _make(client_for, base, ent, [{"name": "电缆", "model": "C", "part_location": "行走机构", "unit": "米", "qty": "120", "multiplier": "2", "unit_price": "113", "tax_rate": "0.13"}])
     t = re.sub(r"\s+", "", _text(client_for("assistant").get(f"/api/quote-revisions/{rid}/pdf/").content))
     assert "未税合计" not in t and "税额" not in t and "产品报价单" in t and "税率" not in t
     assert "27120" in t and "120×2" in t

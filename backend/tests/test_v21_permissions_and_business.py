@@ -441,7 +441,7 @@ def test_gross_price_basis_and_reference_rates(client_for, base, make_quote, use
     sign_template(LegalEntity.objects.get(pk=base["ents"][2].id), users["leader"])
     c = client_for("assistant")
     _, rid = make_quote(entity=base["ents"][2], lines=[], render=False)
-    r = c.post(f"/api/quote-revisions/{rid}/lines/", {"name": "工业拖令电缆", "model": "CAB-3×35mm²", "unit": "米", "qty": "120", "multiplier": "2", "unit_price": "113.00", "tax_rate": "0.13"}, format="json")
+    r = c.post(f"/api/quote-revisions/{rid}/lines/", {"name": "工业拖令电缆", "model": "CAB-3×35mm²", "part_location": "行走机构", "unit": "米", "qty": "120", "multiplier": "2", "unit_price": "113.00", "tax_rate": "0.13"}, format="json")
     ln = r.json()["lines"][0]
     assert (ln["line_gross"], ln["line_net"], ln["line_tax"]) == ("27120.00", "24000.00", "3120.00")
     c.patch(f"/api/quote-revisions/{rid}/", {"ref_copper_price": "长江有色 1# 铜 78,500 元/吨", "ref_valid_until": "2026-12-31"}, format="json")

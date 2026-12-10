@@ -49,7 +49,7 @@ from .templates_spec import (
     sanitize_footer_note,
 )
 
-TEMPLATE_VERSION = "2026.12-r10"  # R10 三家公司原始 Excel 保真版：A/B/C 独立版式、条款组装、润滑部位独立列、三套脱敏 Excel 与独立模板选择页
+TEMPLATE_VERSION = "2026.12-r11"  # R11 三家公司字体差异化版：A=宋体(AR PL SungtiL GB) / B=黑体(WenQuanYi Micro Hei) / C=楷体(AR PL KaitiM GB) 独立并发安全字体 Profile
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
@@ -95,31 +95,31 @@ class AmountTooWide(ValueError):
     """金额在最小可读字号下仍无法单行排入列宽：明确阻断，拒绝生成不可读的正式 PDF。"""
 
 
-def _amount_font(bold):
+def _amount_font(bold, profile=None):
     """金额实际渲染所用字体（ASCII 数字/逗号/点为拉丁字体，见 pdfkit.mx 的混排）。"""
-    info = pdfkit.register_fonts()
+    info = pdfkit.register_fonts(profile)
     if info.get("latin"):
-        return pdfkit.LATIN_BOLD if bold else pdfkit.LATIN
+        return info["latin_bold"] if bold else info["latin"]
     return info["bold"] if bold else info["font"]
 
 
-def _amount_width(text, size, bold):
-    return pdfmetrics.stringWidth(str(text), _amount_font(bold), size)
+def _amount_width(text, size, bold, profile=None):
+    return pdfmetrics.stringWidth(str(text), _amount_font(bold, profile=profile), size)
 
 
-def _fit_font_size(strings, avail_pt, base_pt, bold, floor=_AMOUNT_FLOOR_PT):
+def _fit_font_size(strings, avail_pt, base_pt, bold, floor=_AMOUNT_FLOOR_PT, profile=None):
     """单行适配：返回 <= base_pt 的最大字号，使每个字符串都能在一行内放下。
 
     reportlab 的 stringWidth 与字号严格线性相关，故所需字号可精确求解（确定性、可复算、跨主机一致，
     字体为仓库内置固定版本）。所需字号低于下限 floor 时抛 AmountTooWide，绝不输出不可读 PDF。
     """
-    widest = max((_amount_width(s, base_pt, bold) for s in strings), default=0.0)
+    widest = max((_amount_width(s, base_pt, bold, profile=profile) for s in strings), default=0.0)
     if widest <= avail_pt:
         return base_pt
     need = base_pt * avail_pt / widest
     need = int(need * 100) / 100.0  # 向下取到 0.01pt，避免向上舍入后仍溢出
     if need < floor:
-        widest_s = max((str(s) for s in strings), key=lambda x: _amount_width(x, base_pt, bold))
+        widest_s = max((str(s) for s in strings), key=lambda x: _amount_width(x, base_pt, bold, profile=profile))
         raise AmountTooWide(
             f"金额“{widest_s}”在最小可读字号 {floor}pt 下仍超宽（需 {need:.2f}pt，列可用 {avail_pt:.1f}pt）："
             "为避免生成折行/裁切而不可读的报价单，已拒绝正式生成，请改用更宽的列、拆分报价单或缩短金额位数。")
@@ -129,14 +129,14 @@ def _fit_font_size(strings, avail_pt, base_pt, bold, floor=_AMOUNT_FLOOR_PT):
 def _fit_para(ctx, text, avail_pt, base_style):
     """把一个金额字符串排入给定可用宽度：能单行放下时按基准字号（输出与 r3 完全一致），否则缩放字号。"""
     bold = base_style.fontName == ctx.FB
-    size = _fit_font_size([text], avail_pt - _AMOUNT_SAFETY_PT, base_style.fontSize, bold)
+    size = _fit_font_size([text], avail_pt - _AMOUNT_SAFETY_PT, base_style.fontSize, bold, profile=ctx.font_profile_key)
     if abs(size - base_style.fontSize) < 1e-9:
         return ctx.p(text, base_style)
     st = ParagraphStyle(f"{base_style.name}-fit", parent=base_style, fontSize=size, leading=size + 2.6)
-    return Paragraph(mx(text, bold=bold), st)
+    return Paragraph(ctx.mx(text, bold=bold), st)
 
 
-def _layout_amount_cols(W, cols, flex_idx, pad, amount_cols, base):
+def _layout_amount_cols(W, cols, flex_idx, pad, amount_cols, base, profile=None):
     """明细表金额列单行适配：把金额列加宽到能放下其最大值，宽度从可伸缩的“描述/部位”列借用。
 
     - 正常金额：所需宽度不超过原列宽 → 列宽不变（正常版式完全不退化，与 r3 一致）。
@@ -150,7 +150,7 @@ def _layout_amount_cols(W, cols, flex_idx, pad, amount_cols, base):
     widths = list(cols)
     extra = {}
     for i, strs in amount_cols.items():
-        need = max((_amount_width(s, base, False) for s in strs), default=0.0) + pad + 2
+        need = max((_amount_width(s, base, False, profile=profile) for s in strs), default=0.0) + pad + 2
         extra[i] = max(0.0, need - widths[i])
     total_extra = sum(extra.values())
     flex_avail = max(0.0, flex_base - min_flex)
@@ -175,7 +175,10 @@ class _Ctx:
     def __init__(self, snap):
         self.snap = snap
         self.ent = snap["legal_entity"]
-        f = register_fonts()
+        tk = snap.get("template_key") if snap.get("template_key") in ("A", "B", "C") else "A"
+        self.font_profile_key = tk
+        f = register_fonts(self.font_profile_key)
+        self.font_info = f
         self.F, self.FB = f["font"], f["bold"]
         self.trial = bool(snap.get("trial"))
         self.watermark = snap.get("watermark") or ("TRIAL" if self.trial else None)
@@ -208,28 +211,31 @@ class _Ctx:
         use_compact = (self.amount_format == "compact") if self.amount_format else default_compact
         return plain(v) if use_compact else money_fmt(v)
 
+    def mx(self, text, bold=False, prewrapped=False):
+        return mx(text, bold=bold, prewrapped=prewrapped, profile=self.font_profile_key)
+
     def p(self, text, style=None, bold=False):
         style = style or self.base
-        return Paragraph(mx(text, bold=bold or style.fontName == self.FB), style)
+        return Paragraph(self.mx(text, bold=bold or style.fontName == self.FB), style)
 
     def p_fit(self, text, avail_pt, style=None, bold=False):
         """基于实际混排字体宽度与可用列宽预折行，保护技术表达完整且避免超长型号裁切。"""
         style = style or self.base
         is_bold = bold or style.fontName == self.FB
-        wrapped = wrap_mixed_text("" if text is None else str(text), avail_pt, style.fontName, style.fontSize, bold=is_bold)
-        return Paragraph(mx(wrapped, bold=is_bold, prewrapped=True), style)
+        wrapped = wrap_mixed_text("" if text is None else str(text), avail_pt, style.fontName, style.fontSize, bold=is_bold, profile=self.font_profile_key)
+        return Paragraph(self.mx(wrapped, bold=is_bold, prewrapped=True), style)
 
     def fit_chunks(self, text, avail_pt, style=None, max_lines_per_chunk=8, bold=False):
         """先按真实列宽用 wrap_mixed_text 确定性折行（保护全部技术表达不拆裂），再按行边界分块为多个 Paragraph。
         绝不在 token 中间切块，确保既不拆裂技术单位、又可在 ReportLab 表格中安全跨页拆分。"""
         style = style or self.small
         is_bold = bold or style.fontName == self.FB
-        wrapped = wrap_mixed_text("" if text is None else str(text), avail_pt, style.fontName, style.fontSize, bold=is_bold)
+        wrapped = wrap_mixed_text("" if text is None else str(text), avail_pt, style.fontName, style.fontSize, bold=is_bold, profile=self.font_profile_key)
         lines = wrapped.splitlines() or [""]
         out = []
         for idx in range(0, len(lines), max_lines_per_chunk):
             chunk_txt = "\n".join(lines[idx : idx + max_lines_per_chunk])
-            out.append(Paragraph(mx(chunk_txt, bold=is_bold, prewrapped=True), style))
+            out.append(Paragraph(self.mx(chunk_txt, bold=is_bold, prewrapped=True), style))
         return out
 
     @staticmethod
@@ -259,9 +265,9 @@ def _title(ctx, zh, en=None, size=17):
     t = ("【试用】" if ctx.trial else "") + zh
     sz = round(size * ctx.heading_scale, 2)
     st = ParagraphStyle("t", fontName=ctx.FB, fontSize=sz, leading=sz + 4, alignment=ctx.title_align, textColor=INK)
-    out = [Paragraph(mx(t, bold=True), st)]
+    out = [Paragraph(ctx.mx(t, bold=True), st)]
     if en:
-        out.append(Paragraph(mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=max(9.0, sz - 4), leading=sz, alignment=ctx.title_align, textColor=INK)))
+        out.append(Paragraph(ctx.mx(en, bold=True), ParagraphStyle("te", fontName=ctx.FB, fontSize=max(9.0, sz - 4), leading=sz, alignment=ctx.title_align, textColor=INK)))
     return out
 
 
@@ -273,7 +279,7 @@ def _reference_line(ctx, include_copper):
     parts = [x for x in parts if x]
     if not parts:
         return []
-    return [Paragraph(mx("；".join(parts) + "。上述参考值仅作报价依据说明，价格以本报价单所列为准。"), ctx.small), Spacer(1, 2 * mm)]
+    return [Paragraph(ctx.mx("；".join(parts) + "。上述参考值仅作报价依据说明，价格以本报价单所列为准。"), ctx.small), Spacer(1, 2 * mm)]
 
 
 def _terms(snap, header_has_commercial=False, template_key=None):
@@ -303,10 +309,10 @@ def _build_a(ctx, W):
     name_st = ParagraphStyle("na", fontName=ctx.FB, fontSize=name_sz, leading=name_sz + 4.5, textColor=ctx.palette["a"], alignment=TA_RIGHT if logo_left else TA_LEFT)
     logo = ctx.logo(40 * mm, 16 * mm)
     if logo_left:
-        head = Table([[logo or "", Paragraph(mx(ent["name"], bold=True), name_st)]], colWidths=[45 * mm, W - 45 * mm])
+        head = Table([[logo or "", Paragraph(ctx.mx(ent["name"], bold=True), name_st)]], colWidths=[45 * mm, W - 45 * mm])
         head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (0, 0), "LEFT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     else:
-        head = Table([[Paragraph(mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
+        head = Table([[Paragraph(ctx.mx(ent["name"], bold=True), name_st), logo or ""]], colWidths=[W - 45 * mm, 45 * mm])
         head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0)]))
     story += [head, Spacer(1, 5 * mm)] + _title(ctx, ent.get("quote_title") or "报价单", "QUOTATION", size=18) + [Spacer(1, 3 * mm)]
     ref = snap.get("reference") or {}
@@ -333,7 +339,7 @@ def _build_a(ctx, W):
     cols = [11 * mm, 30 * mm, 33 * mm, None, 16 * mm, 12 * mm, 22 * mm, 26 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=False) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=False) for ln in snap["lines"]]
-    cols, _aw = _layout_amount_cols(W, cols, 3, 4, {6: _unit_strs, 7: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
+    cols, _aw = _layout_amount_cols(W, cols, 3, 4, {6: _unit_strs, 7: _amt_strs}, ctx.cell_r.fontSize, profile=ctx.font_profile_key)  # 单价/总价列 2+2 内边距
     _eff_a = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     span_w_a = sum(_eff_a[1:]) - 4
     rows = [[ctx.p(h, ctx.head) for h in hdr]]
@@ -382,10 +388,10 @@ def _build_a(ctx, W):
     term_paras = []
     for line in terms_lines:
         st_l = tst_link if line.lower().startswith(("http://", "https://")) else tst
-        term_paras.append(Paragraph(mx(line), st_l))
+        term_paras.append(Paragraph(ctx.mx(line), st_l))
     if snap.get("remark"):
-        term_paras.append(Paragraph(mx("Remark / 备注：" + snap["remark"]), tst))
-    tail_paras = [Paragraph(mx(x), tst) for x in [ent.get("name_en"), (("Address: " + ent["address_en"]) if ent.get("address_en") else "")] if x]
+        term_paras.append(Paragraph(ctx.mx("Remark / 备注：" + snap["remark"]), tst))
+    tail_paras = [Paragraph(ctx.mx(x), tst) for x in [ent.get("name_en"), (("Address: " + ent["address_en"]) if ent.get("address_en") else "")] if x]
     block = [Spacer(1, 4 * mm), ctx.p("Terms and conditions:", ctx.bold)] + term_paras
     if tail_paras:
         block += [Spacer(1, 3 * mm)] + tail_paras
@@ -407,9 +413,9 @@ def _build_b(ctx, W):
     nm_align = TA_LEFT if logo_right else TA_RIGHT
     nm = ParagraphStyle("nb", fontName=ctx.FB, fontSize=nm_sz, leading=nm_sz + 4.0, textColor=ctx.palette["b"], alignment=nm_align)
     en = ParagraphStyle("eb", fontName=ctx.FB, fontSize=en_sz, leading=en_sz + 2.5, textColor=ctx.palette["b"], alignment=nm_align)
-    text_block = [Paragraph(mx(ent["name"], bold=True), nm)]
+    text_block = [Paragraph(ctx.mx(ent["name"], bold=True), nm)]
     if ent.get("name_en"):
-        text_block.append(Paragraph(mx(ent["name_en"], bold=True), en))
+        text_block.append(Paragraph(ctx.mx(ent["name_en"], bold=True), en))
     if logo_right:
         head = Table([[text_block, logo or ""]], colWidths=[W * 0.58, W * 0.42])
         head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("ALIGN", (1, 0), (1, 0), "RIGHT"), ("LINEBELOW", (0, 0), (-1, 0), 1.4, ctx.palette["b"]), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
@@ -438,7 +444,7 @@ def _build_b(ctx, W):
     cols = [12 * mm, 30 * mm, None, 15 * mm, 13 * mm, 24 * mm, 27 * mm, 22 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
-    cols, _aw = _layout_amount_cols(W, cols, 2, 4, {5: _unit_strs, 6: _amt_strs}, ctx.cell_r.fontSize)  # 单价/总价列 2+2 内边距
+    cols, _aw = _layout_amount_cols(W, cols, 2, 4, {5: _unit_strs, 6: _amt_strs}, ctx.cell_r.fontSize, profile=ctx.font_profile_key)  # 单价/总价列 2+2 内边距
     _eff_b = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     span_w_b = sum(_eff_b[2:]) - 4
     rows = [[ctx.p(h, ParagraphStyle("hb", parent=ctx.head, fontSize=8.4)) for h in hdr]]
@@ -512,7 +518,7 @@ def _build_b(ctx, W):
     t = snap["totals"]
     totals_flow = _totals_block(ctx, W, items=[("合计：", ctx.fmt_amount(t["gross"], default_compact=True))], show_upper=True, upper_left=True)
     notes_flow = _note_block(ctx, W, template_key="B")
-    sign_block = [Spacer(1, 6 * mm), ctx.p("此致"), Spacer(1, 4 * mm), Paragraph(mx(ent["name"]), ParagraphStyle("sg", parent=ctx.base, leftIndent=12 * mm))]
+    sign_block = [Spacer(1, 6 * mm), ctx.p("此致"), Spacer(1, 4 * mm), Paragraph(ctx.mx(ent["name"]), ParagraphStyle("sg", parent=ctx.base, leftIndent=12 * mm))]
     if notes_flow and len(assemble_terms_bc(snap, "B")) <= 8:
         story += totals_flow + [KeepTogether(notes_flow + sign_block)]
     elif len(notes_flow) >= 2:
@@ -531,18 +537,18 @@ def _build_c(ctx, W):
         logo.hAlign = "RIGHT" if ctx.logo_position == "right" else "LEFT"
         story.append(logo)
     sm = ParagraphStyle("cs", parent=ctx.small, textColor=INK, fontSize=8.0, leading=10.6)
-    left = [Paragraph(mx(ent.get("name_en") or "", bold=True), ParagraphStyle("cen", parent=sm, fontName=ctx.FB, fontSize=round(8.8 * ctx.heading_scale, 2)))]
-    left += [Paragraph(mx(x), sm) for x in (ent.get("address_en") or "").splitlines() if x.strip()]
+    left = [Paragraph(ctx.mx(ent.get("name_en") or "", bold=True), ParagraphStyle("cen", parent=sm, fontName=ctx.FB, fontSize=round(8.8 * ctx.heading_scale, 2)))]
+    left += [Paragraph(ctx.mx(x), sm) for x in (ent.get("address_en") or "").splitlines() if x.strip()]
     if ent.get("website"):
-        left.append(Paragraph(mx("Website: " + ent["website"]), sm))
+        left.append(Paragraph(ctx.mx("Website: " + ent["website"]), sm))
     if ent.get("email"):
-        left.append(Paragraph(mx("E-mail: " + ent["email"]), sm))
-    right = [Paragraph(mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=round(9.2 * ctx.heading_scale, 2)))]
-    right += [Paragraph(mx(x), sm) for x in (ent.get("address") or "").splitlines() if x.strip()]
+        left.append(Paragraph(ctx.mx("E-mail: " + ent["email"]), sm))
+    right = [Paragraph(ctx.mx(ent["name"], bold=True), ParagraphStyle("czh", parent=sm, fontName=ctx.FB, fontSize=round(9.2 * ctx.heading_scale, 2)))]
+    right += [Paragraph(ctx.mx(x), sm) for x in (ent.get("address") or "").splitlines() if x.strip()]
     if ent.get("phone"):
-        right.append(Paragraph(mx("Tel.: " + ent["phone"]), sm))
+        right.append(Paragraph(ctx.mx("Tel.: " + ent["phone"]), sm))
     if ent.get("fax"):
-        right.append(Paragraph(mx("Fax: " + ent["fax"]), sm))
+        right.append(Paragraph(ctx.mx("Fax: " + ent["fax"]), sm))
     head = Table([[left, right]], colWidths=[W * 0.6, W * 0.4])
     head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LINEBELOW", (0, 0), (-1, 0), 1.8, ctx.palette["c"]), ("LEFTPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
     story += [head, Spacer(1, 2 * mm)] + _title(ctx, ent.get("quote_title") or "报 价 单", size=16) + [Spacer(1, 2 * mm)]
@@ -565,7 +571,7 @@ def _build_c(ctx, W):
     cols = [11 * mm, 32 * mm, None, 12 * mm, 18 * mm, 21 * mm, 23 * mm, 24 * mm]
     _unit_strs = [ctx.fmt_amount(ln["unit_price"], default_compact=True) for ln in snap["lines"]]
     _amt_strs = [ctx.fmt_amount(ln["amount"], default_compact=True) for ln in snap["lines"]]
-    cols, _aw = _layout_amount_cols(W, cols, 2, 12, {5: _unit_strs, 6: _amt_strs}, ctx.cell_c.fontSize)  # 单价/总价列默认 6+6 内边距
+    cols, _aw = _layout_amount_cols(W, cols, 2, 12, {5: _unit_strs, 6: _amt_strs}, ctx.cell_c.fontSize, profile=ctx.font_profile_key)  # 单价/总价列默认 6+6 内边距
     _eff_c = [c if c is not None else (W - sum(x for x in cols if x is not None)) for c in cols]
     span_w_c = sum(_eff_c[1:]) - 12
     rows = [[ctx.p(h, ctx.cell_c) for h in hdr]]
@@ -677,15 +683,15 @@ def _totals_block(ctx, W, items, show_upper=False, upper_left=False):
     amounts = [a for _lbl, a in spec]
     pad = 6 + 2  # 合计区表格右列：默认左内边距 6 + 显式右内边距 2
     cap = W * 0.62  # 金额列最多占 62% 页宽，保证左侧标签列仍可读
-    widest_base = max((_amount_width(a, base, True) for a in amounts), default=0.0)
+    widest_base = max((_amount_width(a, base, True, profile=ctx.font_profile_key) for a in amounts), default=0.0)
     need_w = widest_base + pad + 2
     if need_w <= cap:
         amt_w, size = max(32 * mm, need_w), base          # 加宽金额列即可单行放下，字号不变（正常金额→仍为 32mm/9pt）
     else:
         amt_w = cap
-        size = _fit_font_size(amounts, (amt_w - pad) - _AMOUNT_SAFETY_PT, base, True)  # 极端金额再缩放字号，下限以下则拒绝
+        size = _fit_font_size(amounts, (amt_w - pad) - _AMOUNT_SAFETY_PT, base, True, profile=ctx.font_profile_key)  # 极端金额再缩放字号，下限以下则拒绝
     amt_style = ctx.bold_r if abs(size - base) < 1e-9 else ParagraphStyle("amt-tot", parent=ctx.bold_r, fontSize=size, leading=size + 3)
-    rows = [[ctx.p(lbl, ctx.bold_r), Paragraph(mx(a, bold=True), amt_style)] for lbl, a in spec]
+    rows = [[ctx.p(lbl, ctx.bold_r), Paragraph(ctx.mx(a, bold=True), amt_style)] for lbl, a in spec]
     tt = Table(rows, colWidths=[W - amt_w, amt_w])
     tt.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 2), ("BOTTOMPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2)]))
     out = [tt]
@@ -713,7 +719,7 @@ def _note_block(ctx, W, template_key="B"):
 BUILDERS = {"A": _build_a, "B": _build_b, "C": _build_c}
 
 
-def _mark_canvas(base_cls, font, kind):
+def _mark_canvas(base_cls, font, kind, profile=None):
     if kind == "TRIAL":
         mark = TRIAL_MARK
         top = "【试用报价】模板未经负责人签收，仅供内部试用与样张比对，不得作为正式报价发送。"
@@ -735,11 +741,11 @@ def _mark_canvas(base_cls, font, kind):
             self.setFillColorRGB(0.78, 0.18, 0.18, alpha=0.16)
             self.translate(w / 2, h / 2)
             self.rotate(35)
-            draw_mixed(self, 0, 0, mark, font, 30, align="center")
+            draw_mixed(self, 0, 0, mark, font, 30, align="center", profile=profile)
             self.restoreState()
             self.saveState()
             self.setFillColorRGB(0.7, 0.1, 0.1)
-            draw_mixed(self, 15 * mm, h - 7 * mm, top, font, 7.5)
+            draw_mixed(self, 15 * mm, h - 7 * mm, top, font, 7.5, profile=profile)
             self.restoreState()
 
     return MarkCanvas
@@ -761,8 +767,8 @@ def render_quote_pdf(snap: dict) -> bytes:
     footer = f"{ent.get('short_name') or ent['name']} · {snap['code']} · 模板 {snap['template_key']}/{TEMPLATE_VERSION}"
     clean_footer = sanitize_footer_note(ent.get("footer_note") or "")
     footer += " · 试用（未签收）" if ctx.trial else (f" · {clean_footer}" if clean_footer else "")
-    canvas_cls = make_numbered_canvas(footer, ctx.F)
+    canvas_cls = make_numbered_canvas(footer, ctx.F, profile=ctx.font_profile_key)
     if ctx.watermark:
-        canvas_cls = _mark_canvas(canvas_cls, ctx.F, ctx.watermark)
+        canvas_cls = _mark_canvas(canvas_cls, ctx.F, ctx.watermark, profile=ctx.font_profile_key)
     doc.build(story, canvasmaker=canvas_cls)
     return buf.getvalue()

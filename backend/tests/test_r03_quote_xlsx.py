@@ -93,13 +93,13 @@ def test_r03_03_edited_xlsx_upload_archive_and_no_db_mutation(client_for, base, 
 
 
 def test_r03_03_three_entities_pdf_r6_and_signoff_gate(client_for, base, make_quote):
-    assert TEMPLATE_VERSION == "2026.12-r10"
+    assert TEMPLATE_VERSION == "2026.12-r11"
     a = client_for("assistant")
     pdfs = []
     for ent in base["ents"]:
         _q, rid = make_quote(entity=ent, recipient=base["accs"][0], lines=((0, "2", "0"),), render=True)
         rev = QuoteRevision.objects.get(pk=rid)
-        assert rev.template_version == "2026.12-r10"
+        assert rev.template_version == "2026.12-r11"
         data = a.get(f"/api/quote-revisions/{rid}/pdf/").content
         assert data.startswith(b"%PDF")
         pdfs.append(data)

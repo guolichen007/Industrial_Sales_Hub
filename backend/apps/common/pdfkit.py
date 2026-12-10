@@ -1,11 +1,19 @@
-"""PDF 基础设施：中文字体嵌入、确定性输出、页码画布、私有存储。
+"""PDF 基础设施：多字体 Profile 中文字体嵌入、并发安全、确定性输出、页码画布、私有存储。
 
-模板不接受任何用户 HTML/脚本；所有排版由代码定义，数据只来自冻结快照。
+R11 字体架构：
+- A（博恩特 / Songti）：AR PL SungtiL GB（gbsn00lp.ttf）
+- B（孚尔德 / Heiti）：WenQuanYi Micro Hei（wqy-microhei.ttc）
+- C（科莱德 / Kaiti）：AR PL KaitiM GB（gkai00mp.ttf）
+- DEFAULT（合同/业绩/历史兼容）：独立默认中文字体，与 A/B/C 互不干扰。
+
+每个 Profile 独立注册、独立缓存（受线程锁保护），并发生成 A/B/C 报价时绝无全局字体状态竞争。
+A/B/C 字体资产缺失时明确抛出 FontUnavailableError，绝不静默退回 DroidSansFallback。
 """
 import hashlib
 import json
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 
@@ -20,91 +28,295 @@ FONT = "CJK"
 FONT_BOLD = "CJK-Bold"
 LATIN = "LatinSans"
 LATIN_BOLD = "LatinSans-Bold"
-_registered = None
-_cjk_cmap = None
-_latin_cmap = set()
+
+BUNDLED_DIR = Path(__file__).resolve().parent.parent.parent / "fonts"
 
 _LATIN_CANDIDATES = [
-    (str(Path(__file__).resolve().parent.parent.parent / "fonts" / "DejaVuSans.ttf"), str(Path(__file__).resolve().parent.parent.parent / "fonts" / "DejaVuSans-Bold.ttf")),
+    (str(BUNDLED_DIR / "DejaVuSans.ttf"), str(BUNDLED_DIR / "DejaVuSans-Bold.ttf")),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
     ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/arialbd.ttf"),
     ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
 ]
 
-BUNDLED_DIR = Path(__file__).resolve().parent.parent.parent / "fonts"
-
-_CANDIDATES = [
-    # (路径, subfontIndex)。首选仓库内置可分发字体（固定版本与校验和，保证不同主机输出一致）
+_DEFAULT_CANDIDATES = [
     (str(BUNDLED_DIR / "DroidSansFallbackFull.ttf"), 0),
+    (str(BUNDLED_DIR / "wqy-microhei.ttc"), 0),
     ("C:/Windows/Fonts/msyh.ttc", 0),
     ("C:/Windows/Fonts/simhei.ttf", 0),
     ("C:/Windows/Fonts/simsun.ttc", 0),
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
-    ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
     ("/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0),
-    ("/usr/share/fonts/truetype/arphic/uming.ttc", 0),
 ]
 
+# R11 三家公司独立字体 Profile 规格（固定开源字体文件 + 校验与独立注册名）
+FONT_PROFILE_SPECS = {
+    "A": {
+        "profile": "A",
+        "alias": "Songti",
+        "font": "CJK-Songti",
+        "bold": "CJK-Songti-Bold",
+        "filename": "gbsn00lp.ttf",
+        "subfont_index": 0,
+        "display_name": "AR PL SungtiL GB",
+    },
+    "B": {
+        "profile": "B",
+        "alias": "Heiti",
+        "font": "CJK-Heiti",
+        "bold": "CJK-Heiti-Bold",
+        "filename": "wqy-microhei.ttc",
+        "subfont_index": 0,
+        "display_name": "WenQuanYi Micro Hei",
+    },
+    "C": {
+        "profile": "C",
+        "alias": "Kaiti",
+        "font": "CJK-Kaiti",
+        "bold": "CJK-Kaiti-Bold",
+        "filename": "gkai00mp.ttf",
+        "subfont_index": 0,
+        "display_name": "AR PL KaitiM GB",
+    },
+}
 
-def register_fonts():
-    """注册并嵌入中文 TrueType 字体；找不到时退回 Adobe CID 字体（不嵌入，仅作开发兜底）。"""
+_PROFILE_ALIASES = {
+    "A": "A", "SONGTI": "A", "SONG": "A",
+    "B": "B", "HEITI": "B", "HEI": "B",
+    "C": "C", "KAITI": "C", "KAI": "C",
+    "DEFAULT": "DEFAULT",
+}
+
+_FONT_NAME_TO_PROFILE = {
+    "CJK-Songti": "A", "CJK-Songti-Bold": "A",
+    "CJK-Heiti": "B", "CJK-Heiti-Bold": "B",
+    "CJK-Kaiti": "C", "CJK-Kaiti-Bold": "C",
+    FONT: "DEFAULT", FONT_BOLD: "DEFAULT",
+}
+
+_lock = threading.RLock()
+_profiles: dict[str, dict] = {}
+_latin_info: dict | None = None
+_registered = None  # 兼容旧代码只读检查（指向 DEFAULT Profile）
+
+
+class FontUnavailableError(RuntimeError):
+    """正式报价所需字体资产缺失或损坏：明确拒绝，绝不静默退回 DroidSansFallback。"""
+
+
+def _normalize_profile(profile=None, font_name: str | None = None) -> str:
+    if profile:
+        key = _PROFILE_ALIASES.get(str(profile).strip().upper())
+        if key:
+            return key
+        raise FontUnavailableError(f"未知字体 Profile：{profile}")
+    if font_name and font_name in _FONT_NAME_TO_PROFILE:
+        return _FONT_NAME_TO_PROFILE[font_name]
+    return "DEFAULT"
+
+
+def _ensure_latin() -> dict:
+    global _latin_info
+    if _latin_info is not None:
+        return _latin_info
+    latin_cands = [(settings.PDF_LATIN_FONT_PATH, settings.PDF_LATIN_FONT_PATH)] if settings.PDF_LATIN_FONT_PATH else []
+    for reg, bold in latin_cands + _LATIN_CANDIDATES:
+        if reg and os.path.exists(reg):
+            try:
+                lf = TTFont(LATIN, reg)
+                pdfmetrics.registerFont(lf)
+                pdfmetrics.registerFont(TTFont(LATIN_BOLD, bold if (bold and os.path.exists(bold)) else reg))
+                _latin_info = {
+                    "latin": LATIN,
+                    "latin_bold": LATIN_BOLD,
+                    "latin_path": Path(reg).name,
+                    "latin_cmap": frozenset(lf.face.charToGlyph.keys()),
+                }
+                return _latin_info
+            except Exception:  # noqa: BLE001
+                continue
+    _latin_info = {"latin": None, "latin_bold": None, "latin_path": None, "latin_cmap": frozenset()}
+    return _latin_info
+
+
+def _register_strict_profile(key: str) -> dict:
+    spec = FONT_PROFILE_SPECS[key]
+    font_path = BUNDLED_DIR / spec["filename"]
+    if not font_path.is_file():
+        raise FontUnavailableError(
+            f"缺少模板 {key}（{spec['alias']}）所需的开源字体资产 {spec['filename']}（预期路径：{font_path}），"
+            "已拒绝退回 DroidSansFallback。"
+        )
+    try:
+        idx = spec["subfont_index"]
+        tf_reg = TTFont(spec["font"], str(font_path), subfontIndex=idx)
+        pdfmetrics.registerFont(tf_reg)
+        tf_bold = TTFont(spec["bold"], str(font_path), subfontIndex=idx)
+        pdfmetrics.registerFont(tf_bold)
+    except Exception as exc:  # noqa: BLE001
+        raise FontUnavailableError(f"加载模板 {key} 字体 {spec['filename']} 失败：{exc}") from exc
+
+    lat = _ensure_latin()
+    if not lat["latin"]:
+        raise FontUnavailableError("缺少拉丁混排字体 DejaVuSans，无法确保英文与金额排版一致性。")
+
+    # 仅针对 GB2312 之外极少数生僻汉字提供 WenQuanYi Micro Hei 单字补齐（绝不退回 DroidSansFallback）
+    ext_fallback = None
+    ext_fallback_cmap = frozenset()
+    if key != "B":
+        b_prof = _profiles.get("B") or _register_strict_profile("B")
+        ext_fallback = b_prof["font"]
+        ext_fallback_cmap = b_prof["cmap"]
+
+    info = {
+        "profile": key,
+        "alias": spec["alias"],
+        "display_name": spec["display_name"],
+        "font": spec["font"],
+        "bold": spec["bold"],
+        "embedded": True,
+        "path": spec["filename"],
+        "subfont_index": spec["subfont_index"],
+        "cmap": frozenset(tf_reg.face.charToGlyph.keys()),
+        "latin": lat["latin"],
+        "latin_bold": lat["latin_bold"],
+        "latin_path": lat["latin_path"],
+        "latin_cmap": lat["latin_cmap"],
+        "cjk_fallback": ext_fallback,
+        "cjk_fallback_cmap": ext_fallback_cmap,
+        "strict_latin_ascii": True,
+    }
+    _profiles[key] = info
+    return info
+
+
+def _register_default_profile() -> dict:
     global _registered
-    if _registered:
-        return _registered
     paths = []
     if settings.PDF_FONT_PATH:
         paths.append((settings.PDF_FONT_PATH, 0))
-    paths += _CANDIDATES
+    paths += _DEFAULT_CANDIDATES
+    lat = _ensure_latin()
     for path, idx in paths:
         if path and os.path.exists(path):
             try:
                 f = TTFont(FONT, path, subfontIndex=idx)
                 pdfmetrics.registerFont(f)
                 pdfmetrics.registerFont(TTFont(FONT_BOLD, path, subfontIndex=idx))
-                global _cjk_cmap
-                _cjk_cmap = set(f.face.charToGlyph.keys())
-                _registered = {"font": FONT, "bold": FONT_BOLD, "embedded": True, "path": Path(path).name, "latin": None}
-                # 中文字体缺少的字符（拉丁、µ ² ℃ × 等）用拉丁后备字体按字符分段混排
-                latin = [(settings.PDF_LATIN_FONT_PATH, settings.PDF_LATIN_FONT_PATH)] if settings.PDF_LATIN_FONT_PATH else []
-                if True:
-                    for reg, bold in latin + _LATIN_CANDIDATES:
-                        if os.path.exists(reg):
-                            lf = TTFont(LATIN, reg)
-                            pdfmetrics.registerFont(lf)
-                            pdfmetrics.registerFont(TTFont(LATIN_BOLD, bold if os.path.exists(bold) else reg))
-                            global _latin_cmap
-                            _latin_cmap = set(lf.face.charToGlyph.keys())
-                            _registered["latin"] = LATIN
-                            _registered["latin_path"] = Path(reg).name
-                            break
-                return _registered
-            except Exception:  # noqa: BLE001 —— 字体不支持（如 CFF 轮廓）时尝试下一个
+                info = {
+                    "profile": "DEFAULT",
+                    "alias": "Default",
+                    "display_name": Path(path).name,
+                    "font": FONT,
+                    "bold": FONT_BOLD,
+                    "embedded": True,
+                    "path": Path(path).name,
+                    "subfont_index": idx,
+                    "cmap": frozenset(f.face.charToGlyph.keys()),
+                    "latin": lat["latin"],
+                    "latin_bold": lat["latin_bold"],
+                    "latin_path": lat["latin_path"],
+                    "latin_cmap": lat["latin_cmap"],
+                    "cjk_fallback": None,
+                    "cjk_fallback_cmap": frozenset(),
+                    "strict_latin_ascii": False,
+                }
+                _profiles["DEFAULT"] = info
+                _registered = info
+                return info
+            except Exception:  # noqa: BLE001
                 continue
     pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-    _registered = {"font": "STSong-Light", "bold": "STSong-Light", "embedded": False, "path": "STSong-Light(CID)", "latin": None}
-    return _registered
+    info = {
+        "profile": "DEFAULT",
+        "alias": "Default",
+        "display_name": "STSong-Light(CID)",
+        "font": "STSong-Light",
+        "bold": "STSong-Light",
+        "embedded": False,
+        "path": "STSong-Light(CID)",
+        "subfont_index": 0,
+        "cmap": frozenset(),
+        "latin": None,
+        "latin_bold": None,
+        "latin_path": None,
+        "latin_cmap": frozenset(),
+        "cjk_fallback": None,
+        "cjk_fallback_cmap": frozenset(),
+        "strict_latin_ascii": False,
+    }
+    _profiles["DEFAULT"] = info
+    _registered = info
+    return info
 
 
-def _runs(text: str):
-    """按“中文字体是否含该字符”切分文本，返回 [(use_latin, segment)]。"""
-    if not (_registered and _registered.get("latin")):
-        return [(False, text)]
-    out, cur, cur_latin = [], "", None
+def register_fonts(profile=None) -> dict:
+    """并发安全地注册并获取指定 Profile（A/B/C/Songti/Heiti/Kaiti/DEFAULT）的字体配置。"""
+    key = _normalize_profile(profile)
+    if key in _profiles:
+        return _profiles[key]
+    with _lock:
+        if key in _profiles:
+            return _profiles[key]
+        if key in FONT_PROFILE_SPECS:
+            return _register_strict_profile(key)
+        return _register_default_profile()
+
+
+def get_font_profile(profile=None, font_name: str | None = None) -> dict:
+    key = _normalize_profile(profile, font_name=font_name)
+    return register_fonts(key)
+
+
+def _styled_runs(text: str, profile=None, font_name: str | None = None) -> list[tuple[str, str]]:
+    """按目标 Profile 的独立 cmap 切分文本，返回 [(role, segment)]，role ∈ {'cjk', 'latin', 'fallback'}。"""
+    prof = get_font_profile(profile, font_name=font_name)
+    if not prof.get("latin"):
+        return [("cjk", text)]
+    cjk_cmap = prof["cmap"]
+    lat_cmap = prof["latin_cmap"]
+    fb_cmap = prof["cjk_fallback_cmap"]
+    strict_ascii = prof["strict_latin_ascii"]
+
+    out, cur, cur_role = [], "", None
     for ch in text:
         o = ord(ch)
-        # 优先中文字体；中文字体没有而拉丁字体有的字符用拉丁字体（都没有则交给中文字体显示占位）
-        lat = (o not in _cjk_cmap and o in _latin_cmap) or (o < 0x80 and o not in _cjk_cmap)
         if ch.isspace():
-            lat = cur_latin if cur_latin is not None else False
-        if cur_latin is None or lat == cur_latin:
+            role = cur_role if cur_role is not None else "cjk"
+        elif strict_ascii and o < 0x80 and o in lat_cmap:
+            # A/B/C 报价模板：ASCII 英文、数字、金额与技术单位统一走 DejaVuSans 混排，与金额单行测量同源一致
+            role = "latin"
+        elif o in cjk_cmap:
+            role = "cjk"
+        elif o in lat_cmap:
+            role = "latin"
+        elif o in fb_cmap and prof.get("cjk_fallback"):
+            role = "fallback"
+        elif o < 0x80 and o in lat_cmap:
+            role = "latin"
+        else:
+            role = "cjk"
+        if cur_role is None or role == cur_role:
             cur += ch
         else:
-            out.append((cur_latin, cur))
+            out.append((cur_role, cur))
             cur = ch
-        cur_latin = lat
+        cur_role = role
     if cur:
-        out.append((bool(cur_latin), cur))
+        out.append((cur_role or "cjk", cur))
     return out
+
+
+def _runs(text: str, profile=None, font_name: str | None = None):
+    """兼容接口：返回 [(use_latin: bool, segment)]。"""
+    return [(role == "latin", seg) for role, seg in _styled_runs(text, profile=profile, font_name=font_name)]
+
+
+def _font_for_role(prof: dict, role: str, base_font: str, bold: bool) -> str:
+    if role == "latin" and prof.get("latin"):
+        return prof["latin_bold"] if bold else prof["latin"]
+    if role == "fallback" and prof.get("cjk_fallback"):
+        return prof["cjk_fallback"]
+    return base_font
 
 
 _TECH_UNIT_UNITS = r"(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)"
@@ -120,24 +332,22 @@ _TOKEN_RE = re.compile(
 _NO_LINE_START = set("），。；：、》」】.,;:!?)]}%℃°")
 
 
-def mixed_width(text: str, font: str, size: float, bold: bool = False) -> float:
-    """使用与 mx() 完全相同的中英混排字体测量字符串宽度（单位 pt）。"""
+def mixed_width(text: str, font: str, size: float, bold: bool = False, profile=None) -> float:
+    """使用与 mx() 完全相同的 Profile 与混排字体测量字符串宽度（单位 pt）。"""
     if not text:
         return 0.0
-    register_fonts()
-    lat_font = LATIN_BOLD if bold else LATIN
+    prof = get_font_profile(profile, font_name=font)
     total = 0.0
-    for lat, seg in _runs(text):
-        total += pdfmetrics.stringWidth(seg, lat_font if lat else font, size)
+    for role, seg in _styled_runs(text, profile=prof["profile"]):
+        total += pdfmetrics.stringWidth(seg, _font_for_role(prof, role, font, bold), size)
     return total
 
 
-def _split_oversized_token(tok: str, avail_pt: float, font: str, size: float, bold: bool) -> list[str]:
+def _split_oversized_token(tok: str, avail_pt: float, font: str, size: float, bold: bool, profile=None) -> list[str]:
     """当单个超长型号/编码超过列宽时，优先在自然分隔符（-、_、/、.）处拆分，
     保持内置技术表达（如 25MPa、16L/min、380V/50Hz）不被拆断；仅当单段仍超宽时才按字符安全降级，绝不裁切。"""
-    if mixed_width(tok, font, size, bold) <= avail_pt:
+    if mixed_width(tok, font, size, bold, profile=profile) <= avail_pt:
         return [tok]
-    # 先把内嵌技术表达保护为原子片段，再按自然分隔符切分其余部分
     pieces = []
     pos = 0
     for m in _TECH_UNIT_RE.finditer(tok):
@@ -151,21 +361,20 @@ def _split_oversized_token(tok: str, avail_pt: float, font: str, size: float, bo
 
     lines, cur = [], ""
     for p in pieces:
-        if cur and mixed_width(cur + p, font, size, bold) <= avail_pt:
+        if cur and mixed_width(cur + p, font, size, bold, profile=profile) <= avail_pt:
             cur += p
-        elif not cur and mixed_width(p, font, size, bold) <= avail_pt:
+        elif not cur and mixed_width(p, font, size, bold, profile=profile) <= avail_pt:
             cur = p
         else:
             if cur:
                 lines.append(cur)
                 cur = ""
-            if mixed_width(p, font, size, bold) <= avail_pt:
+            if mixed_width(p, font, size, bold, profile=profile) <= avail_pt:
                 cur = p
             else:
-                # 单个原子片段依然超过极窄列宽：按字符安全降级换行，避免裁切丢失字符
                 buf = ""
                 for ch in p:
-                    if buf and mixed_width(buf + ch, font, size, bold) > avail_pt:
+                    if buf and mixed_width(buf + ch, font, size, bold, profile=profile) > avail_pt:
                         lines.append(buf)
                         buf = ch
                     else:
@@ -176,16 +385,15 @@ def _split_oversized_token(tok: str, avail_pt: float, font: str, size: float, bo
     return lines or [tok]
 
 
-def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bool = False) -> str:
-    """基于实际混排字体宽度与列可用宽度的确定性换行器。
-    - 保护 25MPa、380V、3.5kW、16L/min、12500N·m、IP55 等技术表达不被 ReportLab CJK 折行器拆断；
-    - 长型号优先在 -/_/./ 处自然折行，极窄列下按字符安全降级，绝不裁切或丢字。"""
+def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bool = False, profile=None) -> str:
+    """基于实际 Profile 混排字体宽度与列可用宽度的确定性换行器。"""
     if text is None:
         return ""
     s = str(text)
     if not s or avail_pt <= 8:
         return s
-    # 规范数字与单位间的空白为不换行空格，防止 25 MPa 被拆开
+    prof = get_font_profile(profile, font_name=font)
+    pk = prof["profile"]
     s = _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", s)
     usable = max(avail_pt - 1.5, 8.0)
     out_lines = []
@@ -193,7 +401,7 @@ def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bo
         if not raw_line:
             out_lines.append("")
             continue
-        if mixed_width(raw_line, font, size, bold) <= usable:
+        if mixed_width(raw_line, font, size, bold, profile=pk) <= usable:
             out_lines.append(raw_line)
             continue
         tokens = _TOKEN_RE.findall(raw_line)
@@ -202,27 +410,26 @@ def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bo
             if tok.isspace():
                 if not cur:
                     continue
-                if mixed_width(cur + " ", font, size, bold) <= usable:
+                if mixed_width(cur + " ", font, size, bold, profile=pk) <= usable:
                     cur += " "
                 else:
                     out_lines.append(cur.rstrip())
                     cur = ""
                 continue
             cand = cur + tok
-            if mixed_width(cand, font, size, bold) <= usable:
+            if mixed_width(cand, font, size, bold, profile=pk) <= usable:
                 cur = cand
                 continue
-            # 标点尽量不落到行首
-            if len(tok) == 1 and tok in _NO_LINE_START and cur and mixed_width(cand, font, size, bold) <= usable + size * 0.4:
+            if len(tok) == 1 and tok in _NO_LINE_START and cur and mixed_width(cand, font, size, bold, profile=pk) <= usable + size * 0.4:
                 cur = cand
                 continue
             if cur:
                 out_lines.append(cur.rstrip())
                 cur = ""
-            if mixed_width(tok, font, size, bold) <= usable:
+            if mixed_width(tok, font, size, bold, profile=pk) <= usable:
                 cur = tok
             else:
-                parts = _split_oversized_token(tok, usable, font, size, bold)
+                parts = _split_oversized_token(tok, usable, font, size, bold, profile=pk)
                 out_lines.extend(parts[:-1])
                 cur = parts[-1]
         if cur:
@@ -231,35 +438,41 @@ def wrap_mixed_text(text: str, avail_pt: float, font: str, size: float, bold: bo
 
 
 def _protect_tech_units(text: str) -> str:
-    """规范数字与技术单位之间的空白，供未显式预折行的常规段落使用。"""
     if not text:
         return text
     return _TECH_UNIT_SPACE_RE.sub(lambda m: f"{m.group(1)}\u00a0{m.group(2)}", text)
 
 
-def mx(text, bold=False, *, prewrapped=False) -> str:
-    """转义 + 中英文字体混排标记，供 Paragraph 使用。"""
+def mx(text, bold=False, *, prewrapped=False, profile=None) -> str:
+    """转义 + 按指定 Profile 进行中英文字体混排标记，供 Paragraph 使用。"""
     from xml.sax.saxutils import escape
 
+    prof = get_font_profile(profile)
     raw = "" if text is None else str(text)
     text = raw if prewrapped else _protect_tech_units(raw)
     parts = []
-    for lat, seg in _runs(text):
+    for role, seg in _styled_runs(text, profile=prof["profile"]):
         e = escape(seg).replace("\n", "<br/>")
-        parts.append(f"<font name='{LATIN_BOLD if bold else LATIN}'>{e}</font>" if lat else e)
+        if role == "latin" and prof.get("latin"):
+            parts.append(f"<font name='{prof['latin_bold'] if bold else prof['latin']}'>{e}</font>")
+        elif role == "fallback" and prof.get("cjk_fallback"):
+            parts.append(f"<font name='{prof['cjk_fallback']}'>{e}</font>")
+        else:
+            parts.append(e)
     return "".join(parts)
 
 
-def draw_mixed(c, x, y, text, font, size, align="left"):
-    runs = _runs(text)
-    widths = [pdfmetrics.stringWidth(seg, LATIN if lat else font, size) for lat, seg in runs]
+def draw_mixed(c, x, y, text, font, size, align="left", profile=None):
+    prof = get_font_profile(profile, font_name=font)
+    runs = _styled_runs(text, profile=prof["profile"])
+    widths = [pdfmetrics.stringWidth(seg, _font_for_role(prof, role, font, False), size) for role, seg in runs]
     total = sum(widths)
     if align == "right":
         x -= total
     elif align == "center":
         x -= total / 2
-    for (lat, seg), w in zip(runs, widths):
-        c.setFont(LATIN if lat else font, size)
+    for (role, seg), w in zip(runs, widths):
+        c.setFont(_font_for_role(prof, role, font, False), size)
         c.drawString(x, y, seg)
         x += w
 
@@ -272,8 +485,9 @@ def sha256_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-def make_numbered_canvas(footer_left: str, font: str, color=(0.45, 0.5, 0.55)):
-    """两遍渲染以输出“第 x 页 / 共 y 页”。"""
+def make_numbered_canvas(footer_left: str, font: str, color=(0.45, 0.5, 0.55), profile=None):
+    """两遍渲染以输出“第 x 页 / 共 y 页”，页脚使用与正文相同的字体 Profile。"""
+    prof_key = _normalize_profile(profile, font_name=font)
 
     class NumberedCanvas(rl_canvas.Canvas):
         def __init__(self, *args, **kwargs):
@@ -299,8 +513,8 @@ def make_numbered_canvas(footer_left: str, font: str, color=(0.45, 0.5, 0.55)):
             self.setFillColorRGB(*color)
             self.setStrokeColorRGB(0.85, 0.87, 0.9)
             self.line(15 * mm, 13 * mm, w - 15 * mm, 13 * mm)
-            draw_mixed(self, 15 * mm, 9 * mm, footer_left[:90], font, 7.5)
-            draw_mixed(self, w - 15 * mm, 9 * mm, f"第 {self._pageNumber} 页 / 共 {total} 页", font, 7.5, align="right")
+            draw_mixed(self, 15 * mm, 9 * mm, footer_left[:90], font, 7.5, profile=prof_key)
+            draw_mixed(self, w - 15 * mm, 9 * mm, f"第 {self._pageNumber} 页 / 共 {total} 页", font, 7.5, align="right", profile=prof_key)
             self.restoreState()
 
     return NumberedCanvas

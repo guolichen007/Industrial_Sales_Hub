@@ -63,8 +63,9 @@ def test_r031_to_r032_migration_preserves_legacy_presets_and_quotes():
         pv2 = QuotePresetVersion.objects.create(preset=preset, version=2, payload={"commercial": {"valid_days": 45}, "lines": []}, created_by=u)
         use = QuotePresetUse.objects.create(preset_version=pv2, target_quote=q, target_revision=rev, used_by=u, request_id="legacy-use-1")
 
-        # 执行 R03.2 增量迁移
-        MigrationExecutor(connection).migrate(R032_TARGETS)
+        # 执行 R03.2 及后续增量迁移至最新 Schema（不遗留旧 Schema 给后续测试）
+        exec_up = MigrationExecutor(connection)
+        exec_up.migrate(exec_up.loader.graph.leaf_nodes())
 
         from apps.organizations.models import LegalEntity as NewEntity
         from apps.quotations.models import QuotePreset as NewPreset, QuotePresetUse as NewUse, QuotePresetVersion as NewVer, QuoteRevision as NewRev
@@ -92,4 +93,5 @@ def test_r031_to_r032_migration_preserves_legacy_presets_and_quotes():
         assert nrev.pdf_sha256 == pdf_sha
         assert hashlib.sha256(read_private(nrev.pdf_storage_key)).hexdigest() == pdf_sha
     finally:
-        MigrationExecutor(connection).migrate(R032_TARGETS)
+        exec_fin = MigrationExecutor(connection)
+        exec_fin.migrate(exec_fin.loader.graph.leaf_nodes())

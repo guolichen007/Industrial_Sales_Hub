@@ -340,7 +340,7 @@ def test_r10_p1_p2_template_c_kelad_pdf_xlsx_and_long_list_merge(client_for, bas
 
 # ------------------------------------------------------------------ P4：r9 → r10 版本门禁与合同版本不变
 def test_r10_p4_r9_signoff_and_preview_cannot_authorize_r10(client_for, base, users):
-    assert TEMPLATE_VERSION == "2026.12-r10"
+    assert TEMPLATE_VERSION == "2026.12-r11"
     assert ContractRevision.TEMPLATE_VERSION == "2026.12-r1"
 
     ent = base["ents"][0]
