@@ -192,28 +192,28 @@ def test_r11_excel_chinese_fonts_per_company():
 
 
 def test_r11_r10_signoff_and_preview_cannot_authorize_r11(client_for, base, users):
-    """模板升至 2026.12-r11，合同版本保持 2026.12-r1，r10 签收和 r10 预览确认不能授权 r11。"""
-    assert TEMPLATE_VERSION == "2026.12-r11"
+    """模板升至 2026.12-r12，合同版本保持 2026.12-r1，r11 签收和 r11 预览确认不能授权 r12。"""
+    assert TEMPLATE_VERSION == "2026.12-r12"
     assert ContractRevision.TEMPLATE_VERSION == "2026.12-r1"
 
     ent = base["ents"][0]
     TemplateSignoff.objects.filter(entity=ent).delete()
     TemplateSignoffPreview.objects.filter(entity=ent).delete()
     TemplateSignoff.objects.create(
-        entity=ent, template_key=ent.template_key, template_version="2026.12-r10",
-        config_sha256=ent.signoff_config_sha256(), config={}, note="r10 历史签收", signed_by=users["leader"],
+        entity=ent, template_key=ent.template_key, template_version="2026.12-r11",
+        config_sha256=ent.signoff_config_sha256(), config={}, note="r11 历史签收", signed_by=users["leader"],
     )
     assert ent.current_signoff() is None
     assert ent.quote_signoff_status()["status"] == "VERSION_CHANGED"
 
     TemplateSignoffPreview.objects.create(
         entity=ent, kind=TemplateSignoffPreview.QUOTE, template_key=ent.template_key,
-        template_version="2026.12-r10", config_sha256=ent.signoff_config_sha256(),
+        template_version="2026.12-r11", config_sha256=ent.signoff_config_sha256(),
         preview_pdf_sha256="b" * 64, confirmed_by=users["leader"], confirmed_at=timezone.now(),
     )
     l = client_for("leader")
     rs = l.post(f"/api/legal-entities/{ent.id}/signoff/", {
-        "note": "尝试用 r10 预览直接签收 r11",
+        "note": "尝试用 r11 预览直接签收 r12",
         "preview_pdf_sha256": "b" * 64,
         "checklist": list(QUOTE_SIGNOFF_CHECKLIST),
     }, format="json")

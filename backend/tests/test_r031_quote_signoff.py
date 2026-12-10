@@ -118,9 +118,9 @@ def test_quote_signoff_permissions_invalidation_and_history(client_for, base, us
     assert e_ver["signoff"] is None
     assert e_ver["signoff_status"]["status"] == "VERSION_CHANGED"
     assert e_ver["signoff_status"]["previous_version"] == "2026.12-r5"
-    assert e_ver["signoff_status"]["current_version"] == "2026.12-r11"
+    assert e_ver["signoff_status"]["current_version"] == "2026.12-r12"
     # 重签 r9 成功且保留 r5 历史记录
     sha5 = _preview_and_confirm_quote(dual_c, ent.id)
     assert dual_c.post(f"/api/legal-entities/{ent.id}/signoff/", {"note": "升级 r9 后重新核对签收", "checklist": list(QUOTE_SIGNOFF_CHECKLIST), "preview_pdf_sha256": sha5}, format="json").status_code == 201
     hist = leader_c.get(f"/api/legal-entities/{ent.id}/signoffs/").json()
-    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r11"}
+    assert {h["template_version"] for h in hist} >= {"2026.12-r5", "2026.12-r12"}

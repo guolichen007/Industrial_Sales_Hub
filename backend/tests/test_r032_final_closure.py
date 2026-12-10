@@ -246,7 +246,7 @@ def test_signoff_anti_resurrection_and_version_binding_and_no_op_cr(client_for, 
     assert ent.current_signoff() is None, "旧版 r8 签收绝不能授权新版 r9！"
     assert ent.quote_signoff_status()["status"] == "VERSION_CHANGED"
     assert ent.quote_signoff_status()["previous_version"] == "2026.12-r8"
-    assert ent.quote_signoff_status()["current_version"] == "2026.12-r11"
+    assert ent.quote_signoff_status()["current_version"] == "2026.12-r12"
     # 直接签收路径：仅存在 r8 预览确认记录时，不能授权 r9 签收（409 preview_required）
     from apps.organizations.models import TemplateSignoffPreview
     from django.utils import timezone as dj_tz

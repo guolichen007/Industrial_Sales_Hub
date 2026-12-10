@@ -100,9 +100,9 @@ def _assert_amount_layout(pdf, snap):
 
 # ------------------------------------------------------------------ 单元：适配函数确定性 + 阻断
 def test_template_version_bumped_for_layout_change():
-    # R11 换版契约：2026.12-r10 → 2026.12-r11（A=宋体 / B=黑体 / C=楷体 独立并发安全字体 Profile）；旧快照原样读取，不重渲染。
+    # R12 换版契约：2026.12-r11 → 2026.12-r12（CJK 局部合成粗体 + C 模板分级外框）；旧快照原样读取，不重渲染。
     # 本断言保留“版式/字体变更必须显式升级模板版本”的门禁语义。
-    assert TEMPLATE_VERSION == "2026.12-r11"
+    assert TEMPLATE_VERSION == "2026.12-r12"
 
 
 

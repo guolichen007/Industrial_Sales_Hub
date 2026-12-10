@@ -49,7 +49,7 @@ from .templates_spec import (
     sanitize_footer_note,
 )
 
-TEMPLATE_VERSION = "2026.12-r11"  # R11 三家公司字体差异化版：A=宋体(AR PL SungtiL GB) / B=黑体(WenQuanYi Micro Hei) / C=楷体(AR PL KaitiM GB) 独立并发安全字体 Profile
+TEMPLATE_VERSION = "2026.12-r12"  # R12：CJK 局部合成粗体（2 Tr）+ C 模板表格分级外框（0.75pt/1.75pt），沿用 A=宋体 / B=黑体 / C=楷体 独立并发安全字体 Profile
 TRIAL_MARK = "试用 · 模板未签收 · 非正式报价"
 DRAFT_MARK = "草稿预览 · 非正式报价"
 CHANGE_PREVIEW_MARK = "模板变更审批预览 · 非正式报价"
@@ -630,7 +630,17 @@ def _build_c(ctx, W):
         else:
             prev = ln["name"]
     lt = Table(rows, colWidths=cols, repeatRows=1)
-    st = [("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]), ("GRID", (0, 0), (-1, -1), 0.5, INK), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), pad_c), ("BOTTOMPADDING", (0, 0), (-1, -1), pad_c)]
+    st = [
+        ("BACKGROUND", (0, 0), (-1, 0), ctx.palette["head_a"]),
+        ("GRID", (0, 0), (-1, -1), 0.75, INK),
+        ("LINEABOVE", (0, 0), (-1, 0), 1.75, INK),
+        ("LINEBELOW", (0, 0), (-1, 0), 1.75, INK),
+        ("LINEBEFORE", (0, 0), (0, -1), 1.75, INK),
+        ("LINEBELOW", (0, -1), (-1, -1), 1.75, INK),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_c),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_c),
+    ]
     merged = {}
     for a, b in spans:
         merged[a] = max(merged.get(a, a), b)

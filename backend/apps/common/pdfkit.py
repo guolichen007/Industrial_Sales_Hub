@@ -23,6 +23,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
+from reportlab.pdfgen.textobject import PDFTextObject
 
 FONT = "CJK"
 FONT_BOLD = "CJK-Bold"
@@ -93,6 +94,70 @@ _FONT_NAME_TO_PROFILE = {
     FONT: "DEFAULT", FONT_BOLD: "DEFAULT",
 }
 
+_CJK_BOLD_FONTS = frozenset(spec["bold"] for spec in FONT_PROFILE_SPECS.values())
+
+
+def _cjk_bold_stroke_width(font_size: float) -> float:
+    """按字号计算 CJK 合成粗体微细描边宽度（pt），仅用于 A/B/C CJK Bold Profile。"""
+    return round(min(0.28, max(0.10, float(font_size) * 0.015)), 4)
+
+
+class _SyntheticBoldTextObject(PDFTextObject):
+    """仅对 A/B/C CJK Bold Profile 启用 Fill+Stroke（2 Tr）合成加粗的局部 TextObject。
+
+    - 描边颜色始终同步当前文字填充颜色。
+    - 切换到 Regular / Latin 字体立即恢复普通填充模式（0 Tr）。
+    - 初始化时显式复位为 0 Tr，再按当前字体同步，避免跨对象状态污染。
+    """
+
+    def __init__(self, canvas, x=0, y=0, direction=None):
+        super().__init__(canvas, x=x, y=y, direction=direction)
+        self._fillColorObj = getattr(canvas, "_fillColorObj", (0, 0, 0))
+        self._textRenderMode = 0
+        self._code.append("0 Tr")
+        self._sync_synthetic_bold()
+
+    def _sync_stroke_color(self):
+        color = getattr(self, "_fillColorObj", None)
+        if color is None:
+            color = getattr(self._canvas, "_fillColorObj", (0, 0, 0))
+        if color is not None:
+            self.setStrokeColor(color)
+
+    def _sync_synthetic_bold(self):
+        if self._fontname in _CJK_BOLD_FONTS:
+            sw = _cjk_bold_stroke_width(self._fontsize or 9.0)
+            self._sync_stroke_color()
+            self._code.append(f"{sw:g} w 1 j")
+            if self._textRenderMode != 2:
+                self.setTextRenderMode(2)
+        else:
+            if self._textRenderMode != 0:
+                self.setTextRenderMode(0)
+
+    def setFont(self, psfontname, size, leading=None):
+        super().setFont(psfontname, size, leading=leading)
+        self._sync_synthetic_bold()
+
+    def _setFont(self, psfontname, size):
+        super()._setFont(psfontname, size)
+        self._sync_synthetic_bold()
+
+    def setFillColor(self, aColor, alpha=None):
+        super().setFillColor(aColor, alpha=alpha)
+        if self._fontname in _CJK_BOLD_FONTS:
+            self._sync_stroke_color()
+
+    def setFillGray(self, gray, alpha=None):
+        super().setFillGray(gray, alpha=alpha)
+        if self._fontname in _CJK_BOLD_FONTS:
+            self._sync_stroke_color()
+
+    def setFillColorCMYK(self, c, m, y, k, alpha=None):
+        super().setFillColorCMYK(c, m, y, k, alpha=alpha)
+        if self._fontname in _CJK_BOLD_FONTS:
+            self._sync_stroke_color()
+
 _lock = threading.RLock()
 _profiles: dict[str, dict] = {}
 _latin_info: dict | None = None
@@ -161,10 +226,12 @@ def _register_strict_profile(key: str) -> dict:
 
     # 仅针对 GB2312 之外极少数生僻汉字提供 WenQuanYi Micro Hei 单字补齐（绝不退回 DroidSansFallback）
     ext_fallback = None
+    ext_fallback_bold = None
     ext_fallback_cmap = frozenset()
     if key != "B":
         b_prof = _profiles.get("B") or _register_strict_profile("B")
         ext_fallback = b_prof["font"]
+        ext_fallback_bold = b_prof["bold"]
         ext_fallback_cmap = b_prof["cmap"]
 
     info = {
@@ -182,6 +249,7 @@ def _register_strict_profile(key: str) -> dict:
         "latin_path": lat["latin_path"],
         "latin_cmap": lat["latin_cmap"],
         "cjk_fallback": ext_fallback,
+        "cjk_fallback_bold": ext_fallback_bold,
         "cjk_fallback_cmap": ext_fallback_cmap,
         "strict_latin_ascii": True,
     }
@@ -217,6 +285,7 @@ def _register_default_profile() -> dict:
                     "latin_path": lat["latin_path"],
                     "latin_cmap": lat["latin_cmap"],
                     "cjk_fallback": None,
+                    "cjk_fallback_bold": None,
                     "cjk_fallback_cmap": frozenset(),
                     "strict_latin_ascii": False,
                 }
@@ -312,11 +381,12 @@ def _runs(text: str, profile=None, font_name: str | None = None):
 
 
 def _font_for_role(prof: dict, role: str, base_font: str, bold: bool) -> str:
+    is_bold = bool(bold or (base_font and base_font == prof.get("bold")))
     if role == "latin" and prof.get("latin"):
-        return prof["latin_bold"] if bold else prof["latin"]
+        return prof["latin_bold"] if is_bold else prof["latin"]
     if role == "fallback" and prof.get("cjk_fallback"):
-        return prof["cjk_fallback"]
-    return base_font
+        return (prof.get("cjk_fallback_bold") or prof["cjk_fallback"]) if is_bold else prof["cjk_fallback"]
+    return prof["bold"] if is_bold else prof["font"]
 
 
 _TECH_UNIT_UNITS = r"(?:MPa|kPa|GPa|Pa|kW|MW|kHz|MHz|Hz|kV|mV|V|mA|A|mm|cm|km|kg|mg|L/min|m³/h|r/min|rpm|N·m|Nm|kN|℃|°C|%)"
@@ -456,23 +526,27 @@ def mx(text, bold=False, *, prewrapped=False, profile=None) -> str:
         if role == "latin" and prof.get("latin"):
             parts.append(f"<font name='{prof['latin_bold'] if bold else prof['latin']}'>{e}</font>")
         elif role == "fallback" and prof.get("cjk_fallback"):
-            parts.append(f"<font name='{prof['cjk_fallback']}'>{e}</font>")
+            fb_font = (prof.get("cjk_fallback_bold") or prof["cjk_fallback"]) if bold else prof["cjk_fallback"]
+            parts.append(f"<font name='{fb_font}'>{e}</font>")
+        elif bold:
+            parts.append(f"<font name='{prof['bold']}'>{e}</font>")
         else:
             parts.append(e)
     return "".join(parts)
 
 
-def draw_mixed(c, x, y, text, font, size, align="left", profile=None):
+def draw_mixed(c, x, y, text, font, size, align="left", profile=None, bold=False):
     prof = get_font_profile(profile, font_name=font)
+    is_bold = bool(bold or (font and font == prof.get("bold")))
     runs = _styled_runs(text, profile=prof["profile"])
-    widths = [pdfmetrics.stringWidth(seg, _font_for_role(prof, role, font, False), size) for role, seg in runs]
+    widths = [pdfmetrics.stringWidth(seg, _font_for_role(prof, role, font, is_bold), size) for role, seg in runs]
     total = sum(widths)
     if align == "right":
         x -= total
     elif align == "center":
         x -= total / 2
     for (role, seg), w in zip(runs, widths):
-        c.setFont(_font_for_role(prof, role, font, False), size)
+        c.setFont(_font_for_role(prof, role, font, is_bold), size)
         c.drawString(x, y, seg)
         x += w
 
@@ -488,12 +562,24 @@ def sha256_bytes(b: bytes) -> str:
 def make_numbered_canvas(footer_left: str, font: str, color=(0.45, 0.5, 0.55), profile=None):
     """两遍渲染以输出“第 x 页 / 共 y 页”，页脚使用与正文相同的字体 Profile。"""
     prof_key = _normalize_profile(profile, font_name=font)
+    use_synthetic_bold = prof_key in FONT_PROFILE_SPECS
 
     class NumberedCanvas(rl_canvas.Canvas):
         def __init__(self, *args, **kwargs):
             kwargs.setdefault("invariant", 1)
             super().__init__(*args, **kwargs)
             self._saved = []
+
+        if use_synthetic_bold:
+            def beginText(self, x=0, y=0, direction=None):
+                return _SyntheticBoldTextObject(self, x, y, direction=direction)
+
+            def drawText(self, aTextObject):
+                self.saveState()
+                try:
+                    super().drawText(aTextObject)
+                finally:
+                    self.restoreState()
 
         def showPage(self):
             self._saved.append(dict(self.__dict__))
