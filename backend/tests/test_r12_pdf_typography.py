@@ -184,7 +184,14 @@ def test_r12_concurrent_abc_rendering_no_font_pollution_and_text_intact():
         compact_txt = re.sub(r"\s+", "", txt)
         assert "2 Tr" in stream and "0 Tr" in stream
         assert not any("DroidSans" in f for f in fn_set)
-        assert "防爆单线电动润滑系统" in compact_txt
+        expected_entity = {
+            "A": "博恩特机电设备（北京）有限公司",
+            "B": "孚尔德传动技术（北京）有限公司",
+            "C": "科莱德工业设备（北京）有限公司",
+        }[tk]
+        assert expected_entity in compact_txt
+        # pdftotext -layout 在窄列换行时会与同行相邻列交错输出，逐段核验产品名与关键字符完整
+        assert "防爆" in compact_txt and "润滑系统" in compact_txt
         if tk in ("A", "B"):
             assert "25MPa" in txt
         else:
