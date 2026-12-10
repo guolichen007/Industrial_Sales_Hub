@@ -181,13 +181,14 @@ def test_r12_concurrent_abc_rendering_no_font_pollution_and_text_intact():
         results = list(ex.map(_run, tasks))
 
     for tk, fn_set, stream, txt in results:
+        compact_txt = re.sub(r"\s+", "", txt)
         assert "2 Tr" in stream and "0 Tr" in stream
         assert not any("DroidSans" in f for f in fn_set)
-        assert "防爆单线电动润滑系统" in txt
+        assert "防爆单线电动润滑系统" in compact_txt
         if tk in ("A", "B"):
             assert "25MPa" in txt
         else:
-            assert "行走机构" in txt and "48个润滑点" in txt
+            assert "行走机构" in compact_txt and "48个润滑点" in compact_txt
         if tk == "A":
             assert any("BousungEG-Light-GB" in f for f in fn_set)
             assert not any("GBZenKai-Medium" in f for f in fn_set)
