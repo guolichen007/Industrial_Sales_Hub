@@ -205,7 +205,10 @@ def test_sales_export_limited_to_own_performances(client_for, users, base):
     _perf(users, title="我的")
     _perf(users, title="别人的", sales_owner=users["sales2"])
     r = client_for("sales").get("/api/performances/export/")
-    titles = [row[0].value for row in load_workbook(io.BytesIO(r.content)).active.iter_rows(min_row=2)]
+    ws = load_workbook(io.BytesIO(r.content)).active
+    headers = [c.value for c in ws[1]]
+    title_idx = headers.index("项目名称")
+    titles = [row[title_idx].value for row in ws.iter_rows(min_row=2)]
     assert titles == ["我的"]
 
 

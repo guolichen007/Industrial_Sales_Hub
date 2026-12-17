@@ -21,8 +21,9 @@ class Command(BaseCommand):
         parser.add_argument("--expect-manifest", default=None)
         parser.add_argument("--private-dir", default=None, help="在指定私有目录（例如恢复 staging 目录）上校验文件")
         parser.add_argument("--ignore-tables", default="", help="不参与行数比对的数据库表（逗号分隔；仅限迁移新建的表）")
+        parser.add_argument("--allow-growth-tables", default="", help="允许因前向迁移预置种子而只增不减的字典表（逗号分隔）")
 
-    def handle(self, *args, expect_manifest=None, private_dir=None, ignore_tables="", **kw):
+    def handle(self, *args, expect_manifest=None, private_dir=None, ignore_tables="", allow_growth_tables="", **kw):
         from pathlib import Path
 
         from django.conf import settings
@@ -126,11 +127,17 @@ class Command(BaseCommand):
 
             skip_tables = {t.strip() for t in (ignore_tables or "").split(",") if t.strip()}
             skip_labels = {m._meta.label for m in _apps.get_models() if m._meta.db_table in skip_tables}
+            growth_tables = {t.strip() for t in (allow_growth_tables or "").split(",") if t.strip()}
+            growth_labels = {m._meta.label for m in _apps.get_models() if m._meta.db_table in growth_tables}
             for label, n in man.get("table_counts", {}).items():
                 if label in skip_labels:
                     continue
-                if now.get(label) != n:
-                    errors.append(f"表行数与备份清单不一致：{label} 期望 {n} 实际 {now.get(label)}")
+                actual = now.get(label)
+                if label in growth_labels:
+                    if actual is None or actual < n:
+                        errors.append(f"表行数与备份清单不一致：{label} 期望至少 {n} 实际 {actual}")
+                elif actual != n:
+                    errors.append(f"表行数与备份清单不一致：{label} 期望 {n} 实际 {actual}")
             # 私有目录必须与备份清单逐文件一致（不多不少，哈希相同）
             root = settings.PRIVATE_STORAGE_DIR
             want = {f["path"]: f["sha256"] for f in man.get("files", [])}
