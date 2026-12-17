@@ -2,6 +2,7 @@ import { Fragment, useState } from "react";
 import { Link } from "react-router-dom";
 import { dt, get, money, patch, post, qs, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
+import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { EXECUTION_PHASES, msLabel } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, TrackStatusCell, useForm, useLoad, useToast } from "../ui";
 import SearchSelect from "../SearchSelect";
@@ -118,6 +119,7 @@ export function OrderForm({
         });
         notify(confirmNow ? "已确认：业绩已生成，项目进入合同执行" : "已登记，待确认（可在列表中上传原始合同附件）");
       }
+      refreshBusinessOptions();
       onSaved();
     } catch (e) {
       f.catchErr(e);
@@ -177,8 +179,8 @@ export function OrderForm({
         <Field label="签订日期"><input className="input" type="date" {...f.bind("signed_on")} /></Field>
         {can("order.amount") ? <Field label="合同金额（含税）" err={f.errs.contract_amount}><input className="input" {...f.bind("contract_amount")} inputMode="decimal" /></Field>
           : <Field label="合同金额"><div className="hint" style={{ paddingTop: 8 }}>由负责人或商务录入</div></Field>}
-        <Field label="付款方式"><input className="input" {...f.bind("payment_terms")} placeholder="例如：预付30%，发货前60%，质保10%" /></Field>
-        <Field label="交货期"><input className="input" {...f.bind("delivery_terms")} placeholder="例如：合同生效后 45 天" /></Field>
+        <Field label="付款方式"><ComboSelect kind="PAYMENT_TERM" value={f.v.payment_terms} onChange={(val) => f.setV((x: any) => ({ ...x, payment_terms: val }))} placeholder="选择或输入付款方式（自动入库）" /></Field>
+        <Field label="交货期"><ComboSelect kind="DELIVERY_TERM" value={f.v.delivery_terms} onChange={(val) => f.setV((x: any) => ({ ...x, delivery_terms: val }))} placeholder="选择或输入交货期（自动入库）" /></Field>
         <Field label="实际发货日期" hint="不等同于实际交付日期"><input className="input" type="date" {...f.bind("shipped_on")} /></Field>
         <Field label="备货单号"><input className="input" {...f.bind("stock_prep_ref")} /></Field>
         {can("order.amount") && <Field label="明细与合同头金额差异原因" hint="当明细合计与合同头金额不一致时必填"><input className="input" {...f.bind("amount_diff_reason")} /></Field>}

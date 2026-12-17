@@ -15,6 +15,7 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.pdfkit import read_private, store_private
 from apps.common.params import int_param
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import LEADER, can, has_role, is_sales_restricted
 
 from .models import Attachment
@@ -198,6 +199,8 @@ class AttachmentListView(APIView):
 
 
 class AttachmentDownloadView(APIView):
+    renderer_classes = BINARY_RENDERERS
+
     def get(self, request, pk):
         att = Attachment.objects.filter(pk=pk).first()
         if not att or not can_read_attachment(request.user, att):

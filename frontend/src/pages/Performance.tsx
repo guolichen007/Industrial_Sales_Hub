@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { api, del, downloadFile, dt, get, money, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
+import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { Chip, Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 import SearchSelect from "../SearchSelect";
 import { ImportModal } from "./Settings";
@@ -67,15 +68,14 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   const { can } = useAuth();
   const { notify, fail } = useToast();
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
-  const [industries] = useLoad(() => get<any[]>("/business-options/?kind=INDUSTRY"), []);
-  const [machines] = useLoad(() => get<any[]>("/business-options/?kind=MACHINE_TYPE"), []);
   const [supplyTypes] = useLoad(() => get<any[]>("/business-options/?kind=SUPPLY_TYPE"), []);
   const [pickedProj, setPickedProj] = useState<any>(initial?.project ? { id: initial.project, name: initial.project_name } : null);
   const [partyCands, setPartyCands] = useState<{ host_makers: any[]; owner_orgs: any[]; investors: any[] }>({ host_makers: [], owner_orgs: [], investors: [] });
   const f = useForm<any>({
     project: initial?.project || "",
     legal_entity: initial?.legal_entity || "",
-    title: initial?.title || "",
+    title: initial?.title || initial?.project_name || "",
+    signed_on: initial?.signed_on || initial?.contract_signed_on || "",
     year: initial?.year || new Date().getFullYear(),
     region: initial?.region || "",
     industry: initial?.industry || "",
@@ -151,9 +151,11 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
         ...flags,
         project: f.v.project || null,
         legal_entity: f.v.legal_entity || null,
+        signed_on: f.v.signed_on || null,
         sales_owner: f.v.sales_owner || null,
         internal_amount: f.v.internal_amount || null,
       };
+      if (initial?.source === "ORDER") delete body.signed_on;
       if (!can("performance.see_amount") || initial?.source === "ORDER") delete body.internal_amount;
       if (!can("performance.publish")) {
         delete body.publishable;
@@ -178,6 +180,7 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
         if (cleanItems.length) body.items = cleanItems;
         await post("/performances/", body);
       }
+      refreshBusinessOptions();
       notify(initial ? "已保存" : "已补录（含交付明细），状态为“待核实”，需负责人确认");
       onSaved();
     } catch (e) {
@@ -189,23 +192,34 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
   };
 
   const itemsEditable = initial && (initial.status === "CONFIRMED" || (initial.status === "PENDING" && (initial.source === "MANUAL" || initial.source === "IMPORT")));
+  const hasAnyIdent = Boolean(
+    initial ||
+      f.v.title.trim() ||
+      f.v.project ||
+      f.v.customer_name.trim() ||
+      f.v.product_summary.trim() ||
+      nestedItems.some((it) => (it.supply_option || it.supply_type || it.name || it.model) && Number(it.qty) > 0),
+  );
 
   return (
-    <Modal wide title={initial ? "编辑业绩" : "手工补录历史业绩（选择项目自动带入）"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.title} onClick={save}>{busy ? "保存中…" : "保存"}</button></>}>
-      <datalist id="perf-industry-list">{(industries || []).filter((x: any) => x.active).map((x: any) => <option key={x.id} value={x.name} />)}</datalist>
-      <datalist id="perf-machine-list">{(machines || []).filter((x: any) => x.active).map((x: any) => <option key={x.id} value={x.name} />)}</datalist>
+    <Modal wide title={initial ? "编辑业绩" : "手工补录历史业绩（选择项目自动带入）"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.year || !hasAnyIdent} onClick={save}>{busy ? "保存中…" : "保存"}</button></>}>
       <div className="fieldset">
-        <Field label="关联项目（选择后自动带入行业/主机/地区/参与方）" full>
-          <SearchSelect endpoint="/projects/options/" value={pickedProj?.id || ""} selected={pickedProj} onChange={pickProject} rowLabel={(p) => `${p.code} · ${p.name}`} placeholder="搜索历史项目编号或名称…" />
+        <Field label="项目名称（可选：从已有项目带入，或下方手填；无项目名称可留空）" full err={f.errs.title}>
+          <div style={{ display: "grid", gap: 6 }}>
+            <SearchSelect endpoint="/projects/options/" value={pickedProj?.id || ""} selected={pickedProj} onChange={pickProject} rowLabel={(p) => `${p.code} · ${p.name}`} placeholder="可选：搜索历史项目编号或名称自动带入行业/主机/地区/参与方…" />
+            <input className="input" {...f.bind("title")} placeholder="项目名称（选填；无项目名称时可留空）" />
+          </div>
         </Field>
-        <Field label="业绩名称 *" err={f.errs.title}><input className="input" {...f.bind("title")} /></Field>
+        <Field label="合同签订日期" hint={initial?.source === "ORDER" ? "以合同/订单签订日期为准" : "未知请留空"}>
+          <input className="input" type="date" disabled={initial?.source === "ORDER"} {...f.bind("signed_on")} />
+        </Field>
         <Field label="所属公司（合同出具主体）" hint="历史无法确认可留空；禁止由品牌推断">
           <select className="select" {...f.bind("legal_entity")}><option value="">（未确认 / 留空）</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
         </Field>
         <Field label="年份 *" err={f.errs.year}><input className="input" {...f.bind("year")} /></Field>
-        <Field label="地区"><input className="input" {...f.bind("region")} /></Field>
-        <Field label="行业"><input className="input" list="perf-industry-list" {...f.bind("industry")} /></Field>
-        <Field label="主机类型"><input className="input" list="perf-machine-list" {...f.bind("machine_type")} /></Field>
+        <Field label="地区"><ComboSelect kind="REGION" value={f.v.region} onChange={(val) => f.setV((x: any) => ({ ...x, region: val }))} placeholder="选择或输入地区（自动入库）" /></Field>
+        <Field label="行业"><ComboSelect kind="INDUSTRY" value={f.v.industry} onChange={(val) => f.setV((x: any) => ({ ...x, industry: val }))} placeholder="选择或输入行业（自动入库）" /></Field>
+        <Field label="主机类型"><ComboSelect kind="MACHINE_TYPE" value={f.v.machine_type} onChange={(val) => f.setV((x: any) => ({ ...x, machine_type: val }))} placeholder="选择或输入主机类型（自动入库）" /></Field>
         <Field label="实际客户名称（合同/接收客户）" full hint="不得拿主机厂或业主冒充；可通过下方搜索或手工填写">
           <div style={{ display: "grid", gap: 6 }}>
             <SearchSelect endpoint="/accounts/options/" value="" onChange={(_id, o) => o && f.setV((x: any) => ({ ...x, customer_name: o.name }))} rowLabel={(a) => a.name} placeholder="搜索客户快速填入…" />
@@ -248,7 +262,7 @@ function PerfForm({ initial, onClose, onSaved }: { initial?: any; onClose: () =>
                       <td><input className="input" value={it.name} onChange={(e) => setItem(i, "name", e.target.value)} placeholder="产品名称" /></td>
                       <td><input className="input" value={it.model} onChange={(e) => setItem(i, "model", e.target.value)} placeholder="型号" /></td>
                       <td><input className="input" style={{ width: 70 }} value={it.qty} onChange={(e) => setItem(i, "qty", e.target.value)} /></td>
-                      <td><input className="input" style={{ width: 60 }} value={it.unit} onChange={(e) => setItem(i, "unit", e.target.value)} /></td>
+                      <td style={{ minWidth: 76 }}><ComboSelect kind="UNIT" value={it.unit} onChange={(v) => setItem(i, "unit", v)} placeholder="台" /></td>
                       <td><input className="input" type="date" value={it.actual_delivery_date} onChange={(e) => setItem(i, "actual_delivery_date", e.target.value)} /></td>
                       <td><button type="button" className="btn mini warn" disabled={nestedItems.length <= 1} onClick={() => setNestedItems((prev) => prev.filter((_, j) => j !== i))}>删</button></td>
                     </tr>
@@ -374,27 +388,72 @@ export default function Performance() {
         {loading && !list ? <Loading err={err} status={st} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>业绩名称</th><th>所属公司</th><th>年份</th><th>地区 · 行业</th><th>供货产品</th><th>主机</th><th>来源</th>{seeAmt && <th className="right">内部金额</th>}<th>状态</th><th>对外</th><th /></tr></thead>
+              <thead>
+                <tr>
+                  <th>合同签订日期</th>
+                  <th>所属公司</th>
+                  <th>客户名称</th>
+                  <th>项目名称</th>
+                  <th>地区</th>
+                  <th>行业</th>
+                  <th>主机</th>
+                  <th>产品名称</th>
+                  <th>产品型号</th>
+                  <th>单位</th>
+                  <th className="right">数量</th>
+                  {seeAmt && <th className="right">内部金额</th>}
+                  <th>状态 / 对外</th>
+                  <th />
+                </tr>
+              </thead>
               <tbody>
-                {(list || []).map((p) => (
-                  <tr key={p.id}>
-                    <td><b>{p.title}</b>{p.project && <div className="micro"><Link to={`/projects/${p.project}`}>{p.project_name}</Link></div>}
-                      <div className="micro">{p.created_by_name && `录入：${p.created_by_name} ${dt(p.created_at, true)}`}{p.updated_by_name && ` ｜ 修改：${p.updated_by_name} ${dt(p.updated_at, true)}`}</div></td>
-                    <td>{p.legal_entity_name || "—"}</td>
-                    <td>{p.year}</td><td>{[p.region, p.industry].filter(Boolean).join(" · ") || "—"}</td><td>{p.product_summary || "—"}</td><td>{p.machine_type || "—"}</td>
-                    <td className="micro">{p.source_label}{p.order_ref && <div>{p.order_ref}</div>}</td>
-                    {seeAmt && <td className="right num">{money(p.internal_amount)}</td>}
-                    <td><Chip s={p.status_label} /></td>
-                    <td>{p.publishable ? <span className="chip">可公开</span> : <span className="chip gray">内部</span>}</td>
-                    <td className="rowactions">
-                      {can("performance.write") && p.status !== "REVOKED" && <button className="btn mini" onClick={() => setModal(p)}>编辑</button>}
-                      {p.source === "ORDER" && p.status === "CONFIRMED" && can("performance.approve") && <span className="micro" title="订单业绩请在“项目执行 → 合同一览”中撤销">经订单撤销</span>}
-                      {can("performance.approve") && p.status === "PENDING" && <button className="btn mini primary" onClick={() => act(p, "approve")}>确认</button>}
-                      {can("performance.approve") && p.status === "CONFIRMED" && p.source !== "ORDER" && <button className="btn mini warn" onClick={() => act(p, "revoke")}>撤销</button>}
-                    </td>
-                  </tr>
-                ))}
-                {list && list.length === 0 && <tr><td colSpan={11} className="empty-cell">暂无业绩</td></tr>}
+                {(list || []).map((p) => {
+                  const items = Array.isArray(p.items_preview) ? p.items_preview : [];
+                  const projDisplay = p.title || p.project_name || "—";
+                  return (
+                    <tr key={p.id}>
+                      <td className="micro" style={{ whiteSpace: "nowrap" }}>
+                        {p.contract_signed_on ? dt(p.contract_signed_on) : <span style={{ color: "#94a3b8" }}>{p.year}年</span>}
+                      </td>
+                      <td>{p.legal_entity_name || "—"}</td>
+                      <td style={{ whiteSpace: "normal", minWidth: 130 }}>{p.customer_name || "—"}</td>
+                      <td style={{ whiteSpace: "normal", minWidth: 150 }}>
+                        {p.project ? <Link className="link" to={`/projects/${p.project}`}><b>{projDisplay}</b></Link> : <b>{projDisplay}</b>}
+                        <div className="micro">{p.source_label}{p.order_ref ? ` · ${p.order_ref}` : ""}</div>
+                        <div className="micro">{p.created_by_name && `录入：${p.created_by_name} ${dt(p.created_at, true)}`}</div>
+                      </td>
+                      <td>{p.region || "—"}</td>
+                      <td>{p.industry || "—"}</td>
+                      <td>{p.machine_type || "—"}</td>
+                      <td style={{ whiteSpace: "normal", minWidth: 110 }}>
+                        {items.length > 0 ? items.map((it: any) => <div key={it.id}>{it.name || it.supply_type || "—"}</div>) : (p.product_summary || "—")}
+                      </td>
+                      <td style={{ whiteSpace: "normal", minWidth: 90 }} className="micro">
+                        {items.length > 0 ? items.map((it: any) => <div key={it.id}>{it.model || "—"}</div>) : "—"}
+                      </td>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        {items.length > 0 ? items.map((it: any) => <div key={it.id}>{it.unit || "—"}</div>) : "—"}
+                      </td>
+                      <td className="right num" style={{ whiteSpace: "nowrap" }}>
+                        {items.length > 0 ? items.map((it: any) => <div key={it.id}>{it.qty}</div>) : "—"}
+                      </td>
+                      {seeAmt && <td className="right num">{money(p.internal_amount)}</td>}
+                      <td>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          <Chip s={p.status_label} />
+                          {p.publishable ? <span className="chip">可公开</span> : <span className="chip gray">内部</span>}
+                        </div>
+                      </td>
+                      <td className="rowactions">
+                        {can("performance.write") && p.status !== "REVOKED" && <button className="btn mini" onClick={() => setModal(p)}>编辑</button>}
+                        {p.source === "ORDER" && p.status === "CONFIRMED" && can("performance.approve") && <span className="micro" title="订单业绩请在“项目执行 → 合同一览”中撤销">经订单撤销</span>}
+                        {can("performance.approve") && p.status === "PENDING" && <button className="btn mini primary" onClick={() => act(p, "approve")}>确认</button>}
+                        {can("performance.approve") && p.status === "CONFIRMED" && p.source !== "ORDER" && <button className="btn mini warn" onClick={() => act(p, "revoke")}>撤销</button>}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {list && list.length === 0 && <tr><td colSpan={seeAmt ? 14 : 13} className="empty-cell">暂无业绩</td></tr>}
               </tbody>
             </table>
           </div>
@@ -426,6 +485,7 @@ function DeliveryItems({ perf, supplyTypes }: { perf: any; supplyTypes: any[] })
         unit: nf.v.unit,
         actual_delivery_date: nf.v.actual_delivery_date || null,
       });
+      refreshBusinessOptions();
       notify("交付明细已登记");
       setAdding(false);
       reload();
@@ -492,9 +552,14 @@ function DeliveryItems({ perf, supplyTypes }: { perf: any; supplyTypes: any[] })
                       {supplyTypes.filter((x: any) => x.active).map((x: any) => <option key={x.id} value={x.id}>{x.name}</option>)}
                     </select>
                   </td>
-                  <td><input className="input" {...nf.bind("name")} placeholder="名称" /></td>
+                  <td>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <input className="input" {...nf.bind("name")} placeholder="产品名称" style={{ flex: 1, minWidth: 90 }} />
+                      <input className="input" {...nf.bind("model")} placeholder="型号" style={{ width: 90 }} />
+                    </div>
+                  </td>
                   <td><input className="input" style={{ width: 70 }} {...nf.bind("qty")} /></td>
-                  <td><input className="input" style={{ width: 60 }} {...nf.bind("unit")} /></td>
+                  <td style={{ minWidth: 76 }}><ComboSelect kind="UNIT" value={nf.v.unit} onChange={(v) => nf.setV((x: any) => ({ ...x, unit: v }))} placeholder="台" /></td>
                   <td><input className="input" type="date" {...nf.bind("actual_delivery_date")} /></td>
                   <td className="rowactions"><button className="btn mini primary" disabled={!nf.v.name && !nf.v.supply_type} onClick={add}>保存</button><button className="btn mini" onClick={() => setAdding(false)}>取消</button></td>
                 </tr>
@@ -574,7 +639,7 @@ function CustomerExportModal({ ents, supplyTypes, onClose }: { ents: any[]; supp
           </Field>
         )}
         <Field label="客户（含）"><input className="input" {...f.bind("customer")} /></Field>
-        <Field label="主机类型（含）"><input className="input" {...f.bind("machine_type")} /></Field>
+        <Field label="主机类型（含）"><ComboSelect kind="MACHINE_TYPE" value={f.v.machine_type} onChange={(val) => f.setV((x) => ({ ...x, machine_type: val }))} autoLearnHint={false} placeholder="选择或输入主机类型" /></Field>
         <Field label="交付日期起"><input className="input" type="date" {...f.bind("date_from")} /></Field>
         <Field label="交付日期止"><input className="input" type="date" {...f.bind("date_to")} /></Field>
         <Field label="产品类型（多选 OR；不同维度之间 AND）" full>

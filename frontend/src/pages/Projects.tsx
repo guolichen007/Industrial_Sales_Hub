@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { dt, get, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
+import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { EXECUTION_PHASES, PARTY_ROLES, PRESALE_PHASES } from "../options";
 import SearchSelect from "../SearchSelect";
 import { Chip, Field, Loading, Modal, PageHead, TrackStatusCell, useForm, useLoad, useToast } from "../ui";
@@ -10,8 +11,6 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
   const { can, me, isSalesRestricted } = useAuth();
   const { notify, fail } = useToast();
   const [users] = useLoad(() => get<any[]>("/user-options/"), []);
-  const [dicts] = useLoad<any[]>(() => get("/business-options/"), []);
-  const dictOf = (kind: string) => (dicts || []).filter((d: any) => d.kind === kind && d.active).sort((a: any, b: any) => a.sort - b.sort);
   const f = useForm({
     name: initial?.name || "", industry: initial?.industry || "", machine_type: initial?.machine_type || "", region: initial?.region || "",
     location: initial?.location || "", investor: initial?.investor || "", description: initial?.description || "",
@@ -42,6 +41,7 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
         body.initial_parties = parties.map(({ account, party_role, is_primary }) => ({ account, party_role, is_primary }));
       }
       const p = initial ? await patch(`/projects/${initial.id}/`, body) : await post("/projects/", body);
+      refreshBusinessOptions();
       notify(initial ? "项目已更新" : `项目 ${p.code} 已创建${parties.length ? `（已关联 ${parties.length} 个参与方）` : "，可继续关联参与方"}`);
       onSaved(p);
     } catch (e) {
@@ -56,9 +56,15 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
       foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={busy || !f.v.name} onClick={save}>保存</button></>}>
       <div className="fieldset">
         <Field label="项目名称 *" full err={f.errs.name}><input className="input" {...f.bind("name")} autoFocus /></Field>
-        <Field label="行业" hint="统一字典可选，也允许历史自由文本"><input className="input" {...f.bind("industry")} list="dict-industry" placeholder="港口 / 电厂 / 钢厂…" /><datalist id="dict-industry">{dictOf("INDUSTRY").map((d: any) => <option key={d.id} value={d.name} />)}</datalist></Field>
-        <Field label="主机类型" hint="统一字典可选，也允许历史自由文本"><input className="input" {...f.bind("machine_type")} list="dict-machine" placeholder="斗轮机 / 皮带机 / 圆堆…" /><datalist id="dict-machine">{dictOf("MACHINE_TYPE").map((d: any) => <option key={d.id} value={d.name} />)}</datalist></Field>
-        <Field label="区域"><input className="input" {...f.bind("region")} /></Field>
+        <Field label="行业（可选）" hint="可下拉直选或自由输入（保存后自动入库）；不确定可留空">
+          <ComboSelect kind="INDUSTRY" value={f.v.industry} onChange={(val) => f.setV((x) => ({ ...x, industry: val }))} placeholder="港口 / 电厂 / 钢厂…" />
+        </Field>
+        <Field label="主机类型（可选）" hint="可下拉直选或自由输入（保存后自动入库）；不确定可留空">
+          <ComboSelect kind="MACHINE_TYPE" value={f.v.machine_type} onChange={(val) => f.setV((x) => ({ ...x, machine_type: val }))} placeholder="斗轮机 / 皮带机 / 圆堆…" />
+        </Field>
+        <Field label="区域（可选）">
+          <ComboSelect kind="REGION" value={f.v.region} onChange={(val) => f.setV((x) => ({ ...x, region: val }))} placeholder="选择或输入地区" />
+        </Field>
         <Field label="项目地点"><input className="input" {...f.bind("location")} /></Field>
         <Field label="投资方（文字）"><input className="input" {...f.bind("investor")} /></Field>
         <Field label="售前阶段" hint={isSalesRestricted ? "“成交”由合同/订单确认自动产生" : undefined}>

@@ -100,7 +100,9 @@ export const del = <T = any>(p: string) => api<T>(p, { method: "DELETE" });
 /** 下载后端生成的文件（PDF/Excel）：POST 带 CSRF；文件名优先取 Content-Disposition filename*。 */
 export async function downloadFile(path: string, body?: unknown, fallbackName = "download") {
   const method = body !== undefined ? "POST" : "GET";
-  const headers: Record<string, string> = { Accept: "application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" };
+  const headers: Record<string, string> = {
+    Accept: "application/pdf, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/json, */*",
+  };
   if (method !== "GET") {
     await ensureCsrf();
     headers["X-CSRFToken"] = cookie("csrftoken");

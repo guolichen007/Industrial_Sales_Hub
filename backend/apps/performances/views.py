@@ -12,9 +12,10 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.pdfkit import canonical_json, read_private, sha256_bytes, store_private
 from apps.common.params import decimal_param, int_list, int_param, str_param
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import SALES, HasCap, can, role_of
 from apps.projects.scope import performances_for, visible_projects
-from apps.organizations.models import BusinessOption, LegalEntity, normalize_name
+from apps.organizations.models import BusinessOption, LegalEntity, ensure_business_option, normalize_name
 
 from .models import CasePhoto, CaseRelease, Performance, PerformanceItem
 from .pdf import render_case_pdf
@@ -24,12 +25,15 @@ from .public import public_case
 class PerformanceSerializer(serializers.ModelSerializer):
     """内部完整视图（含金额），仅授权角色。"""
 
+    title = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
     project_name = serializers.CharField(source="project.name", read_only=True, default="")
     legal_entity_name = serializers.CharField(source="legal_entity.short_name", read_only=True, default="")
     sales_owner_name = serializers.CharField(source="sales_owner.name", read_only=True, default="")
     status_label = serializers.CharField(source="get_status_display", read_only=True)
     source_label = serializers.CharField(source="get_source_display", read_only=True)
     order_ref = serializers.CharField(source="order_confirmation.order_ref", read_only=True, default="")
+    contract_signed_on = serializers.SerializerMethodField()
+    items_preview = serializers.SerializerMethodField()
     created_by_name = serializers.CharField(source="created_by.name", read_only=True, default="")
     updated_by_name = serializers.CharField(source="updated_by.name", read_only=True, default="")
     confirmed_by_name = serializers.CharField(source="confirmed_by.name", read_only=True, default="")
@@ -38,14 +42,49 @@ class PerformanceSerializer(serializers.ModelSerializer):
         model = Performance
         fields = [
             "id", "project", "project_name", "legal_entity", "legal_entity_name",
-            "order_confirmation", "order_ref", "source", "source_label", "status", "status_label",
+            "order_confirmation", "order_ref", "signed_on", "contract_signed_on",
+            "source", "source_label", "status", "status_label",
             "title", "year", "region", "industry", "product_summary", "machine_type", "host_maker",
             "owner_org", "investor", "sales_owner", "sales_owner_name", "internal_amount",
             "public_summary", "publishable", "public_name_authorized", "customer_name",
             "public_customer_name_authorized", "public_project_name_authorized", "remark",
+            "items_preview",
             "created_by_name", "created_at", "updated_by_name", "updated_at", "confirmed_by_name", "confirmed_at",
         ]
         read_only_fields = ["order_confirmation", "source", "status", "confirmed_at"]
+
+    def get_contract_signed_on(self, obj):
+        if obj.order_confirmation_id and obj.order_confirmation.signed_on:
+            return obj.order_confirmation.signed_on.isoformat()
+        return obj.signed_on.isoformat() if obj.signed_on else None
+
+    def get_items_preview(self, obj):
+        out = []
+        for it in obj.items.all():
+            out.append({
+                "id": it.id,
+                "supply_type": it.supply_type,
+                "name": it.name,
+                "model": it.model,
+                "qty": str(it.qty.normalize()),
+                "unit": it.unit,
+                "actual_delivery_date": it.actual_delivery_date.isoformat() if it.actual_delivery_date else None,
+            })
+        return out
+
+    def validate(self, data):
+        if not self.instance:
+            req = self.context.get("request")
+            raw_items = req.data.get("items") if (req and isinstance(req.data, dict)) else None
+            has_items = isinstance(raw_items, list) and len(raw_items) > 0
+            title = (data.get("title") or "").strip()
+            proj = data.get("project")
+            if not title and proj is not None:
+                data["title"] = proj.name
+                title = proj.name
+            if not (title or proj or (data.get("customer_name") or "").strip() or (data.get("product_summary") or "").strip() or has_items):
+                raise serializers.ValidationError({"title": "项目名称、客户名称或供货明细请至少填写一项"})
+        return data
 
 
 class PerformanceSafeSerializer(PerformanceSerializer):
@@ -71,7 +110,7 @@ class PerformanceViewSet(viewsets.ModelViewSet):
 
     def _filtered(self, include_status=True):
         """可见范围 + 列表筛选。include_status=False 用于内部 PDF：导出状态只由 export_status 决定（RC3 收口 D-6）。"""
-        qs = performances_for(self.request.user).select_related("project", "legal_entity", "sales_owner", "order_confirmation")
+        qs = performances_for(self.request.user).select_related("project", "legal_entity", "sales_owner", "order_confirmation").prefetch_related("items")
         p = self.request.query_params
         if q := p.get("q"):
             q = str_param(q, "q", 100)
@@ -144,7 +183,7 @@ class PerformanceViewSet(viewsets.ModelViewSet):
 
     EXPORT_STATUS = {"CONFIRMED": "仅已确认", "PENDING": "仅待核实", "REVOKED": "仅已撤销", "ALL": "全部状态（含待核实/已撤销）"}
 
-    @action(detail=False, methods=["get"], url_path="export-pdf")
+    @action(detail=False, methods=["get"], url_path="export-pdf", renderer_classes=BINARY_RENDERERS)
     def export_pdf(self, request):
         """RC3-G3 内部销售安全版 PDF：与列表相同的可见范围与筛选（服务端查询决定记录，不接受客户端传入的 ID 列表），
         固定白名单字段（无金额/合同号/内部备注），水印“公司内部资料”；写审计（筛选条件、条数、文件 SHA256）。"""
@@ -186,9 +225,9 @@ class PerformanceViewSet(viewsets.ModelViewSet):
         resp["X-Content-SHA256"] = digest
         return resp
 
-    @action(detail=False, methods=["get"])
+    @action(detail=False, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def export(self, request):
-        """内部 Excel 导出（RC2）：与列表相同的筛选与可见范围；列按角色裁剪（只有 see_amount 角色导出金额与内部备注）。写审计。"""
+        """内部 Excel 导出（RC2 + R12.1）：与列表相同的筛选与可见范围；含合同签订日期/所属公司/客户/项目/地区/行业/主机/产品/型号/单位/数量；列按角色裁剪。写审计。"""
         import io
 
         from openpyxl import Workbook
@@ -197,9 +236,14 @@ class PerformanceViewSet(viewsets.ModelViewSet):
             raise PermissionDenied()
         qs = self.get_queryset().order_by("-year", "-id")[:5000]
         see_amount = can(request.user, "performance.see_amount")
-        cols = [("title", "业绩名称"), ("year", "年份"), ("status_label", "状态"), ("source_label", "来源"), ("region", "地区"), ("industry", "行业"), ("product_summary", "供货产品"),
-                ("machine_type", "主机类型"), ("host_maker", "主机厂"), ("owner_org", "业主"), ("investor", "投资方"), ("sales_owner_name", "销售负责人"), ("project_name", "项目"),
-                ("publishable", "允许对外展示")]
+        cols = [
+            ("contract_signed_on", "合同签订日期"), ("legal_entity_name", "所属公司"), ("customer_name", "客户名称"),
+            ("title", "项目名称"), ("year", "年份"), ("region", "地区"), ("industry", "行业"), ("machine_type", "主机类型"),
+            ("item_name", "产品名称"), ("item_model", "产品型号"), ("item_unit", "单位"), ("item_qty", "数量"),
+            ("product_summary", "供货产品摘要"), ("status_label", "状态"), ("source_label", "来源"),
+            ("host_maker", "主机厂"), ("owner_org", "业主"), ("investor", "投资方"), ("sales_owner_name", "销售负责人"),
+            ("publishable", "允许对外展示"),
+        ]
         if see_amount:
             cols += [("order_ref", "合同/订单号"), ("internal_amount", "内部金额"), ("remark", "内部备注")]
         wb = Workbook()
@@ -209,19 +253,30 @@ class PerformanceViewSet(viewsets.ModelViewSet):
         ser = PerformanceSerializer if see_amount else PerformanceSafeSerializer
         n = 0
         for row in ser(qs, many=True).data:
-            vals = []
-            for k, _ in cols:
-                v = row.get(k)
-                if k == "internal_amount" and v not in (None, ""):
-                    from decimal import Decimal
+            items = row.get("items_preview") or [None]
+            for it in items:
+                vals = []
+                for k, _ in cols:
+                    if k == "item_name":
+                        v = (it.get("name") or it.get("supply_type") or "") if it else ""
+                    elif k == "item_model":
+                        v = (it.get("model") or "") if it else ""
+                    elif k == "item_unit":
+                        v = (it.get("unit") or "") if it else ""
+                    elif k == "item_qty":
+                        v = (it.get("qty") or "") if it else ""
+                    else:
+                        v = row.get(k)
+                    if k == "internal_amount" and v not in (None, ""):
+                        from decimal import Decimal
 
-                    v = Decimal(v)
-                elif k == "publishable":
-                    v = "是" if v else "否"
-                elif isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
-                    v = "'" + v  # 防 CSV/公式注入
-                vals.append(v)
-            ws.append(vals)
+                        v = Decimal(v)
+                    elif k == "publishable":
+                        v = "是" if v else "否"
+                    elif isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
+                        v = "'" + v  # 防 CSV/公式注入
+                    vals.append(v)
+                ws.append(vals)
             n += 1
         ws.freeze_panes = "A2"
         buf = io.BytesIO()
@@ -304,11 +359,15 @@ class PerformanceViewSet(viewsets.ModelViewSet):
             created_items = []
             for it in items:
                 created_items.append(PerformanceItem.objects.create(performance=o, created_by=self.request.user, **it))
+                ensure_business_option("UNIT", it.get("unit") or "")
             if created_items and not (o.product_summary or "").strip():
                 parts = [f"{(x.supply_type or x.name or x.model)} {x.qty.normalize()}{x.unit}" for x in created_items]
                 o.product_summary = "、".join(parts)[:200]
                 o.save(update_fields=["product_summary"])
-        audit(self.request, "create", "performance", o.id, f"手工补录业绩 {o.title}（待核实，明细 {len(items)} 行）")
+            ensure_business_option("INDUSTRY", o.industry)
+            ensure_business_option("MACHINE_TYPE", o.machine_type)
+            ensure_business_option("REGION", o.region)
+        audit(self.request, "create", "performance", o.id, f"手工补录业绩 {o.title or o.customer_name or o.id}（待核实，明细 {len(items)} 行）")
 
     def perform_update(self, s):
         self._guard_fields(s)
@@ -320,8 +379,11 @@ class PerformanceViewSet(viewsets.ModelViewSet):
         s.instance = inst
         before = {k: getattr(inst, k) for k in s.validated_data}
         o = s.save(updated_by=self.request.user)
+        ensure_business_option("INDUSTRY", o.industry)
+        ensure_business_option("MACHINE_TYPE", o.machine_type)
+        ensure_business_option("REGION", o.region)
         changed = sorted(k for k in before if before[k] != getattr(o, k))
-        audit(self.request, "update", "performance", o.id, f"修改业绩 {o.title}：{'、'.join(changed) or '无变化'}", {"fields": changed})
+        audit(self.request, "update", "performance", o.id, f"修改业绩 {o.title or o.customer_name or o.id}：{'、'.join(changed) or '无变化'}", {"fields": changed})
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
@@ -471,7 +533,7 @@ class CaseReleaseViewSet(viewsets.ModelViewSet):
         audit(request, "withdraw", "case_release", cr.id, f"撤回案例册：{reason}")
         return Response(CaseReleaseSerializer(cr).data)
 
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def pdf(self, request, pk=None):
         cr = self.get_object()
         if cr.withdrawn:
@@ -561,6 +623,8 @@ class CasePhotoDetailView(APIView):
 
 class CasePhotoImageView(APIView):
     """图片内容：内部（performance.write）可看全部；case.read 角色只能看“已授权 + 已确认 + 可公开”业绩的照片。"""
+
+    renderer_classes = BINARY_RENDERERS
 
     def get(self, request, pk):
         ph = CasePhoto.objects.select_related("performance").filter(pk=pk).first()
@@ -661,7 +725,8 @@ class PerformanceItemViewSet(viewsets.ModelViewSet):
         )
         self._check_qty_rule(item, s.validated_data.get("adjust_reason") or "")
         item.save()
-        audit(request, "create", "performance_item", item.id, f"登记交付明细（{perf.title}）{item.qty} {item.unit}")
+        ensure_business_option("UNIT", item.unit)
+        audit(request, "create", "performance_item", item.id, f"登记交付明细（{perf.title or perf.customer_name or perf.id}）{item.qty} {item.unit}")
         return Response(PerformanceItemSerializer(item).data, status=201)
 
     def partial_update(self, request, pk=None):
@@ -702,7 +767,8 @@ class PerformanceItemViewSet(viewsets.ModelViewSet):
         if item.actual_delivery_date:
             self._check_qty_rule(item, item.adjust_reason)
         item.save()
-        audit(request, "update", "performance_item", item.id, f"修改交付明细 {item.performance.title}")
+        ensure_business_option("UNIT", item.unit)
+        audit(request, "update", "performance_item", item.id, f"修改交付明细 {item.performance.title or item.performance.customer_name or item.performance_id}")
         return Response(PerformanceItemSerializer(item).data)
 
     def destroy(self, request, pk=None):
@@ -846,6 +912,7 @@ def _export_rows(request, body):
 class CustomerExportView(APIView):
     """客户业绩表导出（PDF/Excel，白名单动态列 + 自动序号，无金额/报价号/合同号/联系人等内部信息）。"""
     permission_classes = [HasCap.of("performance.customer_export")]
+    renderer_classes = BINARY_RENDERERS
 
     def post(self, request, kind):
         from apps.common.pdfkit import sha256_bytes

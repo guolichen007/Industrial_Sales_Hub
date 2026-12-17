@@ -108,9 +108,21 @@ def create_product(data: dict, user, *, enforce_brand: bool = False) -> Product:
         params = []
     if not isinstance(params, list):
         raise serializers.ValidationError({"params": "参数应为列表"})
+    cleaned_params, seen_keys = [], set()
+    for i, p in enumerate(params[:60]):
+        if not isinstance(p, dict):
+            continue
+        lbl = str(p.get("label", "")).strip()[:40]
+        if not lbl:
+            continue
+        key = str(p.get("key") or f"p{i + 1}").strip()[:40] or f"p{i + 1}"
+        if key in seen_keys:
+            key = f"{key}_{i + 1}"[:40]
+        seen_keys.add(key)
+        cleaned_params.append({"key": key, "label": lbl, "value": str(p.get("value", "")).strip()[:120], "unit": str(p.get("unit", "")).strip()[:20]})
 
     active = payload.get("active", True)
-    return Product.objects.create(
+    obj = Product.objects.create(
         sku=sku,
         model=model[:80],
         name=name[:100],
@@ -122,7 +134,12 @@ def create_product(data: dict, user, *, enforce_brand: bool = False) -> Product:
         base_price=base_price,
         supply_type_id=supply_type_id,
         technical_desc=str(payload.get("technical_desc") or ""),
-        params=params,
+        params=cleaned_params,
         active=bool(active),
         created_by=user,
     )
+    from apps.organizations.models import ensure_business_option
+
+    for p in cleaned_params:
+        ensure_business_option("PARAM_LABEL", p["label"], {"unit": p.get("unit") or ""})
+    return obj

@@ -136,5 +136,11 @@ class ProductViewSet(viewsets.ModelViewSet):
         audit(self.request, "create", "product", o.id, f"新增产品 {o.sku}")
 
     def perform_update(self, s):
+        from apps.organizations.models import ensure_business_option
+
         o = s.save()
+        if "params" in s.validated_data:
+            for p in o.params or []:
+                if isinstance(p, dict) and p.get("label"):
+                    ensure_business_option("PARAM_LABEL", p["label"], {"unit": p.get("unit") or ""})
         audit(self.request, "update", "product", o.id, f"修改产品 {o.sku}", {k: str(v) for k, v in s.validated_data.items() if k not in ("params", "base_price")})

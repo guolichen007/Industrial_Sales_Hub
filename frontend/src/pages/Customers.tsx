@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { del, get, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
+import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { EXECUTION_PHASES, PARTY_ROLES, PRESALE_PHASES } from "../options";
 import { Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 
@@ -16,6 +17,7 @@ function AccountForm({ initial, onClose, onSaved }: { initial?: any; onClose: ()
     try {
       if (initial) await patch(`/accounts/${initial.id}/`, { ...f.v, kinds, categories: cats });
       else await post("/accounts/", { ...f.v, kinds, categories: cats });
+      refreshBusinessOptions();
       notify("客户已保存");
       onSaved();
     } catch (e) {
@@ -38,8 +40,8 @@ function AccountForm({ initial, onClose, onSaved }: { initial?: any; onClose: ()
             <label key={c.id} className="chk"><input type="checkbox" checked={cats.includes(c.id)} onChange={(e) => setCats(e.target.checked ? [...cats, c.id] : cats.filter((x) => x !== c.id))} />{c.name}</label>
           ))}{allCats && allCats.length === 0 && <span className="micro">暂无类别</span>}</div>
         </Field>
-        <Field label="行业"><input className="input" {...f.bind("industry")} /></Field>
-        <Field label="地区"><input className="input" {...f.bind("region")} /></Field>
+        <Field label="行业（可选）"><ComboSelect kind="INDUSTRY" value={f.v.industry} onChange={(val) => f.setV((x) => ({ ...x, industry: val }))} placeholder="选择或输入行业" /></Field>
+        <Field label="地区（可选）"><ComboSelect kind="REGION" value={f.v.region} onChange={(val) => f.setV((x) => ({ ...x, region: val }))} placeholder="选择或输入地区" /></Field>
         <Field label="地址" full><input className="input" {...f.bind("address")} /></Field>
         <Field label="备注" full><textarea className="input textarea" {...f.bind("remark")} /></Field>
       </div>

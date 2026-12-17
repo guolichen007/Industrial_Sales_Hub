@@ -7,14 +7,26 @@ PARTY_KINDS = ["主机厂", "业主", "投资方", "总包单位", "设计院", 
 
 
 class BusinessOption(models.Model):
-    """R02-04/07：统一业务字典（行业 INDUSTRY / 主机类型 MACHINE_TYPE / 供货产品类型 SUPPLY_TYPE）。
-    一处维护：新增/改名/排序/停用；已被历史记录引用的选项不提供硬删除（无 delete 端点，历史快照按旧名保存）。"""
+    """R02-04/07 + R12.1：统一业务字典（行业/主机类型/供货产品类型/地区/交货期/质保期/付款方式/发件人/单位/常用参数）。
+    一处维护 + 表单自由编辑后自动入库复用；已被历史记录引用的选项不提供硬删除（历史快照按旧名保存）。"""
 
-    KINDS = [("INDUSTRY", "行业"), ("MACHINE_TYPE", "主机类型"), ("SUPPLY_TYPE", "供货产品类型")]
+    KINDS = [
+        ("INDUSTRY", "行业"),
+        ("MACHINE_TYPE", "主机类型"),
+        ("SUPPLY_TYPE", "供货产品类型"),
+        ("REGION", "地区"),
+        ("DELIVERY_TERM", "交货期"),
+        ("WARRANTY_TERM", "质保期"),
+        ("PAYMENT_TERM", "付款方式"),
+        ("SENDER", "发件人"),
+        ("UNIT", "常用单位"),
+        ("PARAM_LABEL", "常用参数"),
+    ]
 
     kind = models.CharField(max_length=20, choices=KINDS, db_index=True)
-    name = models.CharField(max_length=60)
-    normalized_name = models.CharField(max_length=60, db_index=True, editable=False)
+    name = models.CharField(max_length=200)
+    normalized_name = models.CharField(max_length=200, db_index=True, editable=False)
+    meta = models.JSONField(default=dict, blank=True)
     sort = models.IntegerField(default=0)
     active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -24,8 +36,67 @@ class BusinessOption(models.Model):
         constraints = [models.UniqueConstraint(fields=["kind", "normalized_name"], name="uniq_bizopt_kind_name")]
 
     def save(self, *a, **kw):
-        self.normalized_name = normalize_name(self.name)
+        self.normalized_name = normalize_name(self.name)[:200]
         super().save(*a, **kw)
+
+
+def ensure_business_option(kind: str, name: str, meta: dict | None = None):
+    """幂等自动入库业务字典：用户在任意表单中手工填写范围外的值并保存后，自动沉淀进统一词典供下次下拉直选。
+
+    - 空白、占位符（— / -）或超长文本静默忽略；
+    - 已存在（含停用项）则不重复创建；对 SENDER / PARAM_LABEL 在新元信息更完整时补充空字段；
+    - 使用独立 savepoint（transaction.atomic）捕获并发唯一冲突，绝不影响主业务保存。
+    """
+    from django.db import IntegrityError, transaction
+
+    if kind not in dict(BusinessOption.KINDS):
+        return None
+    val = (name or "").strip()
+    if not val or val in ("—", "-", "--", "无") or len(val) > 200:
+        return None
+    norm = normalize_name(val)[:200]
+    if not norm:
+        return None
+    clean_meta = {}
+    if isinstance(meta, dict):
+        for mk, mv in meta.items():
+            if isinstance(mk, str) and mv not in (None, ""):
+                clean_meta[mk[:40]] = str(mv).strip()[:160]
+    existing = BusinessOption.objects.filter(kind=kind, normalized_name=norm).first()
+    if existing:
+        if clean_meta and kind in ("SENDER", "PARAM_LABEL"):
+            merged = dict(existing.meta or {})
+            changed = False
+            for mk, mv in clean_meta.items():
+                if not merged.get(mk):
+                    merged[mk] = mv
+                    changed = True
+            if changed:
+                existing.meta = merged
+                existing.save(update_fields=["meta"])
+        return existing
+    try:
+        with transaction.atomic():
+            return BusinessOption.objects.create(
+                kind=kind,
+                name=val,
+                meta=clean_meta,
+                sort=100,
+                active=True,
+            )
+    except IntegrityError:
+        return BusinessOption.objects.filter(kind=kind, normalized_name=norm).first()
+
+
+def default_sender_for_entity(ent) -> tuple[str, str, str]:
+    """获取出具主体默认发件人（姓名、电话、邮箱）：
+    优先读取主体配置的 default_sender_*；若主体未填发件人姓名，则回退匹配对应模板的启用 SENDER 预设。"""
+    if ent.default_sender_name:
+        return ent.default_sender_name, ent.default_sender_phone or "", ent.default_sender_email or ""
+    for opt in BusinessOption.objects.filter(kind="SENDER", active=True).order_by("sort", "id"):
+        if isinstance(opt.meta, dict) and opt.meta.get("template_key") == ent.template_key:
+            return opt.name, str(opt.meta.get("phone") or ""), str(opt.meta.get("email") or "")
+    return "", ent.default_sender_phone or "", ent.default_sender_email or ""
 
 
 class DocumentSequence(models.Model):

@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import HasCap
 
 from . import service
@@ -17,6 +18,7 @@ from .models import ImportBatch
 
 class TemplateView(APIView):
     permission_classes = [HasCap.of("import.run", read_cap="import.run")]
+    renderer_classes = BINARY_RENDERERS
 
     def get(self, request, kind):
         if kind not in service.TEMPLATES:

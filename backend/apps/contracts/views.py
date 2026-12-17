@@ -10,7 +10,9 @@ from rest_framework.views import APIView
 from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.params import bool_param, decimal_param, int_param, str_param
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import HasCap, can
+from apps.organizations.models import ensure_business_option
 from apps.projects.scope import visible_projects
 
 from . import services
@@ -395,6 +397,8 @@ class OrderViewSet(viewsets.ModelViewSet):
                 code = create_with_code(lambda: services.next_order_code_for(o.legal_entity), lambda c: _set_internal_code(o, c))
                 self._save_supply_lines(o, supply_lines)
                 self._check_amount_diff(o)
+                ensure_business_option("PAYMENT_TERM", o.payment_terms)
+                ensure_business_option("DELIVERY_TERM", o.delivery_terms)
         except IntegrityError:
             # 并发：另一请求已用同一幂等键或同一订单号插入
             if key and (existing := OrderConfirmation.objects.filter(idempotency_key=key).first()):
@@ -438,6 +442,8 @@ class OrderViewSet(viewsets.ModelViewSet):
             if norm and OrderConfirmation.objects.filter(legal_entity=ent, order_ref_norm=norm).exclude(status="REVOKED").exclude(pk=o.pk).exists():
                 raise BusinessError(f"合同/订单号 {patch_data.get('order_ref')} 在该出具主体下已登记，禁止重复。", code="duplicate_order", http_status=409)
             o = s.save()
+            ensure_business_option("PAYMENT_TERM", o.payment_terms)
+            ensure_business_option("DELIVERY_TERM", o.delivery_terms)
             if has_lines:
                 lines = self._supply_lines(raw_lines, user=request.user)
                 o.supply_lines.all().delete()
@@ -788,7 +794,7 @@ class ContractDocumentViewSet(viewsets.GenericViewSet):
         audit(request, "cancel", "contract", doc.id, f"取消合同 {doc.internal_code}：{reason}")
         return Response(ContractDocumentSerializer(doc).data)
 
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def pdf(self, request, pk=None):
         """下载当前版本 PDF：草稿→预览水印版；GENERATED/SIGNED→冻结原字节。文件私有，校验角色与哈希。"""
         doc = self.get_object()
@@ -816,7 +822,7 @@ class ContractDocumentViewSet(viewsets.GenericViewSet):
         resp["X-Content-SHA256"] = sha256_bytes(data)
         return resp
 
-    @action(detail=True, methods=["get"], url_path="signing-attachment")
+    @action(detail=True, methods=["get"], url_path="signing-attachment", renderer_classes=BINARY_RENDERERS)
     def signing_attachment(self, request, pk=None):
         doc = self.get_object()
         if not doc.signing_attachment_key:
@@ -930,6 +936,12 @@ class ContractRevisionViewSet(viewsets.GenericViewSet):
                 changed.append(k)
         rev.lock_version += 1
         rev.save(update_fields=changed + ["lock_version"])
+        if "delivery_terms" in changed:
+            ensure_business_option("DELIVERY_TERM", rev.delivery_terms)
+        if "warranty_terms" in changed:
+            ensure_business_option("WARRANTY_TERM", rev.warranty_terms)
+        if "payment_terms" in changed:
+            ensure_business_option("PAYMENT_TERM", rev.payment_terms)
         audit(request, "update", "contract_revision", rev.id, f"编辑合同 {rev.document.internal_code} V{rev.version}")
         return Response(ContractRevisionSerializer(rev).data)
 
@@ -977,7 +989,7 @@ class ContractRevisionViewSet(viewsets.GenericViewSet):
         audit(request, "create_lines", "contract_revision", rev.id, f"合同 {rev.document.internal_code} V{rev.version} 明细 {len(created)} 行")
         return Response(ContractLineSerializer(rev.lines.all(), many=True).data, status=201)
 
-    @action(detail=True, methods=["get", "post"])
+    @action(detail=True, methods=["get", "post"], renderer_classes=BINARY_RENDERERS)
     def preview(self, request, pk=None):
         """草稿预览：水印“草稿 · 未签署”，不推进状态、不产生文件。"""
         from .pdf import render_contract_pdf

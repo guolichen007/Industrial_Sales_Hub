@@ -323,9 +323,14 @@ class ProjectViewSet(viewsets.ModelViewSet):
         from apps.common.retry import create_with_code
 
         with transaction.atomic():
+            from apps.organizations.models import ensure_business_option
+
             obj = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=user, sales_owner=owner), serializer=s)
             for p_item in cleaned_parties:
                 ProjectParty.objects.create(project=obj, **p_item)
+            ensure_business_option("INDUSTRY", obj.industry)
+            ensure_business_option("MACHINE_TYPE", obj.machine_type)
+            ensure_business_option("REGION", obj.region)
             audit(self.request, "create", "project", obj.id, f"新建项目 {obj.code} {obj.name}" + (f"（关联 {len(cleaned_parties)} 个参与方）" if cleaned_parties else ""))
 
     def update(self, request, *a, **kw):
@@ -338,7 +343,12 @@ class ProjectViewSet(viewsets.ModelViewSet):
                 raise PermissionDenied("销售不能变更项目负责人")
             if "members" in s.validated_data and set(s.validated_data["members"]) != set(obj.members.all()):
                 raise PermissionDenied("销售不能变更项目成员")
+        from apps.organizations.models import ensure_business_option
+
         obj = s.save(updated_by=request.user)
+        ensure_business_option("INDUSTRY", obj.industry)
+        ensure_business_option("MACHINE_TYPE", obj.machine_type)
+        ensure_business_option("REGION", obj.region)
         audit(request, "update", "project", obj.id, f"修改项目 {obj.code}", {"fields": sorted(k for k in s.validated_data if k != "expected_amount_note"),
                                                                                **{k: str(v) for k, v in s.validated_data.items() if k not in ("members", "expected_amount_note")}})
         return Response(self.get_serializer(obj).data)

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, del, downloadFile, dt, get, money, patch, post, qs, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
+import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 import SearchSelect from "../SearchSelect";
 
@@ -144,6 +145,7 @@ function ContractEditor({ docId, onClose, onRefresh }: { docId: number; onClose:
     setBusy(true);
     try {
       await patch(`/contract-revisions/${rev.id}/`, { expected_version: rev.lock_version, ...f.v });
+      refreshBusinessOptions();
       notify("条款已保存");
       reloadRev();
     } catch (e) {
@@ -252,16 +254,20 @@ function ContractEditor({ docId, onClose, onRefresh }: { docId: number; onClose:
                 </table>
               </div>
             </div>
-            <Field label="交货期" err={f.errs.delivery_terms} hint={draft ? "正式生成前必填" : undefined}><input className="input" {...f.bind("delivery_terms")} disabled={!draft} placeholder={rev.delivery_terms || "例如：合同生效后 30 天"}/></Field>
+            <Field label="交货期" err={f.errs.delivery_terms} hint={draft ? "正式生成前必填；可下拉直选或自由输入（自动入库）" : undefined}>
+              <ComboSelect kind="DELIVERY_TERM" value={f.v.delivery_terms} disabled={!draft} onChange={(val) => f.setV((x: any) => ({ ...x, delivery_terms: val }))} placeholder={rev.delivery_terms || "例如：现货 / 1个月 / 3个月"} />
+            </Field>
             <div className="grid2">
               <Field label="交货地点"><input className="input" {...f.bind("delivery_place")} disabled={!draft} /></Field>
               <Field label="运输/交付方式"><input className="input" {...f.bind("transport_terms")} disabled={!draft} /></Field>
               <Field label="质量标准"><input className="input" {...f.bind("quality_terms")} disabled={!draft} /></Field>
               <Field label="验收条款" err={f.errs.acceptance_terms} hint={draft ? "正式生成前必填" : undefined}><input className="input" {...f.bind("acceptance_terms")} disabled={!draft} /></Field>
-              <Field label="质保期"><input className="input" {...f.bind("warranty_terms")} disabled={!draft} /></Field>
+              <Field label="质保期"><ComboSelect kind="WARRANTY_TERM" value={f.v.warranty_terms} disabled={!draft} onChange={(val) => f.setV((x: any) => ({ ...x, warranty_terms: val }))} placeholder="选择或输入质保期" /></Field>
               <Field label="售后服务"><input className="input" {...f.bind("after_sales_terms")} disabled={!draft} /></Field>
             </div>
-            <Field label="付款安排" err={f.errs.payment_terms} hint={draft ? "正式生成前必填" : undefined}><input className="input" {...f.bind("payment_terms")} disabled={!draft} /></Field>
+            <Field label="付款安排" err={f.errs.payment_terms} hint={draft ? "正式生成前必填；可下拉直选或自由输入（自动入库）" : undefined}>
+              <ComboSelect kind="PAYMENT_TERM" value={f.v.payment_terms} disabled={!draft} onChange={(val) => f.setV((x: any) => ({ ...x, payment_terms: val }))} placeholder="例如：30%预付款，70%提货款" />
+            </Field>
             <div className="grid2">
               <Field label="质保金条款"><input className="input" {...f.bind("retention_terms")} disabled={!draft} /></Field>
               <Field label="发票条款"><input className="input" {...f.bind("invoice_terms")} disabled={!draft} /></Field>

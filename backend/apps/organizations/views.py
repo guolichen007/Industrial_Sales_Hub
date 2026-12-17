@@ -7,9 +7,10 @@ from rest_framework.views import APIView
 
 from apps.audit.service import audit
 from apps.common.params import int_param, str_param
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import HasCap, can
 
-from .models import Account, AccountCategory, BusinessOption, Contact, LegalEntity, LegalEntityChangeRequest, normalize_name
+from .models import Account, AccountCategory, BusinessOption, Contact, LegalEntity, LegalEntityChangeRequest, ensure_business_option, normalize_name
 from . import services as org_services
 
 
@@ -96,15 +97,24 @@ class LegalEntityPublicSerializer(serializers.ModelSerializer):
 
 
 class BusinessOptionSerializer(serializers.ModelSerializer):
+    kind_label = serializers.CharField(source="get_kind_display", read_only=True)
+
     class Meta:
         model = BusinessOption
-        fields = ["id", "kind", "name", "sort", "active", "created_at"]
+        fields = ["id", "kind", "kind_label", "name", "meta", "sort", "active", "created_at"]
         read_only_fields = ["created_at"]
 
     def validate_kind(self, v):
         if v not in dict(BusinessOption.KINDS):
             raise serializers.ValidationError("未知字典类型")
         return v
+
+    def validate_meta(self, v):
+        if v in (None, ""):
+            return {}
+        if not isinstance(v, dict):
+            raise serializers.ValidationError("meta 应为对象")
+        return {str(k)[:40]: str(val).strip()[:160] for k, val in v.items() if isinstance(k, str) and val not in (None, "")}
 
     def validate(self, data):
         # 唯一约束兜底前显式校验（normalize_name 去后缀/空白，与主数据重复检查同口径）
@@ -120,8 +130,8 @@ class BusinessOptionSerializer(serializers.ModelSerializer):
 
 
 class BusinessOptionViewSet(viewsets.ModelViewSet):
-    """R02-04/07 统一业务字典（行业/主机类型/供货产品类型）：业务角色可读；LEADER/ASSISTANT 维护
-    （新增/改名/排序/停用）。不提供硬删除——被历史记录引用的选项停用即可，历史快照保持旧名。"""
+    """R02-04/07 + R12.1 统一业务字典：业务角色可读；LEADER/ASSISTANT 维护
+    （新增/改名/排序/停用）；表单保存时自动入库新值。不提供硬删除——停用即可，历史快照保持旧名。"""
 
     serializer_class = BusinessOptionSerializer
     permission_classes = [HasCap.of("dictionary.write", read_cap="dictionary.read")]
@@ -132,6 +142,10 @@ class BusinessOptionViewSet(viewsets.ModelViewSet):
         if (k := self.request.query_params.get("kind")) in dict(BusinessOption.KINDS):
             qs = qs.filter(kind=k)
         return qs
+
+    @action(detail=False, methods=["get"], url_path="kinds")
+    def kinds(self, request):
+        return Response([{"kind": k, "label": lbl} for k, lbl in BusinessOption.KINDS])
 
     def perform_create(self, s):
         o = s.save()
@@ -190,7 +204,7 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         audit(request, "create_change_request", "legal_entity_change_request", cr.id, f"发起 {entity.short_name} 配置变更申请 V{cr.version}")
         return Response(_serialize_change_request(cr, request.user), status=201)
 
-    @action(detail=True, methods=["post"], url_path="signoff-preview")
+    @action(detail=True, methods=["post"], url_path="signoff-preview", renderer_classes=BINARY_RENDERERS)
     def signoff_preview(self, request, pk=None):
         """R03.2-FINAL-CLOSURE：生成当前正式配置报价模板签收核对样张 PDF（带非正式样张水印）。"""
         from django.http import HttpResponse
@@ -282,7 +296,7 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
         audit(request, "signoff_revoke", "legal_entity", e.id, f"撤销报价模板签收 {e.short_name}", {"signoff_id": so.id, "staled_change_requests": staled})
         return Response(LegalEntitySerializer(e, context={"request": request}).data)
 
-    @action(detail=True, methods=["post"], url_path="contract-signoff-preview")
+    @action(detail=True, methods=["post"], url_path="contract-signoff-preview", renderer_classes=BINARY_RENDERERS)
     def contract_signoff_preview(self, request, pk=None):
         """R03.2-FINAL-CLOSURE：生成当前正式配置合同模板签收核对样张 PDF（带草稿水印）。"""
         from django.http import HttpResponse
@@ -394,7 +408,7 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
             http_status=409,
         )
 
-    @action(detail=True, methods=["get"], url_path="logo/image")
+    @action(detail=True, methods=["get"], url_path="logo/image", renderer_classes=BINARY_RENDERERS)
     def logo_image(self, request, pk=None):
         from django.http import HttpResponse
 
@@ -499,10 +513,14 @@ class AccountViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, s):
         a = s.save(created_by=self.request.user)
+        ensure_business_option("INDUSTRY", a.industry)
+        ensure_business_option("REGION", a.region)
         audit(self.request, "create", "account", a.id, f"新建客户 {a.name}")
 
     def perform_update(self, s):
         a = s.save()
+        ensure_business_option("INDUSTRY", a.industry)
+        ensure_business_option("REGION", a.region)
         audit(self.request, "update", "account", a.id, f"修改客户 {a.name}")
 
     @action(detail=False, methods=["get"], url_path="check-duplicate")
@@ -674,7 +692,7 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
         audit(request, "upload_change_request_logo", "legal_entity_change_request", cr.id, f"上传 {cr.legal_entity.short_name} 变更申请 V{cr.version} 候选 Logo")
         return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
 
-    @action(detail=True, methods=["get"], url_path="logo/image")
+    @action(detail=True, methods=["get"], url_path="logo/image", renderer_classes=BINARY_RENDERERS)
     def logo_image(self, request, pk=None):
         from django.http import HttpResponse
         from rest_framework.exceptions import NotFound
@@ -695,7 +713,7 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
         audit(request, "submit_change_request", "legal_entity_change_request", cr.id, f"提交 {cr.legal_entity.short_name} 配置变更申请 V{cr.version} 审核")
         return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
 
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], renderer_classes=BINARY_RENDERERS)
     def preview(self, request, pk=None):
         from django.http import HttpResponse
 
@@ -718,7 +736,7 @@ class LegalEntityChangeRequestViewSet(viewsets.GenericViewSet):
         audit(request, "confirm_preview_change_request", "legal_entity_change_request", cr.id, f"确认已核对 {cr.legal_entity.short_name} 配置变更 V{cr.version} 候选 PDF", {"pdf_sha256": cr.preview_pdf_sha256})
         return Response(_serialize_change_request(self.get_queryset().get(pk=cr.pk), request.user))
 
-    @action(detail=True, methods=["post"], url_path="contract-preview")
+    @action(detail=True, methods=["post"], url_path="contract-preview", renderer_classes=BINARY_RENDERERS)
     def contract_preview(self, request, pk=None):
         """R03.2-UAT-FINAL：涉及合同主体字段变更时，渲染候选合同预览 PDF（带水印）。"""
         from django.http import HttpResponse

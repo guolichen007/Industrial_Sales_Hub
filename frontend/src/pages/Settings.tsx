@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { api, dt, get, patch, post } from "../api";
 import { useAuth } from "../auth";
+import { refreshBusinessOptions } from "../ComboSelect";
 import { ROLE_LABEL } from "../options";
 import { Chip, Field, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 
@@ -759,6 +760,198 @@ function StageConfig() {
   );
 }
 
+function BusinessOptionConfig() {
+  const { notify, fail } = useToast();
+  const [kinds] = useLoad(() => get<{ kind: string; label: string }[]>("/business-options/kinds/"), []);
+  const [kind, setKind] = useState("SENDER");
+  const [items, reload] = useLoad(() => get<any[]>(`/business-options/?kind=${encodeURIComponent(kind)}`), [kind]);
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState("");
+  const [tplKey, setTplKey] = useState("");
+  const [defUnit, setDefUnit] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const add = async () => {
+    const clean = name.trim();
+    if (!clean) return;
+    setBusy(true);
+    try {
+      const meta: Record<string, string> = {};
+      if (kind === "SENDER") {
+        if (phone.trim()) meta.phone = phone.trim();
+        if (email.trim()) meta.email = email.trim();
+        if (tplKey) meta.template_key = tplKey;
+      } else if (kind === "PARAM_LABEL" && defUnit.trim()) {
+        meta.unit = defUnit.trim();
+      }
+      await post("/business-options/", { kind, name: clean, meta });
+      setName("");
+      setPhone("");
+      setEmail("");
+      setTplKey("");
+      setDefUnit("");
+      refreshBusinessOptions();
+      reload();
+      notify("字典项已添加");
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const upd = async (it: any, body: any) => {
+    try {
+      await patch(`/business-options/${it.id}/`, body);
+      refreshBusinessOptions();
+      reload();
+      notify("字典项已更新");
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  return (
+    <div className="card cardpad">
+      <div className="sectionhead">
+        <h2>业务下拉字典管理</h2>
+        <small>发件人、商务条款、行业、主机、地区、单位与常用参数；页面手动输入新值也会自动收录于此，可随时停用或修正</small>
+      </div>
+      <div className="tagline" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+        {(kinds || []).map((k) => (
+          <button
+            key={k.kind}
+            type="button"
+            className={"btn mini " + (kind === k.kind ? "primary" : "")}
+            onClick={() => setKind(k.kind)}
+          >
+            {k.label}
+          </button>
+        ))}
+      </div>
+      <div className="inline-form" style={{ marginBottom: 10, flexWrap: "wrap" }}>
+        <input
+          className="input"
+          style={{ minWidth: 180, flex: 1 }}
+          placeholder={kind === "SENDER" ? "发件人姓名" : kind === "PARAM_LABEL" ? "参数名称（如 工作压力）" : "新增下拉选项内容"}
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+        />
+        {kind === "SENDER" && (
+          <>
+            <input className="input" style={{ width: 130 }} placeholder="电话" value={phone} onChange={(e) => setPhone(e.target.value)} />
+            <input className="input" style={{ width: 190 }} placeholder="邮箱" value={email} onChange={(e) => setEmail(e.target.value)} />
+            <select className="select" style={{ width: 110 }} value={tplKey} onChange={(e) => setTplKey(e.target.value)}>
+              <option value="">通用公司</option>
+              <option value="A">A 博恩特</option>
+              <option value="B">B 孚尔德</option>
+              <option value="C">C 科莱德</option>
+            </select>
+          </>
+        )}
+        {kind === "PARAM_LABEL" && (
+          <input className="input" style={{ width: 100 }} placeholder="默认单位" value={defUnit} onChange={(e) => setDefUnit(e.target.value)} />
+        )}
+        <button type="button" className="btn mini primary" disabled={busy || !name.trim()} onClick={add}>+ 新增选项</button>
+      </div>
+      <div className="tablewrap" style={{ maxHeight: 280 }}>
+        <table className="data">
+          <thead>
+            <tr>
+              <th>选项名称</th>
+              {kind === "SENDER" && <th>电话 / 邮箱 / 对应模板</th>}
+              {kind === "PARAM_LABEL" && <th>默认单位</th>}
+              <th>状态</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {(items || []).map((it) => (
+              <tr key={it.id} style={it.active ? undefined : { opacity: 0.6 }}>
+                <td>
+                  <input
+                    className="input"
+                    defaultValue={it.name}
+                    key={`${it.id}-${it.name}`}
+                    onBlur={(e) => {
+                      const nv = e.target.value.trim();
+                      if (nv && nv !== it.name) upd(it, { name: nv });
+                    }}
+                  />
+                </td>
+                {kind === "SENDER" && (
+                  <td className="micro">
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <input
+                        className="input"
+                        style={{ width: 120 }}
+                        placeholder="电话"
+                        defaultValue={it.meta?.phone || ""}
+                        key={`${it.id}-p-${it.meta?.phone || ""}`}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v !== (it.meta?.phone || "")) upd(it, { meta: { ...(it.meta || {}), phone: v } });
+                        }}
+                      />
+                      <input
+                        className="input"
+                        style={{ width: 185 }}
+                        placeholder="邮箱"
+                        defaultValue={it.meta?.email || ""}
+                        key={`${it.id}-e-${it.meta?.email || ""}`}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v !== (it.meta?.email || "")) upd(it, { meta: { ...(it.meta || {}), email: v } });
+                        }}
+                      />
+                      <select
+                        className="select"
+                        style={{ width: 98 }}
+                        value={it.meta?.template_key || ""}
+                        onChange={(e) => upd(it, { meta: { ...(it.meta || {}), template_key: e.target.value } })}
+                      >
+                        <option value="">通用</option>
+                        <option value="A">A 博恩特</option>
+                        <option value="B">B 孚尔德</option>
+                        <option value="C">C 科莱德</option>
+                      </select>
+                    </div>
+                  </td>
+                )}
+                {kind === "PARAM_LABEL" && (
+                  <td>
+                    <input
+                      className="input"
+                      style={{ width: 90 }}
+                      placeholder="单位"
+                      defaultValue={it.meta?.unit || ""}
+                      key={`${it.id}-u-${it.meta?.unit || ""}`}
+                      onBlur={(e) => {
+                        const v = e.target.value.trim();
+                        if (v !== (it.meta?.unit || "")) upd(it, { meta: { ...(it.meta || {}), unit: v } });
+                      }}
+                    />
+                  </td>
+                )}
+                <td><Chip s={it.active ? "启用" : "停用"} cls={it.active ? "" : "red"} /></td>
+                <td className="rowactions">
+                  <button type="button" className="btn mini" onClick={() => upd(it, { active: !it.active })}>
+                    {it.active ? "停用" : "启用"}
+                  </button>
+                </td>
+              </tr>
+            ))}
+            {items && items.length === 0 && (
+              <tr><td colSpan={kind === "SENDER" || kind === "PARAM_LABEL" ? 4 : 3} className="empty-cell">暂无选项</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export default function Settings() {
   const { me, can } = useAuth();
   const [users, reloadUsers] = useLoad(() => (can("user.manage") ? get<any[]>("/users/") : Promise.resolve([])), []);
@@ -792,6 +985,7 @@ export default function Settings() {
           </div>
         )}
         {can("project.read") && <StageConfig />}
+        {can("dictionary.write") && <BusinessOptionConfig />}
         <div className="card cardpad">
           <div className="sectionhead"><h2>报价出具主体（三公司固定模板）</h2><small>数据共享，仅模板与抬头区分</small></div>
           <div className="grid cols3">

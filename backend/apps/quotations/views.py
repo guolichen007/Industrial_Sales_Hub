@@ -14,7 +14,9 @@ from apps.audit.service import audit
 from apps.common.errors import BusinessError
 from apps.common.money import apply_discount, rmb_upper
 from apps.common.params import int_param, str_param
+from apps.common.renderers import BINARY_RENDERERS
 from apps.common.roles import FINANCE, HasCap, can, has_role, role_of
+from apps.organizations.models import default_sender_for_entity, ensure_business_option
 from apps.products.models import Product
 
 from . import services
@@ -50,7 +52,19 @@ class QuoteLineSerializer(serializers.ModelSerializer):
         if "params" in data:
             if not isinstance(data["params"], list) or not all(isinstance(p, dict) for p in data["params"]):
                 raise serializers.ValidationError({"params": "参数格式错误"})
-            data["params"] = [{"key": str(p.get("key") or f"p{i + 1}")[:40], "label": str(p.get("label", ""))[:40], "value": str(p.get("value", ""))[:120], "unit": str(p.get("unit", ""))[:20]} for i, p in enumerate(data["params"][:60])]
+            cleaned, seen_keys = [], set()
+            for i, p in enumerate(data["params"][:60]):
+                lbl = str(p.get("label", "")).strip()[:40]
+                if not lbl:
+                    continue
+                key = str(p.get("key") or f"p{i + 1}").strip()[:40] or f"p{i + 1}"
+                if key in seen_keys:
+                    key = f"{key}_{i + 1}"[:40]
+                seen_keys.add(key)
+                cleaned.append({"key": key, "label": lbl, "value": str(p.get("value", "")).strip()[:120], "unit": str(p.get("unit", "")).strip()[:20]})
+            data["params"] = cleaned
+            if self.instance is None and "visible_param_keys" not in data:
+                data["visible_param_keys"] = [p["key"] for p in cleaned]
         if "visible_param_keys" in data:
             v = data["visible_param_keys"]
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
@@ -89,6 +103,7 @@ class RevisionSerializer(serializers.ModelSerializer):
 
     def get_company_defaults(self, obj):
         ent = obj.quote.legal_entity
+        s_name, s_phone, s_email = default_sender_for_entity(ent)
         return {
             "legal_entity_id": ent.id,
             "template_key": ent.template_key,
@@ -99,9 +114,9 @@ class RevisionSerializer(serializers.ModelSerializer):
             "payment_terms": ent.default_payment_terms or "",
             "warranty": ent.default_warranty or "",
             "terms": ent.default_terms or "",
-            "sender_name": ent.default_sender_name or "",
-            "sender_phone": ent.default_sender_phone or "",
-            "sender_email": ent.default_sender_email or "",
+            "sender_name": s_name,
+            "sender_phone": s_phone,
+            "sender_email": s_email,
             "show_upper_amount": ent.template_key != "A",
         }
 
@@ -228,7 +243,8 @@ class QuoteViewSet(viewsets.ModelViewSet):
 
         def _create(code):
             q = s.save(code=code, owner=self.request.user)
-            # R02-03 + R10 P0：新报价 = 最终含税口径（GROSS_FINAL_V1）+ 完整加载主体默认商务条款与默认发件人
+            s_name, s_phone, s_email = default_sender_for_entity(ent)
+            # R02-03 + R10 P0 + R12.1：新报价 = 最终含税口径（GROSS_FINAL_V1）+ 完整加载主体默认商务条款与默认发件人
             QuoteRevision.objects.create(
                 quote=q,
                 version=1,
@@ -241,9 +257,9 @@ class QuoteViewSet(viewsets.ModelViewSet):
                 show_upper_amount=(ent.template_key != "A"),
                 price_basis=ent.price_basis,
                 pricing_policy=QuoteRevision.PRICING_GROSS_FINAL,
-                sender_name=ent.default_sender_name,
-                sender_phone=ent.default_sender_phone,
-                sender_email=ent.default_sender_email,
+                sender_name=s_name,
+                sender_phone=s_phone,
+                sender_email=s_email,
                 created_by=self.request.user,
             )
             return q
@@ -305,6 +321,9 @@ class QuoteViewSet(viewsets.ModelViewSet):
             s = ProjectSerializer(data=data, context={"request": request})
             s.is_valid(raise_exception=True)
             p = create_with_code(next_project_code, lambda code: s.save(code=code, created_by=request.user), serializer=s)
+            ensure_business_option("INDUSTRY", p.industry)
+            ensure_business_option("MACHINE_TYPE", p.machine_type)
+            ensure_business_option("REGION", p.region)
             audit(request, "create", "project", p.id, f"报价内快速新增项目 {p.code}（{p.name}）")
             return {"id": p.id, "code": p.code, "name": p.name}
 
@@ -328,6 +347,8 @@ class QuoteViewSet(viewsets.ModelViewSet):
                 dup = Account.objects.filter(normalized_name=norm).first()
                 raise BusinessError(f"已存在名称相近的客户「{dup.name}」（#{dup.id}），禁止重复新建；请在搜索框选择该客户。", code="duplicate_account", http_status=409)
             a = s.save(created_by=request.user)
+            ensure_business_option("INDUSTRY", a.industry)
+            ensure_business_option("REGION", a.region)
             audit(request, "create", "account", a.id, f"报价内快速新增客户 {a.name}")
             return {"id": a.id, "name": a.name}
 
@@ -520,6 +541,15 @@ class RevisionViewSet(viewsets.GenericViewSet):
         s = RevisionSerializer(rev, data=request.data, partial=True)
         s.is_valid(raise_exception=True)
         s.save()
+        # R12.1：商务条款与发件人自由编辑后自动入库，下次直接下拉选择
+        if "delivery_terms" in s.validated_data:
+            ensure_business_option("DELIVERY_TERM", rev.delivery_terms)
+        if "warranty" in s.validated_data:
+            ensure_business_option("WARRANTY_TERM", rev.warranty)
+        if "payment_terms" in s.validated_data:
+            ensure_business_option("PAYMENT_TERM", rev.payment_terms)
+        if any(k in s.validated_data for k in ("sender_name", "sender_phone", "sender_email")) and (rev.sender_name or "").strip():
+            ensure_business_option("SENDER", rev.sender_name, {"phone": rev.sender_phone or "", "email": rev.sender_email or ""})
         services.recalc_revision(rev)  # R02-03：条款（含整单台数）修改后立即重算权威金额
         services.bump(rev)
         # RC3-G4：与业务修改同一事务写审计；只记字段名（值可能含价格，由审计脱敏规则处理）
@@ -544,9 +574,18 @@ class RevisionViewSet(viewsets.GenericViewSet):
             if not prod.active:
                 raise BusinessError("产品已停用，不能加入新报价", code="inactive_product")
             # 从产品库复制，之后与产品库解耦；R03-01：复制供货类型快照，且新 GROSS_FINAL_V1 不把旧参考价当权威单价
+            norm_params = []
+            for p in (prod.params or []):
+                if not isinstance(p, dict):
+                    continue
+                lbl = str(p.get("label") or p.get("key") or "").strip()
+                k = str(p.get("key") or lbl).strip()
+                if not k:
+                    continue
+                norm_params.append({"key": k, "label": lbl or k, "value": str(p.get("value") or "").strip(), "unit": str(p.get("unit") or "").strip()})
             defaults = {
                 "model": prod.model, "name": prod.name, "brand": prod.brand, "description": prod.technical_desc,
-                "params": prod.params, "visible_param_keys": [p["key"] for p in prod.params],
+                "params": norm_params, "visible_param_keys": [p["key"] for p in norm_params],
                 "unit": prod.unit, "tax_rate": str(prod.tax_rate),
                 "supply_option": prod.supply_type_id,
                 "supply_type": prod.supply_type.name if prod.supply_type_id else "",
@@ -589,6 +628,10 @@ class RevisionViewSet(viewsets.GenericViewSet):
         s = QuoteLineSerializer(data=data)
         s.is_valid(raise_exception=True)
         ln = s.save(revision=rev, product_id=pid)
+        ensure_business_option("UNIT", ln.unit)
+        for p in ln.params or []:
+            if isinstance(p, dict) and p.get("label"):
+                ensure_business_option("PARAM_LABEL", p["label"], {"unit": p.get("unit") or ""})
         services.recalc_revision(rev)
         services.bump(rev)
         audit(request, "add_line", "quote_revision", rev.id, f"新增报价行 {ln.model} {ln.name}（{rev.code}）", {"line_id": ln.id, "quote_id": rev.quote_id})
@@ -607,8 +650,20 @@ class RevisionViewSet(viewsets.GenericViewSet):
         else:
             if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in request.data:
                 raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
-            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "price_confirmed", "supply_type", "tax_rate", "discount_rate", "unit", "remark", "visible_param_keys", "params")}
+            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "price_confirmed", "supply_type", "tax_rate", "discount_rate", "unit", "description", "part_location", "name", "model", "remark", "visible_param_keys", "params")}
             payload = {k: v for k, v in request.data.items() if k != "expected_version"}
+            # R12.1：行内新增参数且未显式传 visible_param_keys 时，保留已有勾选并自动勾选新加参数
+            if "params" in payload and "visible_param_keys" not in payload and isinstance(payload["params"], list):
+                old_keys = {str(p.get("key") or "") for p in (ln.params or []) if isinstance(p, dict)}
+                cur_vis = list(ln.visible_param_keys or [])
+                new_keys = []
+                for i, p in enumerate(payload["params"][:60]):
+                    if isinstance(p, dict) and str(p.get("label", "")).strip():
+                        k = str(p.get("key") or f"p{i + 1}").strip()[:40] or f"p{i + 1}"
+                        new_keys.append(k)
+                        if k not in old_keys and k not in cur_vis:
+                            cur_vis.append(k)
+                payload["visible_param_keys"] = [k for k in cur_vis if k in set(new_keys)]
             # R03-01：用户明确录入单价时自动置 price_confirmed=True（除非显式传 False）
             if "unit_price" in payload and payload["unit_price"] not in (None, "") and "price_confirmed" not in payload:
                 payload["price_confirmed"] = True
@@ -621,6 +676,12 @@ class RevisionViewSet(viewsets.GenericViewSet):
             s = QuoteLineSerializer(ln, data=payload, partial=True)
             s.is_valid(raise_exception=True)
             s.save()
+            if "unit" in s.validated_data:
+                ensure_business_option("UNIT", ln.unit)
+            if "params" in s.validated_data:
+                for p in ln.params or []:
+                    if isinstance(p, dict) and p.get("label"):
+                        ensure_business_option("PARAM_LABEL", p["label"], {"unit": p.get("unit") or ""})
             changed = sorted(k for k in s.validated_data if before.get(k, None) != str(getattr(ln, k)))
             audit(request, "edit_line", "quote_revision", rev.id, f"修改报价行 {ln.model}（{rev.code}）：{'、'.join(changed) or '无变化'}",
                   {"line_id": ln.id, "quote_id": rev.quote_id, "fields": changed})
@@ -726,7 +787,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         audit(request, "generate_pdf", "quote_revision", rev.id, f"生成{'试用' if rev.is_trial else '正式'}报价 PDF {rev.code}", {"pdf_sha256": rev.pdf_sha256, "snapshot_sha256": rev.snapshot_sha256, "trial": rev.is_trial})
         return Response(RevisionSerializer(_fresh(rev.pk)).data)
 
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def preview(self, request, pk=None):
         """草稿预览：直接渲染（不存档）。已冻结版本返回存档原字节。"""
         from .pdf import render_quote_pdf
@@ -745,7 +806,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         resp["Content-Disposition"] = f'inline; filename="preview-{rev.id}.pdf"'
         return resp
 
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def pdf(self, request, pk=None):
         rev = self.get_object()
         if rev.status != QuoteRevision.GENERATED:
@@ -761,7 +822,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         resp["X-Content-SHA256"] = rev.pdf_sha256
         return resp
 
-    @action(detail=True, methods=["get"])
+    @action(detail=True, methods=["get"], renderer_classes=BINARY_RENDERERS)
     def xlsx(self, request, pk=None):
         """R03-03：导出报价单 Excel（已冻结版本用 snapshot；草稿用 build_snapshot）。"""
         from apps.common.pdfkit import canonical_json, sha256_bytes

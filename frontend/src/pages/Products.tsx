@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { get, patch, post, qs } from "../api";
+import { refreshBusinessOptions } from "../ComboSelect";
+import ParamRowsEditor, { ParamRow, cleanParamRows } from "../ParamRowsEditor";
 import { Chip, Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
 import { ImportModal } from "./Settings";
 
@@ -13,8 +15,19 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
     category: initial?.category || cats[0]?.id || "",
     brand: initial?.brand || "",
     supply_type: initial?.supply_type || "",
+    technical_desc: initial?.technical_desc || "",
     active: initial ? Boolean(initial.active) : true,
   });
+  const [params, setParams] = useState<ParamRow[]>(
+    Array.isArray(initial?.params)
+      ? initial.params.map((p: any, i: number) => ({
+          key: String(p.key || `p${i + 1}`),
+          label: String(p.label || ""),
+          value: String(p.value || ""),
+          unit: String(p.unit || ""),
+        }))
+      : [],
+  );
   const brandOptions = initial?.brand && !PRODUCT_BRANDS.includes(initial.brand) ? [initial.brand, ...PRODUCT_BRANDS] : PRODUCT_BRANDS;
   const save = async () => {
     try {
@@ -24,11 +37,14 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
         category: f.v.category,
         brand: f.v.brand,
         supply_type: f.v.supply_type || null,
+        technical_desc: f.v.technical_desc,
+        params: cleanParamRows(params),
         active: f.v.active,
       };
       if (initial) await patch(`/products/${initial.id}/`, body);
       else await post("/products/", body);
-      notify("产品已保存");
+      refreshBusinessOptions();
+      notify("产品已保存（加入报价时将自动带出默认描述与技术参数）");
       onSaved();
     } catch (e) {
       f.catchErr(e);
@@ -36,7 +52,7 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
     }
   };
   return (
-    <Modal title={initial ? `编辑产品 ${initial.model || initial.name}` : "新增产品型号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!f.v.model.trim() || !f.v.name.trim() || !f.v.category} onClick={save}>保存</button></>}>
+    <Modal wide title={initial ? `编辑产品 ${initial.model || initial.name}` : "新增产品型号"} onClose={onClose} foot={<><button className="btn" onClick={onClose}>取消</button><button className="btn primary" disabled={!f.v.model.trim() || !f.v.name.trim() || !f.v.category} onClick={save}>保存</button></>}>
       <div className="fieldset">
         <Field label="型号 *" err={f.errs.model}><input className="input" {...f.bind("model")} autoFocus /></Field>
         <Field label="名称 *" err={f.errs.name}><input className="input" {...f.bind("name")} /></Field>
@@ -53,6 +69,12 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
             {supplyTypes.filter((o: any) => o.active || o.id === Number(f.v.supply_type)).map((o: any) => <option key={o.id} value={o.id}>{o.name}</option>)}
           </select>
         </Field>
+        <Field label="默认描述说明（可选）" hint="选入报价时自动带出，打印在 A 模板“描述说明 Description”列或作为产品说明；在报价行中可随时修改" full>
+          <textarea className="input textarea" style={{ minHeight: 56 }} {...f.bind("technical_desc")} placeholder="例如：动力电缆 C级阻燃 380V IP55（选填）" />
+        </Field>
+        <Field label="默认技术参数（可选）" hint="选入报价时自动带出并默认勾选显示；常用参数名支持下拉选择并自动带出单位，也可自由输入并自动入库" full>
+          <ParamRowsEditor rows={params} onChange={setParams} />
+        </Field>
         {initial && (
           <Field label="状态">
             <select className="select" value={f.v.active ? "1" : "0"} onChange={(e) => f.setV((x) => ({ ...x, active: e.target.value === "1" }))}>
@@ -62,7 +84,7 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
           </Field>
         )}
       </div>
-      <div className="micro" style={{ marginTop: 8 }}>SKU 由系统自动生成；详细规格、技术参数、单位、税率及含税单价请在报价行中维护。</div>
+      <div className="micro" style={{ marginTop: 8 }}>SKU 由系统自动生成；含税单价请在报价行中维护，产品库不保存固定参考价。</div>
     </Modal>
   );
 }
@@ -97,7 +119,7 @@ export default function Products() {
   };
   return (
     <>
-      <PageHead k="PRODUCT CATALOG" title="产品型号库" sub="只维护基础产品身份信息（型号/名称/类别/品牌/供货类型）；详细参数与价格在报价行维护">
+      <PageHead k="PRODUCT CATALOG" title="产品型号库" sub="维护基础身份信息与默认描述/技术参数（加入报价时自动带出）；含税单价在报价行维护">
         <button className="btn" onClick={addCat}>+ 类别</button>
         <button className="btn" onClick={() => setModal("import")}>Excel 导入</button>
         <button className="btn primary" disabled={!cats?.length} onClick={() => setModal("new")}>+ 新增产品</button>
@@ -111,20 +133,29 @@ export default function Products() {
         {loading && !list ? <Loading err={err} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>型号</th><th>名称</th><th>类别</th><th>品牌</th><th>供货产品类型</th><th>状态</th><th /></tr></thead>
+              <thead><tr><th>型号</th><th>名称</th><th>类别</th><th>品牌</th><th>供货产品类型</th><th>默认参数 / 描述</th><th>状态</th><th /></tr></thead>
               <tbody>
-                {(list || []).map((p) => (
-                  <tr key={p.id}>
-                    <td><b>{p.model}</b></td>
-                    <td>{p.name}</td>
-                    <td>{p.category_name}</td>
-                    <td>{p.brand || "—"}</td>
-                    <td>{p.supply_type_name || "—"}</td>
-                    <td><Chip s={p.active ? "启用" : "停用"} cls={p.active ? "" : "gray"} /></td>
-                    <td className="rowactions"><button className="btn mini" onClick={() => setModal(p)}>编辑</button><button className="btn mini" onClick={() => toggle(p)}>{p.active ? "停用" : "启用"}</button></td>
-                  </tr>
-                ))}
-                {list && list.length === 0 && <tr><td colSpan={7} className="empty-cell">暂无产品</td></tr>}
+                {(list || []).map((p) => {
+                  const pList = Array.isArray(p.params) ? p.params : [];
+                  const paramSummary = pList.slice(0, 2).map((x: any) => `${x.label} ${x.value}${x.unit || ""}`).join("；") + (pList.length > 2 ? ` 等${pList.length}项` : "");
+                  return (
+                    <tr key={p.id}>
+                      <td><b>{p.model}</b></td>
+                      <td>{p.name}</td>
+                      <td>{p.category_name}</td>
+                      <td>{p.brand || "—"}</td>
+                      <td>{p.supply_type_name || "—"}</td>
+                      <td style={{ whiteSpace: "normal", maxWidth: 260 }} className="micro">
+                        {paramSummary && <div>{paramSummary}</div>}
+                        {p.technical_desc && <div style={{ color: "#64748b" }}>{p.technical_desc.slice(0, 60)}{p.technical_desc.length > 60 ? "…" : ""}</div>}
+                        {!paramSummary && !p.technical_desc && "—"}
+                      </td>
+                      <td><Chip s={p.active ? "启用" : "停用"} cls={p.active ? "" : "gray"} /></td>
+                      <td className="rowactions"><button className="btn mini" onClick={() => setModal(p)}>编辑</button><button className="btn mini" onClick={() => toggle(p)}>{p.active ? "停用" : "启用"}</button></td>
+                    </tr>
+                  );
+                })}
+                {list && list.length === 0 && <tr><td colSpan={8} className="empty-cell">暂无产品</td></tr>}
               </tbody>
             </table>
           </div>
