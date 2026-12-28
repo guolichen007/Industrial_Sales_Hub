@@ -1,6 +1,7 @@
 from decimal import Decimal
 from urllib.parse import quote as urlquote
 
+from django.db import transaction
 from django.db.models import F, Q
 from django.http import HttpResponse
 from django.utils import timezone
@@ -190,11 +191,35 @@ class QuoteSerializer(serializers.ModelSerializer):
 
 
 class QuoteViewSet(viewsets.ModelViewSet):
-    """报价中心：仅 LEADER/ASSISTANT（D2）。销售、财务、管理员请求一律 403（不靠前端隐藏）。"""
+    """报价中心：受 quote.access 权限控制；具备 quote.delete 权限者可删除报价。"""
 
     serializer_class = QuoteSerializer
     permission_classes = [HasCap.of("quote.access")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "quote.delete"):
+            raise PermissionDenied("当前账号没有删除报价的权限")
+        from apps.contracts.models import ContractDocument, OrderConfirmation
+        from apps.quotations.models import QuotePresetUse
+
+        with transaction.atomic():
+            obj = Quote.objects.select_for_update().get(pk=self.get_object().pk)
+            force = request.query_params.get("force") == "1"
+            linked_contracts = ContractDocument.objects.filter(source_quote_revision__quote=obj)
+            linked_orders = OrderConfirmation.objects.filter(Q(quote=obj) | Q(quote_revision__quote=obj))
+            if (linked_contracts.exists() or linked_orders.exists()) and not force:
+                raise BusinessError(
+                    f"该报价已关联合同（{linked_contracts.count()}）或订单（{linked_orders.count()}），请勾选强制删除以解除关联并删除该报价。",
+                    code="protected_forceable",
+                )
+            linked_contracts.update(source_quote_revision=None)
+            linked_orders.update(quote=None, quote_revision=None)
+            QuotePresetUse.objects.filter(Q(target_quote=obj) | Q(target_revision__quote=obj)).delete()
+            code, qid = obj.code, obj.id
+            obj.delete()
+            audit(request, "delete", "quote", qid, f"删除报价 {code}" + ("（解除合同/订单关联）" if force else ""))
+        return Response(status=204)
 
     def get_queryset(self):
         qs = Quote.objects.select_related("project", "recipient", "legal_entity", "owner").prefetch_related("revisions")
@@ -903,7 +928,21 @@ class QuotePresetViewSet(viewsets.GenericViewSet):
     """R03-02 / R03.2：报价模板中心（个人模板 PERSONAL / 团队共享模板 SHARED + 版本审批发布）。"""
 
     permission_classes = [HasCap.of("quote.access")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, pk=None):
+        with transaction.atomic():
+            obj = QuotePreset.objects.select_for_update().get(pk=self.get_object().pk)
+            is_own_personal = obj.scope == QuotePreset.PERSONAL and obj.created_by_id == request.user.id
+            if not (can(request.user, "preset.delete") or is_own_personal):
+                raise PermissionDenied("当前账号没有删除该报价模板的权限")
+            name, pid = obj.name, obj.id
+            obj.published_version = None
+            obj.save(update_fields=["published_version"])
+            obj.versions.all().update(base_version=None)
+            obj.delete()
+            audit(request, "delete", "quote_preset", pid, f"删除报价模板 {name}")
+        return Response(status=204)
 
     def get_queryset(self):
         u = self.request.user

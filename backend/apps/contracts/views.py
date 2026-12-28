@@ -224,7 +224,28 @@ def order_payload(o, user):
 
 class OrderViewSet(viewsets.ModelViewSet):
     permission_classes = [HasCap.of("order.confirm", read_cap="order.access")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "order.delete"):
+            raise PermissionDenied("当前账号没有删除合同/订单确认的权限")
+        from apps.performances.models import Performance
+
+        with transaction.atomic():
+            obj = OrderConfirmation.objects.select_for_update().get(pk=self.get_object().pk)
+            oid, ref = obj.id, obj.order_ref or obj.internal_code or f"#{obj.id}"
+            # 按外键依赖顺序清理关联财务流水与自动生成的业绩
+            Performance.objects.filter(order_confirmation=obj).delete()
+            PaymentEntry.objects.filter(order=obj, reversal_of__isnull=False).delete()
+            PaymentEntry.objects.filter(order=obj).delete()
+            InvoiceEntry.objects.filter(order=obj, reversal_of__isnull=False).delete()
+            InvoiceEntry.objects.filter(order=obj).delete()
+            RetentionPlan.objects.filter(order=obj).update(superseded_by=None)
+            RetentionPlan.objects.filter(order=obj).delete()
+            obj.supply_lines.all().delete()
+            obj.delete()
+            audit(request, "delete", "order", oid, f"删除合同/订单确认 {ref}")
+        return Response(status=204)
 
     def get_serializer_class(self):
         return order_serializer_for(self.request.user)
@@ -621,9 +642,22 @@ def _prefill_contract_lines(revision, quote_revision):
 
 
 class ContractDocumentViewSet(viewsets.GenericViewSet):
-    """合同管理：负责人/商务助理起草、预览、生成、下载；签署登记与订单确认显式动作。"""
+    """合同管理：起草、预览、生成、下载、签署登记、订单确认及受控删除。"""
     permission_classes = [HasCap.of("contract.doc")]
-    http_method_names = ["get", "post"]
+    http_method_names = ["get", "post", "delete"]
+
+    def destroy(self, request, pk=None):
+        if not can(request.user, "contract.delete"):
+            raise PermissionDenied("当前账号没有删除合同文档的权限")
+        with transaction.atomic():
+            doc = ContractDocument.objects.select_for_update().get(pk=self.get_object().pk)
+            did, code = doc.id, doc.internal_code
+            OrderConfirmation.objects.filter(contract_document=doc).update(contract_document=None, contract_revision=None)
+            doc.current_revision = None
+            doc.save(update_fields=["current_revision"])
+            doc.delete()
+            audit(request, "delete", "contract", did, f"删除合同文档 {code}")
+        return Response(status=204)
 
     def get_queryset(self):
         return ContractDocument.objects.select_related("project", "legal_entity", "customer", "current_revision", "source_quote_revision__quote").prefetch_related("revisions").filter(project__in=visible_projects(self.request.user))

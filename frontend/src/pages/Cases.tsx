@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { dt, get, post, qs } from "../api";
+import { del, dt, get, post, qs } from "../api";
 import { useAuth } from "../auth";
 import { Field, Loading, PageHead, useBusy, useLoad, useToast } from "../ui";
 
-export default function Cases() {
+export default function Cases({ embedded = false }: { embedded?: boolean }) {
   const { can } = useAuth();
   const { notify, fail } = useToast();
   const [q, setQ] = useState("");
@@ -47,9 +47,19 @@ export default function Cases() {
       fail(e);
     }
   };
+  const removeRelease = async (r: any) => {
+    if (!confirm(`确定删除案例册《${r.title}》？此操作不可撤销。`)) return;
+    try {
+      await del(`/case-releases/${r.id}/`);
+      notify("案例册已删除");
+      reloadRel();
+    } catch (e) {
+      fail(e);
+    }
+  };
   return (
     <>
-      <PageHead k="PUBLIC CASES" title="对外案例" sub="仅从“已确认 + 允许对外展示”的业绩中挑选；生成时服务端按白名单取数，不含合同金额、报价、成本、毛利、内部备注、主机厂与投资方" />
+      {!embedded && <PageHead k="PUBLIC CASES" title="对外案例" sub="仅从“已确认 + 允许对外展示”的业绩中挑选；生成时服务端按白名单取数，不含合同金额、报价、成本、毛利、内部备注、主机厂与投资方" />}
       <div className="toolbar">
         <input className="input" placeholder="搜索案例名称、产品、地区、行业、主机类型" value={q} onChange={(e) => setQ(e.target.value)} />
         <input className="input" style={{ width: 110 }} placeholder="年份" value={year} onChange={(e) => setYear(e.target.value.replace(/\D/g, ""))} />
@@ -110,6 +120,7 @@ export default function Cases() {
                     {!r.withdrawn && <a className="btn mini" href={`/api/case-releases/${r.id}/pdf/`}>下载</a>}
                     {!r.withdrawn && <button className="btn mini" title="把这本案例册的案例组合重新勾选（常用组合复用）" onClick={() => (setSel(r.performance_ids), setTitle(r.title))}>以此册再选</button>}
                     {!r.withdrawn && can("case.withdraw") && <button className="btn mini warn" onClick={() => withdraw(r)}>撤回</button>}
+                    {can("case.delete") && <button className="btn mini warn" onClick={() => removeRelease(r)}>删除</button>}
                   </td></tr>
               ))}
               {releases && releases.length === 0 && <tr><td colSpan={6} className="empty-cell">暂无</td></tr>}

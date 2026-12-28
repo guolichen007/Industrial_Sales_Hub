@@ -100,7 +100,19 @@ def performance_payload(p, user):
 
 class PerformanceViewSet(viewsets.ModelViewSet):
     permission_classes = [HasCap.of("performance.write", read_cap="performance.read")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "performance.delete"):
+            raise PermissionDenied("当前账号没有删除业绩的权限")
+        with transaction.atomic():
+            obj = Performance.objects.select_for_update().get(pk=self.get_object().pk)
+            pid, label = obj.id, obj.title or obj.customer_name or f"#{obj.id}"
+            obj.items.all().delete()
+            CasePhoto.objects.filter(performance=obj).delete()
+            obj.delete()
+            audit(request, "delete", "performance", pid, f"删除业绩 {label}")
+        return Response(status=204)
 
     def get_serializer_class(self):
         return PerformanceSerializer if can(self.request.user, "performance.see_amount") else PerformanceSafeSerializer
@@ -492,7 +504,16 @@ class PublicCaseListView(APIView):
 class CaseReleaseViewSet(viewsets.ModelViewSet):
     serializer_class = CaseReleaseSerializer
     permission_classes = [HasCap.of("case.generate", read_cap="case.read")]
-    http_method_names = ["get", "post"]
+    http_method_names = ["get", "post", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "case.delete"):
+            raise PermissionDenied("当前账号没有删除案例册的权限")
+        obj = self.get_object()
+        cid, title = obj.id, obj.title
+        obj.delete()
+        audit(request, "delete", "case_release", cid, f"删除案例册《{title}》")
+        return Response(status=204)
 
     def get_queryset(self):
         qs = CaseRelease.objects.select_related("created_by")

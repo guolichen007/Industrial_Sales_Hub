@@ -22,6 +22,8 @@ from apps.common.errors import BusinessError
 from apps.common.params import str_param
 from apps.common.roles import (
     ADMIN,
+    CAP_CATALOG,
+    GRANTABLE_CAPS,
     LEADER,
     ROLE_LABELS,
     ROLE_ORDER,
@@ -30,12 +32,16 @@ from apps.common.roles import (
     HasCap,
     assigned_roles,
     assigned_roles_list,
+    can,
+    default_caps_for_role,
+    effective_caps,
     effective_caps_for_user,
     has_role,
+    invalidate_role_policy_cache,
     role_of,
 )
 
-from .models import User
+from .models import RolePolicy, User
 
 LOGIN_MAX_FAILS = 8
 LOGIN_WINDOW = timedelta(minutes=15)
@@ -160,11 +166,19 @@ class UserSerializer(serializers.ModelSerializer):
     role_label = serializers.SerializerMethodField()
     roles = serializers.ListField(child=serializers.CharField(), required=False)
     role_labels = serializers.SerializerMethodField()
+    granted_caps = serializers.ListField(child=serializers.CharField(), required=False)
+    revoked_caps = serializers.ListField(child=serializers.CharField(), required=False)
+    effective_caps = serializers.SerializerMethodField()
 
     class Meta:
         model = User
-        fields = ["id", "username", "display_name", "phone", "email", "role", "roles", "role_label", "role_labels", "is_active", "last_login", "password"]
-        read_only_fields = ["last_login"]
+        fields = [
+            "id", "username", "display_name", "phone", "email",
+            "role", "roles", "role_label", "role_labels",
+            "granted_caps", "revoked_caps", "effective_caps",
+            "is_active", "last_login", "password",
+        ]
+        read_only_fields = ["last_login", "effective_caps"]
 
     def get_role_label(self, obj):
         labels = [ROLE_LABELS[r] for r in assigned_roles_list(obj)]
@@ -173,10 +187,32 @@ class UserSerializer(serializers.ModelSerializer):
     def get_role_labels(self, obj):
         return [ROLE_LABELS[r] for r in assigned_roles_list(obj)]
 
+    def get_effective_caps(self, obj):
+        return effective_caps_for_user(obj)
+
     def to_representation(self, obj):
         d = super().to_representation(obj)
         d["roles"] = assigned_roles_list(obj)
+        d["granted_caps"] = [c for c in (obj.granted_caps or []) if c in GRANTABLE_CAPS]
+        d["revoked_caps"] = [c for c in (obj.revoked_caps or []) if c in GRANTABLE_CAPS]
         return d
+
+    def _validate_cap_list(self, value, field_name):
+        if not isinstance(value, list):
+            raise serializers.ValidationError("权限列表格式错误")
+        cleaned = []
+        for c in value:
+            if c not in GRANTABLE_CAPS:
+                raise serializers.ValidationError(f"无效或不可下发的权限：{c}")
+            if c not in cleaned:
+                cleaned.append(c)
+        return cleaned
+
+    def validate_granted_caps(self, value):
+        return self._validate_cap_list(value, "granted_caps")
+
+    def validate_revoked_caps(self, value):
+        return self._validate_cap_list(value, "revoked_caps")
 
     def validate_roles(self, value):
         if not isinstance(value, list) or not value:
@@ -238,12 +274,33 @@ class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all()
     serializer_class = UserSerializer
     permission_classes = [HasCap.of("user.manage")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
 
     def perform_create(self, s):
         u = s.save()
         labels = " + ".join(ROLE_LABELS[r] for r in assigned_roles_list(u))
         audit(self.request, "create", "user", u.id, f"新建账号 {u.username}（{labels}）")
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "user.delete"):
+            raise BusinessError("当前账号没有删除用户权限", code="forbidden", http_status=403)
+        with transaction.atomic():
+            active_users = list(User.objects.select_for_update().filter(is_active=True).order_by("id"))
+            inst = User.objects.select_for_update().get(pk=self.get_object().pk)
+            if inst.id == request.user.id:
+                raise BusinessError("不能删除当前登录账号", code="self_delete")
+            if inst.is_active and has_role(inst, ADMIN):
+                if sum(1 for u in active_users if has_role(u, ADMIN)) <= 1:
+                    raise BusinessError("不能删除最后一个启用管理员", code="last_admin")
+            uname = inst.username
+            uid = inst.id
+            kill_sessions(uid)
+            try:
+                inst.delete()
+            except Exception as e:  # noqa: BLE001
+                raise BusinessError(f"该账号存在历史关联记录，请先停用账号或清理关联记录：{e}", code="user_in_use")
+            audit(request, "delete", "user", uid, f"删除账号 {uname}")
+        return Response(status=204)
 
     def perform_update(self, s):
         # 固定锁顺序避免死锁：按 id 顺序锁住全部启用用户与目标行，保证并发下最后管理员/最后负责人保护严格生效
@@ -276,6 +333,97 @@ class UserViewSet(viewsets.ModelViewSet):
             if s.validated_data.get("password"):
                 changed["password"] = "(已重置)"
             audit(self.request, "update", "user", u.id, f"修改账号 {u.username}", changed)
+
+
+class PermissionCatalogView(APIView):
+    """返回系统全部可下发权限目录（分组+中文标签），供权限管理员自由配置。"""
+
+    permission_classes = [HasCap.of("user.manage", read_cap="user.manage")]
+
+    def get(self, request):
+        return Response({
+            "groups": [
+                {"group": g["group"], "items": [{"cap": k, "label": lbl} for k, lbl in g["items"]]}
+                for g in CAP_CATALOG
+            ],
+            "roles": [{"role": r, "label": ROLE_LABELS[r], "default_caps": default_caps_for_role(r)} for r in ROLE_ORDER],
+        })
+
+
+class RolePolicyListView(APIView):
+    """查看与调整各角色的动态权限下发策略（管理员可任意给任何角色增减任意权限）。"""
+
+    permission_classes = [HasCap.of("user.manage", read_cap="user.manage")]
+
+    def get(self, request):
+        custom = {rp.role: rp for rp in RolePolicy.objects.select_related("updated_by").all()}
+        out = []
+        for r in ROLE_ORDER:
+            rp = custom.get(r)
+            out.append({
+                "role": r,
+                "label": ROLE_LABELS[r],
+                "caps": effective_caps(r),
+                "default_caps": default_caps_for_role(r),
+                "is_custom": rp is not None,
+                "editable": r != ADMIN,
+                "updated_at": rp.updated_at if rp else None,
+                "updated_by_name": rp.updated_by.name if (rp and rp.updated_by) else "",
+            })
+        return Response(out)
+
+
+class RolePolicyDetailView(APIView):
+    permission_classes = [HasCap.of("user.manage")]
+
+    def patch(self, request, role):
+        role = str(role or "").upper()
+        if role not in VALID_ROLES:
+            raise BusinessError("无效角色", code="bad_role", http_status=400)
+        if role == ADMIN:
+            raise BusinessError("权限管理员固定拥有全部权限，无需裁剪", code="admin_all_caps", http_status=400)
+        raw = request.data.get("caps")
+        if not isinstance(raw, list):
+            raise serializers.ValidationError({"caps": "请传入权限列表"})
+        cleaned = []
+        for c in raw:
+            if c not in GRANTABLE_CAPS:
+                raise serializers.ValidationError({"caps": f"无效权限：{c}"})
+            if c not in cleaned:
+                cleaned.append(c)
+        rp, _ = RolePolicy.objects.update_or_create(
+            role=role,
+            defaults={"caps": sorted(cleaned), "updated_by": request.user},
+        )
+        invalidate_role_policy_cache()
+        audit(request, "update", "role_policy", role, f"更新角色「{ROLE_LABELS[role]}」动态权限（共 {len(cleaned)} 项）", {"caps_count": len(cleaned)})
+        return Response({
+            "role": role,
+            "label": ROLE_LABELS[role],
+            "caps": effective_caps(role),
+            "default_caps": default_caps_for_role(role),
+            "is_custom": True,
+            "editable": True,
+            "updated_at": rp.updated_at,
+            "updated_by_name": request.user.name,
+        })
+
+    def post(self, request, role):
+        """恢复角色出厂默认权限。"""
+        role = str(role or "").upper()
+        if role not in VALID_ROLES:
+            raise BusinessError("无效角色", code="bad_role", http_status=400)
+        RolePolicy.objects.filter(role=role).delete()
+        invalidate_role_policy_cache()
+        audit(request, "reset", "role_policy", role, f"恢复角色「{ROLE_LABELS[role]}」默认权限")
+        return Response({
+            "role": role,
+            "label": ROLE_LABELS[role],
+            "caps": effective_caps(role),
+            "default_caps": default_caps_for_role(role),
+            "is_custom": False,
+            "editable": role != ADMIN,
+        })
 
 
 class UserOptionsView(APIView):

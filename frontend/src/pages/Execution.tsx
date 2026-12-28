@@ -1,6 +1,6 @@
 import { Fragment, useState } from "react";
 import { Link } from "react-router-dom";
-import { dt, get, money, patch, post, qs, todayBusinessDate } from "../api";
+import { del, dt, get, money, patch, post, qs, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
 import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { EXECUTION_PHASES, msLabel } from "../options";
@@ -214,7 +214,7 @@ export function OrderForm({
   );
 }
 
-export default function Execution() {
+export default function Execution({ embedded = false }: { embedded?: boolean }) {
   const { can } = useAuth();
   const { notify, fail } = useToast();
   const [scope, setScope] = useState("1");
@@ -273,13 +273,23 @@ export default function Execution() {
       fail(e);
     }
   };
+  const removeOrder = async (o: any) => {
+    if (!confirm(`确定删除合同/订单「${o.order_ref || o.internal_code}」及其关联财务记录与订单业绩？此操作不可撤销。`)) return;
+    try {
+      await del(`/order-confirmations/${o.id}/`);
+      notify("已删除合同/订单记录");
+      reloadOrders();
+    } catch (e) {
+      fail(e);
+    }
+  };
   const toggleSt = (id: number) => setSelSt((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   const showAmt = can("order.amount");
   const showFin = can("finance.read");
   const colCount = 10 + (showAmt ? 1 : 0) + (showFin ? 2 : 0);
   return (
     <>
-      <PageHead k="PROJECT EXECUTION" title="项目执行与合同一览" sub={can("update.execution.write") ? "中标后的执行进度由商务助理与财务更新；合同一览表支持外部合同直接登记与明细展开。" : "查看已签约项目的执行进度（安全摘要，不含金额）。"} />
+      {!embedded && <PageHead k="PROJECT EXECUTION" title="项目执行与合同一览" sub={can("update.execution.write") ? "中标后的执行进度由商务助理与财务更新；合同一览表支持外部合同直接登记与明细展开。" : "查看已签约项目的执行进度（安全摘要，不含金额）。"} />}
       <div className="toolbar">
         <select className="select" value={scope} onChange={(e) => setScope(e.target.value)} title="项目范围">
           <option value="1">中标跟踪中（默认）</option><option value="all">全部已中标/已签约（含已完结）</option>
@@ -359,6 +369,7 @@ export default function Execution() {
                           {o.status !== "REVOKED" && can("order.amount") && <button className="btn mini" onClick={() => setAmount(o)}>{o.contract_amount ? "改金额" : "补录金额"}</button>}
                           <button className="btn mini" onClick={() => setOrderModal({ attach: o })}>附件</button>
                           {o.status === "CONFIRMED" && can("order.revoke") && <button className="btn mini warn" onClick={() => revoke(o)}>撤销</button>}
+                          {can("order.delete") && <button className="btn mini warn" onClick={() => removeOrder(o)}>删除</button>}
                         </td>
                       </tr>
                       {isOpen && (

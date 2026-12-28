@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { ApiError, del, dt, get, money, patch, post } from "../api";
 import { useAuth } from "../auth";
 import ComboSelect, { BusinessOptionItem, refreshBusinessOptions } from "../ComboSelect";
@@ -601,6 +601,8 @@ function CommercialTermsCard({ rev, editable, saveRev }: { rev: any; editable: b
 
 export default function QuoteEditor() {
   const { id } = useParams();
+  const nav = useNavigate();
+  const { can } = useAuth();
   const { notify, fail } = useToast();
   const [quote, reloadQuote, loading, err] = useLoad(() => get(`/quotations/${id}/`), [id]);
   const [revId, setRevId] = useState<number | null>(null);
@@ -675,12 +677,36 @@ export default function QuoteEditor() {
       fail(e);
     }
   };
+  const backTo = tplKey === "A" ? "/quotes/bolenteck" : tplKey === "B" ? "/quotes/field" : tplKey === "C" ? "/quotes/kelad" : "/quotes";
+  const removeQuote = async () => {
+    if (!confirm(`确定删除整份报价「${quote.code}」？此操作不可撤销。`)) return;
+    try {
+      await del(`/quotations/${quote.id}/`);
+      notify(`已删除报价 ${quote.code}`);
+      nav(backTo);
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "protected_forceable") {
+        if (confirm(`${e.message}\n\n确认强制解除关联并删除该报价吗？`)) {
+          try {
+            await del(`/quotations/${quote.id}/?force=1`);
+            notify(`已强制删除报价 ${quote.code}`);
+            nav(backTo);
+          } catch (e2) {
+            fail(e2);
+          }
+        }
+        return;
+      }
+      fail(e);
+    }
+  };
   return (
     <>
       <PageHead k={`${quote.legal_entity_name} · 模板 ${tplKey}`} title={`${quote.code}`} sub={`项目：${quote.project_name || "（未关联项目）"} ｜ 接收客户：${quote.recipient_name}`}>
-        <Link className="btn" to="/quotes">← 报价列表</Link>
+        <Link className="btn" to={backTo}>← 报价列表</Link>
         {!quote.project && <button className="btn" onClick={() => setAssignOpen(true)}>关联项目</button>}
         {QUOTE_NEXT[quote.status]?.map((s) => <button key={s} className="btn" onClick={() => setStatus(s)}>标记{QUOTE_STATUS[s]}</button>)}
+        {can("quote.delete") && <button className="btn warn" onClick={removeQuote}>删除报价</button>}
       </PageHead>
       <div className="toolbar">
         <span className="sub">版本：</span>

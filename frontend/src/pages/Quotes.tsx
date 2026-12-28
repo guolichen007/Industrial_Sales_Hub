@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { dt, get, money, patch, post, qs } from "../api";
+import { ApiError, del, dt, get, money, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
 import { QUOTE_STATUS } from "../options";
 import { Chip, Field, Loading, Modal, PageHead, useLoad, useToast } from "../ui";
@@ -11,17 +11,19 @@ function NewQuote({
   projectId,
   preset,
   sourceRevision,
+  lockedEntityId,
   onClose,
 }: {
   projectId?: number;
   preset?: any;
   sourceRevision?: any;
+  lockedEntityId?: number;
   onClose: () => void;
 }) {
   const nav = useNavigate();
   const { fail } = useToast();
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
-  const [entity, setEntity] = useState<number | "">(preset?.legal_entity || sourceRevision?.legal_entity || "");
+  const [entity, setEntity] = useState<number | "">(lockedEntityId || preset?.legal_entity || sourceRevision?.legal_entity || "");
   const [recipient, setRecipient] = useState<number | "">("");
   const [recipientObj, setRecipientObj] = useState<any>(null);
   const [contact, setContact] = useState<number | "">("");
@@ -430,6 +432,16 @@ export function PresetLibrary({
       fail(e);
     }
   };
+  const removePreset = async (p: any) => {
+    if (!confirm(`确定删除报价模板「${p.name}」？此操作不可撤销。`)) return;
+    try {
+      await del(`/quote-presets/${p.id}/`);
+      notify("报价模板已删除");
+      reload();
+    } catch (e) {
+      fail(e);
+    }
+  };
   return (
     <>
       <div className="toolbar" style={{ flexWrap: "wrap" }}>
@@ -504,6 +516,9 @@ export function PresetLibrary({
                         {p.usable && <button className="btn mini primary" onClick={() => onApply(p)}>{pickerMode ? "选择此模板 →" : "用此模板新建"}</button>}
                         {!pickerMode && <button className="btn mini" onClick={() => setViewId(p.id)}>版本</button>}
                         {!pickerMode && canToggle && <button className="btn mini" onClick={() => toggleActive(p)}>{p.active ? "停用" : "启用"}</button>}
+                        {!pickerMode && (can("preset.delete") || (p.scope === "PERSONAL" && p.created_by === me?.id)) && (
+                          <button className="btn mini warn" onClick={() => removePreset(p)}>删除</button>
+                        )}
                       </td>
                     </tr>
                   );
@@ -573,20 +588,23 @@ function NewQuoteSourceModal({
   );
 }
 
-function PriceHistory({ ents }: { ents: any[] }) {
-  const [f, setF] = useState({ model: "", legal_entity: "", date_from: "", date_to: "", recipient_name: "" });
+function PriceHistory({ ents, lockedEntityId }: { ents: any[]; lockedEntityId?: number }) {
+  const [f, setF] = useState({ model: "", legal_entity: lockedEntityId ? String(lockedEntityId) : "", date_from: "", date_to: "", recipient_name: "" });
+  useEffect(() => {
+    if (lockedEntityId) setF((prev) => ({ ...prev, legal_entity: String(lockedEntityId) }));
+  }, [lockedEntityId]);
   const [accs] = useLoad(() => get<any>("/accounts/" + qs({ q: f.recipient_name })), [f.recipient_name]);
   const accList = Array.isArray(accs) ? accs : accs?.results || [];
   const [recipient, setRecipient] = useState("");
-  const [rows, , loading, err] = useLoad(() => get<any[]>("/quote-lines/history/" + qs({ model: f.model, legal_entity: f.legal_entity, recipient, date_from: f.date_from, date_to: f.date_to })),
-    [f.model, f.legal_entity, recipient, f.date_from, f.date_to]);
+  const [rows, , loading, err] = useLoad(() => get<any[]>("/quote-lines/history/" + qs({ model: f.model, legal_entity: lockedEntityId ? String(lockedEntityId) : f.legal_entity, recipient, date_from: f.date_from, date_to: f.date_to })),
+    [f.model, f.legal_entity, lockedEntityId, recipient, f.date_from, f.date_to]);
   return (
     <>
       <div className="toolbar">
         <input className="input" placeholder="产品型号或名称" value={f.model} onChange={(e) => setF({ ...f, model: e.target.value })} />
         <input className="input" style={{ width: 140 }} placeholder="客户名称筛选" value={f.recipient_name} onChange={(e) => setF({ ...f, recipient_name: e.target.value })} />
         <select className="select" value={recipient} onChange={(e) => setRecipient(e.target.value)}><option value="">全部客户</option>{accList.map((a: any) => <option key={a.id} value={a.id}>{a.name}</option>)}</select>
-        <select className="select" value={f.legal_entity} onChange={(e) => setF({ ...f, legal_entity: e.target.value })}><option value="">全部出具公司</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
+        {!lockedEntityId && <select className="select" value={f.legal_entity} onChange={(e) => setF({ ...f, legal_entity: e.target.value })}><option value="">全部出具公司</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>}
         <input className="input" style={{ width: 150 }} type="date" value={f.date_from} onChange={(e) => setF({ ...f, date_from: e.target.value })} title="报价日期起" />
         <input className="input" style={{ width: 150 }} type="date" value={f.date_to} onChange={(e) => setF({ ...f, date_to: e.target.value })} title="报价日期止" />
       </div>
@@ -614,14 +632,21 @@ function PriceHistory({ ents }: { ents: any[] }) {
   );
 }
 
-export default function Quotes() {
+const ENTITY_DISPLAY: Record<string, { title: string; label: string }> = {
+  A: { title: "博恩特 · 报价中心", label: "博恩特" },
+  B: { title: "孚尔德 · 报价中心", label: "孚尔德" },
+  C: { title: "科莱德 · 报价中心", label: "科莱德" },
+};
+
+export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
+  const { can } = useAuth();
+  const { notify, fail } = useToast();
   const nav = useNavigate();
   const [sp, setSp] = useSearchParams();
   const [presetProject, setPresetProject] = useState<number | undefined>(() => Number(sp.get("project")) || undefined);
   const [modal, setModal] = useState<null | { kind: "choose" } | { kind: "blank" } | { kind: "history"; rev?: any } | { kind: "preset"; preset: any }>(null);
   useEffect(() => {
     if (sp.get("new") === "1") {
-      // R10 P3：所有新建入口统一经过独立公司模板选择页，并保留 project / source / preset 上下文
       const params = new URLSearchParams();
       if (sp.get("project")) params.set("project", sp.get("project")!);
       if (sp.get("source")) params.set("source", sp.get("source")!);
@@ -637,14 +662,62 @@ export default function Quotes() {
   const [to, setTo] = useState("");
   const [unlinked, setUnlinked] = useState(false);
   const [ents] = useLoad(() => get<any[]>("/legal-entities/"), []);
-  const [list, , loading, err] = useLoad(() => get<any[]>("/quotations/" + qs({ q, status, legal_entity: entity, date_from: from, date_to: to, unlinked: unlinked ? "1" : "" })), [q, status, entity, from, to, unlinked]);
+  const lockedEnt = entityKey ? (ents || []).find((e) => e.template_key === entityKey) : null;
+  const effectiveEntity = entityKey ? (lockedEnt ? String(lockedEnt.id) : "__PENDING__") : entity;
+  const [list, reloadList, loading, err] = useLoad(
+    () =>
+      effectiveEntity === "__PENDING__"
+        ? Promise.resolve([])
+        : get<any[]>("/quotations/" + qs({ q, status, legal_entity: effectiveEntity, date_from: from, date_to: to, unlinked: unlinked ? "1" : "" })),
+    [q, status, effectiveEntity, from, to, unlinked],
+  );
   const [view, setView] = useState<"list" | "presets" | "history">("list");
+
+  const removeQuote = async (x: any) => {
+    if (!confirm(`确定删除报价「${x.code}」（${x.recipient_name}）？此操作不可撤销。`)) return;
+    try {
+      await del(`/quotations/${x.id}/`);
+      notify(`已删除报价 ${x.code}`);
+      reloadList();
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "protected_forceable") {
+        if (confirm(`${e.message}\n\n确认强制解除关联并删除该报价吗？`)) {
+          try {
+            await del(`/quotations/${x.id}/?force=1`);
+            notify(`已强制删除报价 ${x.code}`);
+            reloadList();
+          } catch (e2) {
+            fail(e2);
+          }
+        }
+        return;
+      }
+      fail(e);
+    }
+  };
+
+  const headTitle = entityKey ? (ENTITY_DISPLAY[entityKey]?.title || "报价中心") : "报价中心（全部公司）";
+  const headSub = lockedEnt
+    ? `${lockedEnt.name}（模板 ${lockedEnt.template_key}）· 独立报价列表、常用模板与历史价格，互不串单`
+    : "按公司分设独立报价空间 · 支持模板、历史报价复用与冻结版本";
+
   return (
     <>
-      <PageHead k="QUOTATION CENTER" title="报价中心" sub="先选公司版式模板 · 再选业务内容来源 · 生成即冻结版本">
-        <button className="btn primary" onClick={() => nav("/quotes/new/template")}>+ 新建报价</button>
-        <button className="btn" onClick={() => nav("/quotes/new/template?source=blank")}>+ 空白报价</button>
-        <button className="btn" onClick={() => nav("/quotes/new/template?source=history")}>历史报价复用</button>
+      <PageHead k={entityKey ? `QUOTATION · ${entityKey}` : "QUOTATION CENTER"} title={headTitle} sub={headSub}>
+        {can("product.write") && <Link className="btn" to="/products">产品库</Link>}
+        {can("account.read") && <Link className="btn" to="/customers">客户库</Link>}
+        {lockedEnt ? (
+          <>
+            <button className="btn" onClick={() => setModal({ kind: "history" })}>历史复制</button>
+            <button className="btn primary" onClick={() => setModal({ kind: "blank" })}>+ 新建{ENTITY_DISPLAY[entityKey!]?.label || ""}报价</button>
+          </>
+        ) : (
+          <>
+            <button className="btn primary" onClick={() => nav("/quotes/new/template")}>+ 新建报价</button>
+            <button className="btn" onClick={() => nav("/quotes/new/template?source=blank")}>+ 空白报价</button>
+            <button className="btn" onClick={() => nav("/quotes/new/template?source=history")}>历史报价复用</button>
+          </>
+        )}
       </PageHead>
       <div className="tabbar" style={{ marginBottom: 10 }}>
         <button className={view === "list" ? "active" : ""} onClick={() => setView("list")}>报价单</button>
@@ -652,14 +725,14 @@ export default function Quotes() {
         <button className={view === "history" ? "active" : ""} onClick={() => setView("history")}>历史价格查询</button>
       </div>
       {view === "presets" ? (
-        <PresetLibrary ents={ents || []} onApply={(p) => setModal({ kind: "preset", preset: p })} />
+        <PresetLibrary ents={ents || []} defaultEntityId={lockedEnt?.id} onApply={(p) => setModal({ kind: "preset", preset: p })} />
       ) : view === "history" ? (
-        <PriceHistory ents={ents || []} />
+        <PriceHistory ents={ents || []} lockedEntityId={lockedEnt?.id} />
       ) : (
         <>
           <div className="toolbar">
             <input className="input" placeholder="搜索编号、项目、接收客户、产品型号" value={q} onChange={(e) => setQ(e.target.value)} />
-            <select className="select" value={entity} onChange={(e) => setEntity(e.target.value)}><option value="">全部出具公司</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>
+            {!entityKey && <select className="select" value={entity} onChange={(e) => setEntity(e.target.value)}><option value="">全部出具公司</option>{(ents || []).map((e) => <option key={e.id} value={e.id}>{e.short_name}</option>)}</select>}
             <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">全部状态</option>{Object.entries(QUOTE_STATUS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
             <input className="input" style={{ width: 150 }} type="date" value={from} onChange={(e) => setFrom(e.target.value)} title="创建日期起" />
             <input className="input" style={{ width: 150 }} type="date" value={to} onChange={(e) => setTo(e.target.value)} title="创建日期止" />
@@ -669,7 +742,7 @@ export default function Quotes() {
             {loading && !list ? <Loading err={err} /> : (
               <div className="tablewrap">
                 <table className="data">
-                  <thead><tr><th>报价编号</th><th>项目</th><th>接收客户</th><th>出具公司</th><th>版本</th><th className="right">最新含税合计</th><th>状态</th><th>报价人</th><th>创建</th></tr></thead>
+                  <thead><tr><th>报价编号</th><th>项目</th><th>接收客户</th><th>出具公司</th><th>版本</th><th className="right">最新含税合计</th><th>状态</th><th>报价人</th><th>创建</th>{can("quote.delete") && <th />}</tr></thead>
                   <tbody>
                     {(list || []).map((x) => (
                       <tr key={x.id}>
@@ -679,9 +752,14 @@ export default function Quotes() {
                         <td>{x.revisions.map((r: any) => <span key={r.id} className={"chip " + (r.status === "GENERATED" ? (r.is_trial ? "amber" : "") : "gray")} style={{ marginRight: 3 }} title={r.is_trial ? "试用报价（模板未签收）" : ""}>V{r.version}{r.is_trial ? "试" : ""}</span>)}</td>
                         <td className="right num">{money(x.latest?.total_gross)}</td>
                         <td><Chip s={x.status_label} /></td><td>{x.owner_name}</td><td className="micro">{dt(x.created_at)}</td>
+                        {can("quote.delete") && (
+                          <td className="rowactions">
+                            <button className="btn mini warn" onClick={() => removeQuote(x)}>删除</button>
+                          </td>
+                        )}
                       </tr>
                     ))}
-                    {list && list.length === 0 && <tr><td colSpan={9} className="empty-cell">暂无报价</td></tr>}
+                    {list && list.length === 0 && <tr><td colSpan={can("quote.delete") ? 10 : 9} className="empty-cell">暂无报价</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -699,9 +777,9 @@ export default function Quotes() {
           onClose={() => (setModal(null), setPresetProject(undefined))}
         />
       )}
-      {modal?.kind === "blank" && <NewQuote projectId={presetProject} onClose={() => (setModal(null), setPresetProject(undefined))} />}
-      {modal?.kind === "preset" && <NewQuote projectId={presetProject} preset={modal.preset} onClose={() => (setModal(null), setPresetProject(undefined))} />}
-      {modal?.kind === "history" && <NewQuote projectId={presetProject} sourceRevision={modal.rev || null} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {modal?.kind === "blank" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {modal?.kind === "preset" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} preset={modal.preset} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {modal?.kind === "history" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} sourceRevision={modal.rev || null} onClose={() => (setModal(null), setPresetProject(undefined))} />}
     </>
   );
 }

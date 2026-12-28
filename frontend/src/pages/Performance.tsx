@@ -338,6 +338,16 @@ export default function Performance() {
       fail(e);
     }
   };
+  const removePerf = async (p: any) => {
+    if (!confirm(`确定删除业绩「${p.title || p.customer_name || `#${p.id}`}」及其交付明细？此操作不可撤销。`)) return;
+    try {
+      await del(`/performances/${p.id}/`);
+      notify("业绩已删除");
+      refresh();
+    } catch (e) {
+      fail(e);
+    }
+  };
   const seeAmt = can("performance.see_amount");
   return (
     <>
@@ -449,6 +459,7 @@ export default function Performance() {
                         {p.source === "ORDER" && p.status === "CONFIRMED" && can("performance.approve") && <span className="micro" title="订单业绩请在“项目执行 → 合同一览”中撤销">经订单撤销</span>}
                         {can("performance.approve") && p.status === "PENDING" && <button className="btn mini primary" onClick={() => act(p, "approve")}>确认</button>}
                         {can("performance.approve") && p.status === "CONFIRMED" && p.source !== "ORDER" && <button className="btn mini warn" onClick={() => act(p, "revoke")}>撤销</button>}
+                        {can("performance.delete") && <button className="btn mini warn" onClick={() => removePerf(p)}>删除</button>}
                       </td>
                     </tr>
                   );

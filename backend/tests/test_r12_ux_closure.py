@@ -138,8 +138,8 @@ def test_business_options_seeded_and_auto_learn_across_modules(client_for, base)
     payments = {x["name"] for x in assistant.get("/api/business-options/?kind=PAYMENT_TERM").json()}
     assert {"30%预付款，70%提货款", "100%提货款", "100%到货款", "20%预付款，80%到货款"}.issubset(payments)
 
-    # 3. 权限隔离不回归：销售/财务/管理员仍不可直接写字典接口
-    for who in ("sales", "finance", "admin"):
+    # 3. 默认权限隔离：销售/财务不可直接写字典接口（R13 起管理员拥有全权限）
+    for who in ("sales", "finance"):
         assert client_for(who).post("/api/business-options/", {"kind": "DELIVERY_TERM", "name": "6个月"}, format="json").status_code == 403
 
     # 4. 公司未显式设置 default_sender_name 时，自动按 A/B/C 匹配对应默认发件人

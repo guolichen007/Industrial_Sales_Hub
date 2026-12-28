@@ -1,10 +1,9 @@
-"""五类角色与授权策略的唯一来源（V2.1-LAN）。前端菜单隐藏只是体验，所有授权在此执行。
+"""五类角色与动态权限下发策略（R13）。前端菜单只是体验，所有授权在此执行。
 
-V2.1 变更（见 docs/decisions/V2.1-LAN-决策记录.md）：
-- D2：销售无任何报价/价格/合同金额能力。
-- D5：财务只维护合同确认状态与执行进度，无金额读写；独立财务台账关闭。
-- D7：项目可见范围（visible）与可编辑范围（editable）、业绩范围相互独立。
-- 管理员为技术角色：账号、基础配置、诊断；不默认拥有报价、金额、业绩等业务敏感能力。
+R13 升级：
+- 权限管理员（ADMIN）默认拥有系统全部有效权限，并可将系统任意权限下发给任意角色（RolePolicy）或任意单个账号（granted_caps / revoked_caps）。
+- 不再强制固定角色权限；若未配置自定义 RolePolicy，则自动沿用各角色默认权限模板。
+- 全模块删除权限独立受控（quote.delete / project.delete / contract.delete / order.delete / performance.delete / product.delete / account.delete / preset.delete / case.delete / dictionary.delete / user.delete）。
 """
 from django.conf import settings
 from rest_framework.permissions import SAFE_METHODS, BasePermission
@@ -18,110 +17,263 @@ ROLE_CHOICES = [
     (FINANCE, "财务人员"),
 ]
 ALL = {ADMIN, LEADER, ASSISTANT, SALES, FINANCE}
-BUSINESS = {LEADER, ASSISTANT, SALES, FINANCE}
+BUSINESS = {ADMIN, LEADER, ASSISTANT, SALES, FINANCE}
+
+# 历史已废止/关闭的能力键（不参与下发）
+RETIRED_CAPS = {"project_finance.access", "inquiry.read", "inquiry.write", "project.see_scale_note"}
 
 CAP = {
-    # ---- 技术管理 ----
+    # ---- 技术与权限管理 ----
     "user.manage": {ADMIN},
+    "user.delete": {ADMIN},
     "system.status": {ADMIN, LEADER},
     "audit.read": {ADMIN, LEADER},
     "legal_entity.write": {ADMIN, LEADER, ASSISTANT},
-    "template.signoff": {LEADER},  # RC2：报价/合同模板签收仅部门负责人
-    "template.propose": {LEADER, ASSISTANT},  # R03.2：团队模板提案与公司配置变更申请
-    "template.publish": {LEADER},  # R03.2：团队模板审批发布、停用及公司配置变更审批
+    "template.signoff": {ADMIN, LEADER},
+    "template.propose": {ADMIN, LEADER, ASSISTANT},
+    "template.publish": {ADMIN, LEADER},
     # ---- 主数据 ----
-    "product.write": {LEADER, ASSISTANT},
-    "product.see_price": {LEADER, ASSISTANT},
+    "product.write": {ADMIN, LEADER, ASSISTANT},
+    "product.delete": {ADMIN, LEADER},
+    "product.see_price": {ADMIN, LEADER, ASSISTANT},
     "account.read": BUSINESS,
-    "account.write": {LEADER, ASSISTANT, SALES},
-    "account.delete": {LEADER},
-    "account.category": {LEADER, ASSISTANT},  # RC2：客户自定义类别字典
-    "performance.export": {LEADER, ASSISTANT, FINANCE, SALES},  # RC2：按各自可见范围与字段白名单导出内部 Excel
-    "performance.customer_export": {LEADER, ASSISTANT, SALES},  # R02-06：客户业绩六字段导出（LEADER/ASSISTANT 授权行；SALES 仅本人范围内已授权行；FINANCE 不扩权）
+    "account.write": {ADMIN, LEADER, ASSISTANT, SALES},
+    "account.delete": {ADMIN, LEADER},
+    "account.category": {ADMIN, LEADER, ASSISTANT},
+    "performance.export": {ADMIN, LEADER, ASSISTANT, FINANCE, SALES},
+    "performance.customer_export": {ADMIN, LEADER, ASSISTANT, SALES},
     # ---- 项目 ----
-    "project.read": BUSINESS,  # 管理员（技术角色）默认不浏览业务项目
-    "project.create": {LEADER, ASSISTANT, SALES},
-    "project.edit": {LEADER, ASSISTANT, SALES},  # SALES 仅限 editable_projects
-    "project.edit_any": {LEADER, ASSISTANT},  # 可编辑全部项目、指派负责人与成员、设置“成交”
-    "project.delete": {LEADER},
-    "project.see_scale_note": {LEADER, ASSISTANT},  # R02-04：预计规模已从 API 移除；保留键作历史拒绝标记
-    "update.presale.write": {LEADER, ASSISTANT, SALES},
-    "update.execution.write": {LEADER, ASSISTANT, FINANCE},
-    "milestone.init": {LEADER, ASSISTANT},
-    "project.handoff": {LEADER, ASSISTANT},  # RC3-G1：中标确认/转交商务（锁定销售写入）
-    "project.handoff_revert": {LEADER},  # 撤销中标（误操作或失标）仅负责人，必须填原因
-    # ---- 报价（销售/管理员任何口径均无；财务见 FINANCE_QUOTE_CAPS） ----
-    "quote.access": {LEADER, ASSISTANT},
-    # R02-02：报价内快速新增主数据（专用入口，复用领域校验；FINANCE 经 FINANCE_QUOTE 获得，
-    # 仅限必要字段——不获得客户删除/批量导入/产品停用/项目指派等全局主数据管理权）
-    "quote.master_create": {LEADER, ASSISTANT},
-    # ---- 合同/订单（D5：财务可确认，不可见/写金额） ----
-    "order.access": {LEADER, ASSISTANT, FINANCE},
-    "order.confirm": {LEADER, ASSISTANT, FINANCE},
-    "order.amount": {LEADER, ASSISTANT},
-    "order.revoke": {LEADER},
-    # R02-09：合同文档（草稿/生成/下载/签署登记：负责人与商务助理；取消/重要撤销仅负责人；财务无全文访问）
-    "contract.doc": {LEADER, ASSISTANT},
-    "contract.doc_manage": {LEADER},
-    # R02-08：财务执行明细（最小权限扩展，明确待业务签收）：负责人与财务。
-    # 财务只读合同应收基数并读写实际资金/发票/质保金额；不获得 order.amount 编辑、业绩内部金额、
-    # 公开授权、中标撤销或模板签收；ASSISTANT/SALES/ADMIN 不获得任何真实资金明细。
-    "finance.read": {LEADER, FINANCE},
-    "finance.write": {LEADER, FINANCE},
-    "finance.retention.manage": {LEADER, FINANCE},
+    "project.read": BUSINESS,
+    "project.create": {ADMIN, LEADER, ASSISTANT, SALES},
+    "project.edit": {ADMIN, LEADER, ASSISTANT, SALES},
+    "project.edit_any": {ADMIN, LEADER, ASSISTANT},
+    "project.delete": {ADMIN, LEADER},
+    "project.see_scale_note": set(),
+    "update.presale.write": {ADMIN, LEADER, ASSISTANT, SALES},
+    "update.execution.write": {ADMIN, LEADER, ASSISTANT, FINANCE},
+    "milestone.init": {ADMIN, LEADER, ASSISTANT},
+    "project.handoff": {ADMIN, LEADER, ASSISTANT},
+    "project.handoff_revert": {ADMIN, LEADER},
+    # ---- 报价 ----
+    "quote.access": {ADMIN, LEADER, ASSISTANT},
+    "quote.delete": {ADMIN, LEADER},
+    "preset.delete": {ADMIN, LEADER},
+    "quote.master_create": {ADMIN, LEADER, ASSISTANT},
+    # ---- 合同/订单与财务 ----
+    "order.access": {ADMIN, LEADER, ASSISTANT, FINANCE},
+    "order.confirm": {ADMIN, LEADER, ASSISTANT, FINANCE},
+    "order.amount": {ADMIN, LEADER, ASSISTANT},
+    "order.revoke": {ADMIN, LEADER},
+    "order.delete": {ADMIN, LEADER},
+    "contract.doc": {ADMIN, LEADER, ASSISTANT},
+    "contract.doc_manage": {ADMIN, LEADER},
+    "contract.delete": {ADMIN, LEADER},
+    "finance.read": {ADMIN, LEADER, FINANCE},
+    "finance.write": {ADMIN, LEADER, FINANCE},
+    "finance.retention.manage": {ADMIN, LEADER, FINANCE},
     # ---- 业绩与案例 ----
     "performance.read": BUSINESS,
-    "performance.see_all": {LEADER, ASSISTANT, FINANCE},
-    "performance.see_amount": {LEADER, ASSISTANT},
-    "performance.write": {LEADER, ASSISTANT},
-    "performance.approve": {LEADER},
-    "case.read": {LEADER, ASSISTANT, SALES},
-    "case.generate": {LEADER, ASSISTANT, SALES},  # 服务端白名单，销售不获得内部编辑权
-    "case.withdraw": {LEADER},
-    # ---- 导入 ----
-    "import.run": {LEADER, ASSISTANT},
-    # ---- 已关闭能力（D5）：独立财务台账。保留键以便代码明确拒绝 ----
+    "performance.see_all": {ADMIN, LEADER, ASSISTANT, FINANCE},
+    "performance.see_amount": {ADMIN, LEADER, ASSISTANT},
+    "performance.write": {ADMIN, LEADER, ASSISTANT},
+    "performance.approve": {ADMIN, LEADER},
+    "performance.delete": {ADMIN, LEADER},
+    "case.read": {ADMIN, LEADER, ASSISTANT, SALES},
+    "case.generate": {ADMIN, LEADER, ASSISTANT, SALES},
+    "case.withdraw": {ADMIN, LEADER},
+    "case.delete": {ADMIN, LEADER},
+    # ---- 导入与字典 ----
+    "import.run": {ADMIN, LEADER, ASSISTANT},
     "project_finance.access": set(),
-    # ---- R02-01：询价登记已废止（保留键 = 显式拒绝，effective_caps 不含任何角色；旧数据只读封存）----
     "inquiry.read": set(),
     "inquiry.write": set(),
-    "performance.publish": {LEADER, ASSISTANT},  # 修改“允许对外展示/业主名称授权”（公开审批相关），财务不可
-    "delivery.write": {LEADER, ASSISTANT},  # 生产/交付状态线
-    "payment.write": {LEADER, FINANCE},  # 资金状态线（仅状态枚举，不含金额）
-    "stage.config": {LEADER, ASSISTANT},  # 阶段展示名/排序/停用
-    # ---- R02-04/07：统一业务字典（行业/主机类型/供货产品类型）----
+    "performance.publish": {ADMIN, LEADER, ASSISTANT},
+    "delivery.write": {ADMIN, LEADER, ASSISTANT},
+    "payment.write": {ADMIN, LEADER, FINANCE},
+    "stage.config": {ADMIN, LEADER, ASSISTANT},
     "dictionary.read": BUSINESS,
-    "dictionary.write": {LEADER, ASSISTANT},
-    "attachment.classify": {LEADER, ASSISTANT},  # 附件类别与“销售可见”授权（财务不获得，即使 BUSINESS 口径）
+    "dictionary.write": {ADMIN, LEADER, ASSISTANT},
+    "dictionary.delete": {ADMIN, LEADER},
+    "attachment.classify": {ADMIN, LEADER, ASSISTANT},
 }
 
-# RC3-G0 业务口径（docs/RC3-业务角色与字段矩阵.md）：财务纳入商务板块。
-#   ISH_FINANCE_SCOPE=BUSINESS（默认）：财务可建/改项目资料、登记询价、录入/更新业绩（不含金额与公开授权）、维护交付与资金状态；
-#                    RC2：恢复 V2.1 D5（财务只做合同确认与执行节点）。
-#   ISH_FINANCE_QUOTE（RC3 收口 D-2，默认随 BUSINESS 口径开启）：财务使用完整报价中心——新建/编辑/生成/下载报价、历史价格、
-#                    产品库单价（报价选型需要）。**只**授予 FINANCE_QUOTE_CAPS 两项；合同金额（order.amount）与业绩内部金额
-#                    （performance.see_amount）不随之授予，任何开关都不会给财务这两项。设 0 可关闭财务报价。
-#   任何口径下：销售无报价/价格/合同金额；财务不能审批业绩、不能签收模板、不能修改公开授权、不能看“预计规模”自由文本、不能撤销中标。
-FINANCE_BUSINESS_CAPS = {"project.create", "project.edit", "project.edit_any", "performance.write", "delivery.write", "milestone.init"}  # R02-01：移除 inquiry.read/write
+GRANTABLE_CAPS = frozenset(k for k in CAP if k not in RETIRED_CAPS)
+
+# 分组中文权限目录：供系统设置「权限下发矩阵」动态渲染，所有权限均可自由下发给任意角色/账号
+CAP_CATALOG = [
+    {
+        "group": "工作台与项目管理",
+        "items": [
+            ("project.read", "查看项目与工作台动态"),
+            ("project.create", "新建项目"),
+            ("project.edit", "编辑本人/参与项目"),
+            ("project.edit_any", "管理全部项目与指派成员"),
+            ("update.presale.write", "填写售前跟进进展"),
+            ("update.execution.write", "填写执行交付进展"),
+            ("milestone.init", "维护执行节点"),
+            ("delivery.write", "更新生产/交付状态"),
+            ("project.handoff", "确认中标并转交商务"),
+            ("project.handoff_revert", "撤销中标锁定"),
+            ("stage.config", "配置交付/资金阶段字典"),
+        ],
+    },
+    {
+        "group": "报价中心（科莱德 / 孚尔德 / 博恩特）",
+        "items": [
+            ("quote.access", "进入报价中心（新建/编辑/生成报价）"),
+            ("quote.master_create", "报价内快速新建客户/项目/产品"),
+            ("product.see_price", "查看产品参考价格"),
+            ("template.propose", "提交团队报价模板与公司配置变更"),
+            ("template.publish", "审批发布团队模板与公司配置"),
+            ("template.signoff", "签收报价与合同正式模板"),
+        ],
+    },
+    {
+        "group": "业绩管理与业绩展示",
+        "items": [
+            ("performance.read", "查看业绩台账"),
+            ("performance.see_all", "查看全团队业绩"),
+            ("performance.see_amount", "查看/填写业绩内部金额与备注"),
+            ("performance.write", "新增/修改业绩与交付明细"),
+            ("performance.approve", "审核确认/撤销业绩"),
+            ("performance.publish", "设置业绩对外公开与名称授权"),
+            ("performance.export", "导出内部业绩 Excel / PDF"),
+            ("performance.customer_export", "业绩展示：下载客户业绩表 PDF / Excel"),
+            ("case.read", "业绩展示：浏览可公开案例"),
+            ("case.generate", "业绩展示：生成对外案例册 PDF"),
+            ("case.withdraw", "撤回已发布对外案例册"),
+        ],
+    },
+    {
+        "group": "财务与合同管理",
+        "items": [
+            ("order.access", "查看合同一览与订单确认"),
+            ("order.confirm", "新建与确认合同/订单"),
+            ("order.amount", "查看与编辑合同总金额与单价"),
+            ("order.revoke", "撤销已确认合同/订单"),
+            ("contract.doc", "起草、生成、下载正式合同文档"),
+            ("contract.doc_manage", "取消合同文档或撤回签署"),
+            ("finance.read", "查看财务回款/开票/质保金明细"),
+            ("finance.write", "登记/冲销回款与开票记录"),
+            ("finance.retention.manage", "管理质保金计划与到期跟踪"),
+            ("payment.write", "更新项目资金状态线"),
+        ],
+    },
+    {
+        "group": "主数据与基础资料",
+        "items": [
+            ("account.read", "查看客户与联系人"),
+            ("account.write", "新增/修改客户与联系人"),
+            ("account.category", "维护客户类别"),
+            ("product.write", "维护产品型号库"),
+            ("dictionary.read", "读取业务下拉字典"),
+            ("dictionary.write", "维护业务下拉字典"),
+            ("attachment.classify", "设置附件类别与销售可见授权"),
+            ("import.run", "Excel 批量数据导入"),
+        ],
+    },
+    {
+        "group": "全位置删除权限",
+        "items": [
+            ("quote.delete", "删除报价单（含强制级联清理）"),
+            ("preset.delete", "删除报价常用模板"),
+            ("project.delete", "删除项目（含强制级联清理）"),
+            ("contract.delete", "删除合同文档"),
+            ("order.delete", "删除合同/订单确认记录"),
+            ("performance.delete", "删除业绩记录"),
+            ("case.delete", "删除对外案例册"),
+            ("product.delete", "删除产品型号"),
+            ("account.delete", "删除客户与联系人"),
+            ("dictionary.delete", "删除业务字典项"),
+            ("user.delete", "删除员工账号"),
+        ],
+    },
+    {
+        "group": "系统与权限管理",
+        "items": [
+            ("user.manage", "账号管理与权限任意下发"),
+            ("legal_entity.write", "编辑三家公司主体资料与条款"),
+            ("system.status", "查看系统运行状态"),
+            ("audit.read", "查看操作审计日志"),
+        ],
+    },
+]
+
+FINANCE_BUSINESS_CAPS = {"project.create", "project.edit", "project.edit_any", "performance.write", "delivery.write", "milestone.init"}
 FINANCE_QUOTE_CAPS = {"quote.access", "product.see_price", "quote.master_create"}
-
-
-def effective_roles(cap):
-    roles = set(CAP[cap])
-    if getattr(settings, "FINANCE_SCOPE", "BUSINESS") == "BUSINESS" and cap in FINANCE_BUSINESS_CAPS:
-        roles.add(FINANCE)
-    if getattr(settings, "FINANCE_QUOTE", False) and cap in FINANCE_QUOTE_CAPS:
-        roles.add(FINANCE)
-    return roles
-
-
-def effective_caps(role):
-    return sorted(k for k in CAP if role in effective_roles(k))
-
 
 VALID_ROLES = {k for k, _ in ROLE_CHOICES}
 ROLE_LABELS = dict(ROLE_CHOICES)
 ROLE_ORDER = [ADMIN, LEADER, ASSISTANT, SALES, FINANCE]
+
+# 角色自定义策略轻量缓存（进程内），修改 RolePolicy 时立即失效
+_ROLE_POLICY_CACHE: dict[str, set[str]] | None = None
+
+
+def invalidate_role_policy_cache():
+    global _ROLE_POLICY_CACHE
+    _ROLE_POLICY_CACHE = None
+
+
+def _load_role_policies() -> dict[str, set[str]]:
+    global _ROLE_POLICY_CACHE
+    if _ROLE_POLICY_CACHE is not None:
+        return _ROLE_POLICY_CACHE
+    try:
+        from apps.accounts.models import RolePolicy
+
+        loaded = {}
+        for rp in RolePolicy.objects.all():
+            if rp.role in VALID_ROLES and isinstance(rp.caps, list):
+                loaded[rp.role] = {c for c in rp.caps if c in GRANTABLE_CAPS}
+        _ROLE_POLICY_CACHE = loaded
+        return loaded
+    except Exception:  # noqa: BLE001 —— 迁移尚未建表或单元测试早期安全回退默认策略
+        return {}
+
+
+def default_caps_for_role(role: str) -> list[str]:
+    """返回角色出厂默认权限（不含数据库 RolePolicy 覆盖）。"""
+    if role == ADMIN:
+        return sorted(GRANTABLE_CAPS)
+    out = set()
+    for cap, roles in CAP.items():
+        if cap in RETIRED_CAPS:
+            continue
+        rset = set(roles)
+        if getattr(settings, "FINANCE_SCOPE", "BUSINESS") == "BUSINESS" and cap in FINANCE_BUSINESS_CAPS:
+            rset.add(FINANCE)
+        if getattr(settings, "FINANCE_QUOTE", False) and cap in FINANCE_QUOTE_CAPS:
+            rset.add(FINANCE)
+        if role in rset:
+            out.add(cap)
+    return sorted(out)
+
+
+def effective_roles(cap):
+    if cap in RETIRED_CAPS or cap not in CAP:
+        return set()
+    policies = _load_role_policies()
+    roles = set()
+    for r in VALID_ROLES:
+        if r == ADMIN:
+            roles.add(ADMIN)
+        elif r in policies:
+            if cap in policies[r]:
+                roles.add(r)
+        else:
+            if cap in default_caps_for_role(r):
+                roles.add(r)
+    return roles
+
+
+def effective_caps(role):
+    if role == ADMIN:
+        return sorted(GRANTABLE_CAPS)
+    policies = _load_role_policies()
+    if role in policies:
+        return sorted(policies[role])
+    return default_caps_for_role(role)
 
 
 def assigned_roles(user) -> set[str]:
@@ -159,7 +311,20 @@ def effective_caps_for_roles(roles) -> set[str]:
 
 
 def effective_caps_for_user(user) -> list[str]:
-    return sorted(effective_caps_for_roles(assigned_roles(user)))
+    if not (user and getattr(user, "is_authenticated", False)):
+        return []
+    roles = assigned_roles(user)
+    caps = set(GRANTABLE_CAPS) if ADMIN in roles else effective_caps_for_roles(roles)
+    granted = getattr(user, "granted_caps", None) or []
+    revoked = getattr(user, "revoked_caps", None) or []
+    if isinstance(granted, (list, tuple, set)):
+        caps.update(c for c in granted if c in GRANTABLE_CAPS)
+    if isinstance(revoked, (list, tuple, set)):
+        caps.difference_update(c for c in revoked if c in GRANTABLE_CAPS)
+    if ADMIN in roles:
+        # 防止管理员误回收自身权限管理导致系统锁死
+        caps.add("user.manage")
+    return sorted(caps)
 
 
 def role_of(user):
@@ -168,11 +333,15 @@ def role_of(user):
 
 
 def can(user, cap):
-    return bool(assigned_roles(user) & effective_roles(cap))
+    if cap in RETIRED_CAPS or cap not in GRANTABLE_CAPS:
+        return False
+    if not (user and getattr(user, "is_authenticated", False)):
+        return False
+    return cap in effective_caps_for_user(user)
 
 
 def is_sales_restricted(user) -> bool:
-    """是否受单销售角色范围/只读/字段裁剪限制（具备 project.edit_any 如 LEADER+SALES 则不受限）。"""
+    """是否受单销售角色范围/只读/字段裁剪限制（具备 project.edit_any 如 ADMIN/LEADER/获授权者均不受限）。"""
     return has_role(user, SALES) and not can(user, "project.edit_any")
 
 

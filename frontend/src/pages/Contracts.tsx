@@ -361,22 +361,37 @@ function NewContractModal({ onClose, onSaved }: { onClose: () => void; onSaved: 
   );
 }
 
-export default function Contracts() {
+export default function Contracts({ embedded = false }: { embedded?: boolean }) {
+  const { can } = useAuth();
+  const { notify, fail } = useToast();
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [list, reload, loading, err] = useLoad(() => get<Doc[]>(`/contract-documents/${qs({ q, status })}`), [q, status], 30000);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  const removeDoc = async (d: Doc) => {
+    if (!confirm(`确定删除合同文档「${d.internal_code}」？此操作不可撤销。`)) return;
+    try {
+      await del(`/contract-documents/${d.id}/`);
+      notify(`已删除合同 ${d.internal_code}`);
+      reload();
+    } catch (e) {
+      fail(e);
+    }
+  };
   return (
     <>
-      <PageHead k="CONTRACT MANAGEMENT" title="合同管理" sub="工业品通用合同：草稿 → 正式生成 → 人工登记签署 → 确认订单 → 履约。生成/预览不创建业绩，签署不能由系统伪造。">
-        <button className="btn primary" onClick={() => setCreating(true)}>+ 新建合同</button>
-      </PageHead>
+      {!embedded && (
+        <PageHead k="CONTRACT MANAGEMENT" title="合同管理" sub="工业品通用合同：草稿 → 正式生成 → 人工登记签署 → 确认订单 → 履约。生成/预览不创建业绩，签署不能由系统伪造。">
+          <button className="btn primary" onClick={() => setCreating(true)}>+ 新建合同</button>
+        </PageHead>
+      )}
       <div className="toolbar">
         <input className="input" placeholder="搜索合同编号、标题、客户、项目" value={q} onChange={(e) => setQ(e.target.value)} />
         <select className="select" value={status} onChange={(e) => setStatus(e.target.value)}>
           <option value="">全部状态</option><option value="DRAFT">草稿</option><option value="GENERATED">已生成</option><option value="SIGNED">已签署</option><option value="CANCELLED">已取消</option>
         </select>
+        {embedded && <button className="btn primary" onClick={() => setCreating(true)}>+ 新建合同</button>}
       </div>
       <div className="card">
         {loading && !list ? <Loading err={err} /> : (
@@ -397,6 +412,7 @@ export default function Contracts() {
                     <td className="rowactions">
                       <button className="btn mini primary" onClick={() => setEditing(d.id)}>打开</button>
                       <button className="btn mini" onClick={() => downloadFile(`/contract-documents/${d.id}/pdf/`, undefined, `合同-${d.internal_code}.pdf`)}>下载 PDF</button>
+                      {can("contract.delete") && <button className="btn mini warn" onClick={() => removeDoc(d)}>删除</button>}
                     </td>
                   </tr>
                 ))}

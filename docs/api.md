@@ -116,6 +116,15 @@
 | GET/PATCH/POST | `legal-entity-change-requests/{id}/` `…/logo/` `…/submit/` `…/preview/` `…/preview-confirm/` `…/contract-preview/` `…/contract-preview-confirm/` `…/approve/` `…/reject/` `…/withdraw/` | LE AS（AS 仅本人） | 提案/预览：LE AS；确认预览/审批/退回：LE | 候选编辑（含受限 `layout_config` 与必填校验）→ 内嵌候选报价/合同 PDF 预览（带审核水印）→ 负责人确认核对（必填 `preview_pdf_sha256`）→ 批准原子更新主体并自动生成报价/合同有效签收；基线冲突标记 `STALE` 返回 409 |
 | GET | `template-approvals/?scope=pending\|mine\|processed` | LE AS | — | 只读统一模板审批中心（聚合团队报价模板版本与公司配置变更申请） |
 
+## R13 新增（动态权限任意下发与全模块删除）
+
+| 方法 | 路径 | 读 | 写 | 说明 |
+|---|---|---|---|---|
+| GET | `permissions/catalog/` | AD | — | 返回 7 大组全部可下发细粒度权限目录与默认角色模板 |
+| GET/PATCH/POST | `role-policies/` `role-policies/{role}/` `role-policies/{role}/reset/` | AD | AD | 动态修改任意角色权限并即时生效，支持恢复出厂默认 |
+| PATCH/DELETE | `users/{id}/` | AD | AD | 支持 `granted_caps` / `revoked_caps` 单人任意权限下发/回收，以及受控删除测试账号（保护本人与最后启用管理员） |
+| DELETE | `quotations/{id}/` `quote-presets/{id}/` `projects/{id}/` `contract-documents/{id}/` `order-confirmations/{id}/` `performances/{id}/` `case-releases/{id}/` `products/{id}/` `accounts/{id}/` `business-options/{id}/` | — | 按对应 `*.delete` 权限 | 全模块受控删除（报价/项目支持 `?force=1` 强制解绑或连带清理测试单据），全量写审计日志 |
+
 | POST | `import-batches/preview/` `import-batches/{id}/commit/` | — | LE AS | |
 | GET | `audit-events/` | AD LE | — | 只读 |
 | GET | `/healthz` | 匿名 | — | 版本、模式、维护状态 |

@@ -14,35 +14,47 @@ import QuoteTemplateSelect from "./pages/QuoteTemplateSelect";
 import Execution from "./pages/Execution";
 import Contracts from "./pages/Contracts";
 import Performance from "./pages/Performance";
+import Showcase from "./pages/Showcase";
+import FinanceHub from "./pages/FinanceHub";
 import Cases from "./pages/Cases";
 import Settings from "./pages/Settings";
 import TemplateApprovals from "./pages/TemplateApprovals";
 
-type NavItem = { to: string; label: string; glyph: string; cap?: string };
-// RC3-G0：首层只有两个业务工作区（商务 / 销售）；同一页面按角色能力出现在对应工作区，技术设置放在页尾
-const BUSINESS_NAV: NavItem[] = [
+type NavItem = { to: string; label: string; glyph: string; cap?: string; anyCaps?: string[]; sub?: boolean };
+
+const CORE_NAV: NavItem[] = [
   { to: "/", label: "工作台", glyph: "◈" },
-  // R02-01：询价登记已移除。报价中心为业务首入口。
-  { to: "/quotes", label: "报价中心", glyph: "▣", cap: "quote.access" },
-  { to: "/projects", label: "项目台账", glyph: "▦", cap: "project.edit_any" },
-  { to: "/execution", label: "交付与回款进度", glyph: "◷", cap: "delivery.write" },
-  { to: "/contracts", label: "合同管理", glyph: "▨", cap: "contract.doc" },
-  { to: "/performance", label: "业绩台账", glyph: "▥", cap: "performance.write" },
-  { to: "/customers", label: "客户资料库", glyph: "♧", cap: "project.edit_any" },
-  { to: "/products", label: "产品型号库", glyph: "▤", cap: "product.write" },
-  { to: "/template-approvals", label: "模板审批", glyph: "☑", cap: "template.propose" },
-  { to: "/cases", label: "对外案例", glyph: "▧", cap: "case.withdraw" },
 ];
-const SALES_NAV: NavItem[] = [
-  { to: "/", label: "工作台", glyph: "◈" },
-  { to: "/projects", label: "售前项目", glyph: "▦", cap: "project.read" },
-  { to: "/execution", label: "项目进度查询", glyph: "◷", cap: "project.read" },
-  { to: "/customers", label: "客户资料库", glyph: "♧", cap: "project.read" },
-  { to: "/performance", label: "我的业绩", glyph: "▥", cap: "performance.read" },
-  { to: "/cases", label: "对外案例", glyph: "▧", cap: "case.read" },
+
+// 报价中心拆分为三个独立公司入口（科莱德 / 孚尔德 / 波恩特，各做各的）
+const QUOTE_COMPANY_NAV: NavItem[] = [
+  { to: "/quotes/kelad", label: "科莱德报价", glyph: "◇", cap: "quote.access", sub: true },
+  { to: "/quotes/field", label: "孚尔德报价", glyph: "◇", cap: "quote.access", sub: true },
+  { to: "/quotes/bolenteck", label: "博恩特报价", glyph: "◇", cap: "quote.access", sub: true },
 ];
+
+const MODULE_NAV: NavItem[] = [
+  { to: "/projects", label: "项目管理", glyph: "▦", cap: "project.read" },
+  { to: "/performance", label: "业绩管理", glyph: "▥", cap: "performance.write" },
+  { to: "/showcase", label: "业绩展示", glyph: "▧", anyCaps: ["performance.customer_export", "case.read"] },
+  { to: "/finance", label: "财务管理", glyph: "▨", anyCaps: ["finance.read", "order.access", "contract.doc"] },
+];
+
 const TECH_NAV: NavItem[] = [{ to: "/settings", label: "系统设置", glyph: "⚙" }];
-const NAV: NavItem[] = [...BUSINESS_NAV, ...SALES_NAV, ...TECH_NAV];
+
+const ALL_NAV: NavItem[] = [
+  ...CORE_NAV,
+  ...QUOTE_COMPANY_NAV,
+  ...MODULE_NAV,
+  { to: "/quotes", label: "报价中心", glyph: "▣" },
+  { to: "/customers", label: "客户资料库", glyph: "♧" },
+  { to: "/products", label: "产品型号库", glyph: "▤" },
+  { to: "/contracts", label: "合同管理", glyph: "▨" },
+  { to: "/execution", label: "财务管理", glyph: "◷" },
+  { to: "/cases", label: "业绩展示", glyph: "▧" },
+  { to: "/template-approvals", label: "模板审批", glyph: "☑" },
+  ...TECH_NAV,
+];
 
 function ConnBadge() {
   const [c, setC] = useState({ online: true, maintenance: false, checkedAt: 0 });
@@ -57,7 +69,7 @@ function ConnBadge() {
   }, []);
   if (!c.online) return <div style={{ color: "#ff9b8f" }}><span className="statusdot" style={{ background: "#ef6b5f" }} />服务器连接已断开</div>;
   if (c.maintenance) return <div style={{ color: "#f5c66b" }}><span className="statusdot" style={{ background: "#f5c66b" }} />系统维护/备份中（只读）</div>;
-  return <div><span className="statusdot" />局域网 · 共享数据 · 连接正常</div>;
+  return <div><span className="statusdot" />共享数据 · 连接正常</div>;
 }
 
 function Login({ expired }: { expired: boolean }) {
@@ -70,17 +82,20 @@ function Login({ expired }: { expired: boolean }) {
   const [p, setP] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
+  const doLogin = async (user: string, pwd: string) => {
     setBusy(true);
     setErr("");
     try {
-      await login(u, p);
+      await login(user, pwd);
     } catch (x) {
       setErr(x instanceof ApiError ? x.message : "无法连接服务器");
     } finally {
       setBusy(false);
     }
+  };
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    await doLogin(u, p);
   };
   return (
     <div className="login portal">
@@ -90,7 +105,7 @@ function Login({ expired }: { expired: boolean }) {
         <div className="portal-hero-copy">
           <img className="portal-lockup" src="/brand/bolenteck-brand-lockup.webp" alt="" width={700} height={70} />
           <h2>工业销售管理系统</h2>
-          <p>项目 · 报价 · 合同 · 交付 · 回款 · 业绩</p>
+          <p>工作台 · 三公司独立报价 · 项目 · 业绩 · 财务</p>
         </div>
       </section>
       <section className="portal-panel">
@@ -109,9 +124,20 @@ function Login({ expired }: { expired: boolean }) {
           </div>
           {err && <div className="err" role="alert">{err}</div>}
           <button className="btn primary" disabled={busy || !u || !p}>{busy ? "登录中…" : "登录"}</button>
+          {info && info.mode === "DEMO" && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px dashed #d7e0e8" }}>
+              <div className="micro" style={{ marginBottom: 6, color: "#4d5966" }}>本地体验快捷登录（DEMO 模式专用）：</div>
+              <div className="tagline">
+                <button type="button" className="btn mini primary" disabled={busy} onClick={() => doLogin("owner", "Owner@2026")}>万能账号 owner</button>
+                <button type="button" className="btn mini" disabled={busy} onClick={() => doLogin("assistant", "Demo@2026")}>商务助理</button>
+                <button type="button" className="btn mini" disabled={busy} onClick={() => doLogin("sales", "Demo@2026")}>销售</button>
+                <button type="button" className="btn mini" disabled={busy} onClick={() => doLogin("finance", "Demo@2026")}>财务</button>
+              </div>
+            </div>
+          )}
           {info && !info.initialized && <div className="warnnote" style={{ marginTop: 14 }}>系统尚未初始化管理员。请联系系统管理员完成初始化。</div>}
           {info && info.mode === "LAN" && !info.https && <div className="hint" style={{ marginTop: 12 }}>提示：当前为局域网 HTTP 试用连接，传输未加密，请勿在公共网络中使用。</div>}
-          {info && info.mode === "DEMO" && <div className="hint" style={{ marginTop: 12 }}>演示模式：仅本机可访问，数据为演示数据。</div>}
+          {info && info.mode === "DEMO" && <div className="hint" style={{ marginTop: 12 }}>本地体验模式：仅本机可访问，支持全功能预览与权限下发演示。</div>}
           {info && info.maintenance && <div className="hint" style={{ marginTop: 12 }}>系统正在备份/维护，暂时只读。</div>}
           <div className="portal-foot">
             {info && <span>版本 {info.version}</span>}
@@ -123,9 +149,10 @@ function Login({ expired }: { expired: boolean }) {
   );
 }
 
-function Guard({ cap, children }: { cap?: string; children: JSX.Element }) {
+function Guard({ cap, anyCaps, children }: { cap?: string; anyCaps?: string[]; children: JSX.Element }) {
   const { can } = useAuth();
-  if (cap && !can(cap)) return <div className="container"><div className="warnnote">当前角色无权访问该模块。</div></div>;
+  if (cap && !can(cap)) return <div className="container"><div className="warnnote">当前账号无权访问该模块（可联系权限管理员在「系统设置」中下发对应权限）。</div></div>;
+  if (anyCaps && !anyCaps.some((c) => can(c))) return <div className="container"><div className="warnnote">当前账号无权访问该模块（可联系权限管理员在「系统设置」中下发对应权限）。</div></div>;
   return children;
 }
 
@@ -134,9 +161,30 @@ export default function App() {
   const loc = useLocation();
   const nav = useNavigate();
   if (loading) return <Loading />;
-  // 未登录：一律先显示企业登录门户（任何深链接都不渲染业务页面）；地址栏保留原路径，登录成功后原地进入该页面
   if (!me) return <Login expired={expired} />;
-  const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
+  const current = ALL_NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
+
+  const allowed = (n: NavItem) => {
+    if (n.cap) return can(n.cap);
+    if (n.anyCaps) return n.anyCaps.some((c) => can(c));
+    return true;
+  };
+  const link = (n: NavItem) => (
+    <NavLink
+      key={n.to + n.label}
+      to={n.to}
+      end={n.to === "/"}
+      className={({ isActive }) => "navitem" + (isActive ? " active" : "")}
+      style={n.sub ? { paddingLeft: 26, fontSize: 13 } : undefined}
+    >
+      <span className="glyph">{n.glyph}</span>
+      <span className="text">{n.label}</span>
+    </NavLink>
+  );
+
+  const showQuotes = can("quote.access");
+  const moduleItems = MODULE_NAV.filter(allowed);
+
   return (
     <>
       <aside>
@@ -147,34 +195,26 @@ export default function App() {
             <small>BOLENTECK · SALES HUB</small>
           </div>
         </div>
-        {(() => {
-          // R03.1 多角色工作区：基于有效能力决定工作区，不再仅看 primary role
-          const hasBusiness = can("project.read");
-          const isBusinessBoard = can("project.edit_any") || can("quote.access") || can("order.access");
-          const board = !hasBusiness
-            ? { title: "技术管理", items: [] as NavItem[] }
-            : isBusinessBoard
-              ? { title: "商务工作区", items: BUSINESS_NAV }
-              : { title: "销售工作区", items: SALES_NAV };
-          const items = board.items.filter((n) => !n.cap || can(n.cap));
-          const link = (n: NavItem) => (
-            <NavLink key={n.to + n.label} to={n.to} end={n.to === "/"} className={({ isActive }) => "navitem" + (isActive ? " active" : "")}>
-              <span className="glyph">{n.glyph}</span>
-              <span className="text">{n.label}</span>
-            </NavLink>
-          );
-          return (
-            <>
-              <div className="aside-title">{board.title}</div>
-              <nav className="nav">
-                {items.map(link)}
-                {!hasBusiness && link({ to: "/", label: "工作台", glyph: "◈" })}
-              </nav>
-              <div className="aside-title">技术设置</div>
-              <nav className="nav">{TECH_NAV.map(link)}</nav>
-            </>
-          );
-        })()}
+        <div className="aside-title">工作台</div>
+        <nav className="nav">{CORE_NAV.map(link)}</nav>
+
+        {showQuotes && (
+          <>
+            <div className="aside-title">报价中心（分司独立）</div>
+            <nav className="nav">{QUOTE_COMPANY_NAV.map(link)}</nav>
+          </>
+        )}
+
+        {moduleItems.length > 0 && (
+          <>
+            <div className="aside-title">业务中心</div>
+            <nav className="nav">{moduleItems.map(link)}</nav>
+          </>
+        )}
+
+        <div className="aside-title">权限与系统</div>
+        <nav className="nav">{TECH_NAV.map(link)}</nav>
+
         <div className="sidebar-bottom">
           <ConnBadge />
           <div>{me.name} · {me.role_label}</div>
@@ -185,7 +225,7 @@ export default function App() {
         <div className="topbar">
           <div>
             <div className="crumb">工业销售管理系统 / {current?.label ?? "详情"}</div>
-            <div className="top-name">{current?.label ?? "项目工作台"}</div>
+            <div className="top-name">{current?.label ?? "工作台"}</div>
           </div>
           <div className="top-right">
             <div className="rolebox">当前身份 <b style={{ color: "#19344a" }}>{me.role_label}</b></div>
@@ -195,20 +235,25 @@ export default function App() {
         <div className="container">
           <Routes>
             <Route path="/" element={<Dashboard />} />
+            <Route path="/quotes/kelad" element={<Guard cap="quote.access"><Quotes entityKey="C" /></Guard>} />
+            <Route path="/quotes/field" element={<Guard cap="quote.access"><Quotes entityKey="B" /></Guard>} />
+            <Route path="/quotes/bolenteck" element={<Guard cap="quote.access"><Quotes entityKey="A" /></Guard>} />
+            <Route path="/quotes" element={<Guard cap="quote.access"><Quotes /></Guard>} />
+            <Route path="/quotes/new/template" element={<Guard cap="quote.access"><QuoteTemplateSelect /></Guard>} />
+            <Route path="/quotes/:id" element={<Guard cap="quote.access"><QuoteEditor /></Guard>} />
             <Route path="/projects" element={<Guard cap="project.read"><Projects /></Guard>} />
             <Route path="/projects/:id" element={<Guard cap="project.read"><ProjectDetail /></Guard>} />
             <Route path="/customers" element={<Guard cap="project.read"><Customers /></Guard>} />
             <Route path="/products" element={<Guard cap="product.write"><Products /></Guard>} />
-            <Route path="/inquiries" element={<Navigate to="/quotes" replace />} />
-            <Route path="/quotes" element={<Guard cap="quote.access"><Quotes /></Guard>} />
-            <Route path="/quotes/new/template" element={<Guard cap="quote.access"><QuoteTemplateSelect /></Guard>} />
-            <Route path="/quotes/:id" element={<Guard cap="quote.access"><QuoteEditor /></Guard>} />
+            <Route path="/performance" element={<Guard cap="performance.read"><Performance /></Guard>} />
+            <Route path="/showcase" element={<Guard anyCaps={["performance.customer_export", "case.read"]}><Showcase /></Guard>} />
+            <Route path="/finance" element={<Guard anyCaps={["finance.read", "order.access", "contract.doc"]}><FinanceHub /></Guard>} />
             <Route path="/execution" element={<Guard cap="project.read"><Execution /></Guard>} />
             <Route path="/contracts" element={<Guard cap="contract.doc"><Contracts /></Guard>} />
-            <Route path="/performance" element={<Guard cap="performance.read"><Performance /></Guard>} />
             <Route path="/cases" element={<Guard cap="case.read"><Cases /></Guard>} />
             <Route path="/template-approvals" element={<Guard cap="template.propose"><TemplateApprovals /></Guard>} />
             <Route path="/settings" element={<Settings />} />
+            <Route path="/inquiries" element={<Navigate to="/quotes/bolenteck" replace />} />
             <Route path="*" element={<div className="warnnote">页面不存在。<a href="/">返回工作台</a></div>} />
           </Routes>
         </div>

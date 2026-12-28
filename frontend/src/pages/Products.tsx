@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { get, patch, post, qs } from "../api";
+import { del, get, patch, post, qs } from "../api";
+import { useAuth } from "../auth";
 import { refreshBusinessOptions } from "../ComboSelect";
 import ParamRowsEditor, { ParamRow, cleanParamRows } from "../ParamRowsEditor";
 import { Chip, Field, Loading, Modal, PageHead, useForm, useLoad, useToast } from "../ui";
@@ -90,6 +91,7 @@ function ProductForm({ initial, cats, supplyTypes, onClose, onSaved }: { initial
 }
 
 export default function Products() {
+  const { can } = useAuth();
   const { notify, fail } = useToast();
   const [q, setQ] = useState("");
   const [cat, setCat] = useState("");
@@ -102,6 +104,16 @@ export default function Products() {
     try {
       await patch(`/products/${p.id}/`, { active: !p.active });
       notify(p.active ? "已停用（历史报价不受影响）" : "已启用");
+      reload();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  const removeProduct = async (p: any) => {
+    if (!confirm(`确定删除产品「${p.model} ${p.name}」？已生成历史报价中的快照文本不受影响。`)) return;
+    try {
+      await del(`/products/${p.id}/`);
+      notify("产品已删除");
       reload();
     } catch (e) {
       fail(e);
@@ -151,7 +163,11 @@ export default function Products() {
                         {!paramSummary && !p.technical_desc && "—"}
                       </td>
                       <td><Chip s={p.active ? "启用" : "停用"} cls={p.active ? "" : "gray"} /></td>
-                      <td className="rowactions"><button className="btn mini" onClick={() => setModal(p)}>编辑</button><button className="btn mini" onClick={() => toggle(p)}>{p.active ? "停用" : "启用"}</button></td>
+                      <td className="rowactions">
+                        <button className="btn mini" onClick={() => setModal(p)}>编辑</button>
+                        <button className="btn mini" onClick={() => toggle(p)}>{p.active ? "停用" : "启用"}</button>
+                        {can("product.delete") && <button className="btn mini warn" onClick={() => removeProduct(p)}>删除</button>}
+                      </td>
                     </tr>
                   );
                 })}

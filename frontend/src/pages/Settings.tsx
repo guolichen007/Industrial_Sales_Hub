@@ -1,5 +1,6 @@
-import { useRef, useState } from "react";
-import { api, dt, get, patch, post } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { api, del, dt, get, patch, post } from "../api";
 import { useAuth } from "../auth";
 import { refreshBusinessOptions } from "../ComboSelect";
 import { ROLE_LABEL } from "../options";
@@ -761,6 +762,7 @@ function StageConfig() {
 }
 
 function BusinessOptionConfig() {
+  const { can } = useAuth();
   const { notify, fail } = useToast();
   const [kinds] = useLoad(() => get<{ kind: string; label: string }[]>("/business-options/kinds/"), []);
   const [kind, setKind] = useState("SENDER");
@@ -939,6 +941,25 @@ function BusinessOptionConfig() {
                   <button type="button" className="btn mini" onClick={() => upd(it, { active: !it.active })}>
                     {it.active ? "停用" : "启用"}
                   </button>
+                  {can("dictionary.delete") && (
+                    <button
+                      type="button"
+                      className="btn mini warn"
+                      onClick={async () => {
+                        if (!confirm(`确定删除字典项「${it.name}」？`)) return;
+                        try {
+                          await del(`/business-options/${it.id}/`);
+                          refreshBusinessOptions();
+                          reload();
+                          notify("字典项已删除");
+                        } catch (e) {
+                          fail(e);
+                        }
+                      }}
+                    >
+                      删除
+                    </button>
+                  )}
                 </td>
               </tr>
             ))}
@@ -952,16 +973,229 @@ function BusinessOptionConfig() {
   );
 }
 
+function RolePolicyMatrix() {
+  const { notify, fail } = useToast();
+  const [catalog] = useLoad(() => get<any>("/permissions/catalog/"), []);
+  const [policies, reloadPolicies] = useLoad(() => get<any[]>("/role-policies/"), []);
+  const [role, setRole] = useState("ASSISTANT");
+  const [checked, setChecked] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  const cur = (policies || []).find((p) => p.role === role);
+  useEffect(() => {
+    if (cur) setChecked(cur.caps || []);
+  }, [cur?.role, JSON.stringify(cur?.caps || [])]);
+
+  const toggle = (cap: string) => {
+    if (cur && !cur.editable) return;
+    setChecked((prev) => (prev.includes(cap) ? prev.filter((x) => x !== cap) : [...prev, cap]));
+  };
+
+  const toggleGroup = (items: { cap: string }[]) => {
+    if (cur && !cur.editable) return;
+    const caps = items.map((x) => x.cap);
+    const allIn = caps.every((c) => checked.includes(c));
+    setChecked((prev) => (allIn ? prev.filter((x) => !caps.includes(x)) : Array.from(new Set([...prev, ...caps]))));
+  };
+
+  const allCaps = (catalog?.groups || []).flatMap((g: any) => g.items.map((i: any) => i.cap));
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await patch(`/role-policies/${role}/`, { caps: checked });
+      notify(`角色「${cur?.label}」权限已实时生效（共 ${checked.length} 项）`);
+      reloadPolicies();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reset = async () => {
+    if (!confirm(`恢复角色「${cur?.label}」为出厂默认权限？`)) return;
+    setBusy(true);
+    try {
+      await post(`/role-policies/${role}/reset/`, {});
+      notify(`已恢复角色「${cur?.label}」默认权限`);
+      reloadPolicies();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card cardpad">
+      <div className="sectionhead">
+        <div>
+          <h2>动态权限下发中心（按角色自由配置）</h2>
+          <small>权限管理员默认拥有全部权限；可自由向任意角色下发或回收系统内所有权限，不受固定角色限制，保存后即时生效</small>
+        </div>
+        {cur?.editable && (
+          <div className="rowactions">
+            <button type="button" className="btn mini" disabled={busy} onClick={() => setChecked(allCaps)}>全选全部权限</button>
+            <button type="button" className="btn mini" disabled={busy} onClick={() => setChecked([])}>清空</button>
+            {cur.is_custom && <button type="button" className="btn mini" disabled={busy} onClick={reset}>恢复默认</button>}
+            <button type="button" className="btn mini primary" disabled={busy} onClick={save}>保存下发（{checked.length} 项）</button>
+          </div>
+        )}
+      </div>
+      <div className="tagline" style={{ marginBottom: 12 }}>
+        {(policies || []).map((p) => (
+          <button
+            key={p.role}
+            type="button"
+            className={"btn mini " + (role === p.role ? "primary" : "")}
+            onClick={() => setRole(p.role)}
+          >
+            {p.label}（{p.caps.length}）{p.is_custom ? " · 自定义" : ""}
+          </button>
+        ))}
+      </div>
+      {cur && !cur.editable && (
+        <div className="notice" style={{ marginBottom: 12 }}>
+          「管理员」固定拥有系统全部有效权限（含所有模块浏览、编辑、删除与权限下发），无需裁剪。请点击上方其他角色进行自由下发配置。
+        </div>
+      )}
+      <div className="grid cols2">
+        {(catalog?.groups || []).map((g: any) => {
+          const cnt = g.items.filter((x: any) => checked.includes(x.cap)).length;
+          return (
+            <div key={g.group} style={{ border: "1px solid #e2e8f0", borderRadius: 8, padding: 10, background: "#fafcfd" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                <b style={{ fontSize: 13 }}>{g.group}（{cnt}/{g.items.length}）</b>
+                {cur?.editable && (
+                  <button type="button" className="btn mini" onClick={() => toggleGroup(g.items)}>
+                    {cnt === g.items.length ? "取消本组" : "全选本组"}
+                  </button>
+                )}
+              </div>
+              <div style={{ display: "grid", gap: 4 }}>
+                {g.items.map((it: any) => (
+                  <label key={it.cap} className="chk micro" style={{ opacity: cur?.editable ? 1 : 0.75 }}>
+                    <input
+                      type="checkbox"
+                      disabled={!cur?.editable}
+                      checked={checked.includes(it.cap)}
+                      onChange={() => toggle(it.cap)}
+                    />
+                    <span>{it.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function UserPermModal({ user, onClose, onSaved }: { user: any; onClose: () => void; onSaved: () => void }) {
+  const { notify, fail } = useToast();
+  const [catalog] = useLoad(() => get<any>("/permissions/catalog/"), []);
+  const [policies] = useLoad(() => get<any[]>("/role-policies/"), []);
+  const [effective, setEffective] = useState<string[]>(user.effective_caps || []);
+  const [busy, setBusy] = useState(false);
+
+  const roleBase = new Set<string>();
+  const uRoles: string[] = user.roles?.length ? user.roles : [user.role];
+  for (const r of uRoles) {
+    const p = (policies || []).find((x) => x.role === r);
+    for (const c of (p?.caps || [])) roleBase.add(c);
+  }
+  const allCaps: string[] = (catalog?.groups || []).flatMap((g: any) => g.items.map((i: any) => i.cap));
+
+  const toggle = (cap: string) => {
+    setEffective((prev) => (prev.includes(cap) ? prev.filter((x) => x !== cap) : [...prev, cap]));
+  };
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const granted = effective.filter((c) => !roleBase.has(c));
+      const revoked = Array.from(roleBase).filter((c) => !effective.includes(c));
+      await patch(`/users/${user.id}/`, { granted_caps: granted, revoked_caps: revoked });
+      notify(`已更新「${user.display_name || user.username}」个人权限（实时生效）`);
+      onSaved();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      wide
+      title={`个人权限任意下发 · ${user.display_name || user.username}（${user.role_label}）`}
+      onClose={onClose}
+      foot={
+        <>
+          <button className="btn" onClick={() => setEffective(Array.from(roleBase))}>重置为角色默认</button>
+          <button className="btn" onClick={() => setEffective(allCaps)}>授予全部权限</button>
+          <button className="btn" onClick={onClose}>取消</button>
+          <button className="btn primary" disabled={busy} onClick={save}>保存生效（{effective.length} 项）</button>
+        </>
+      }
+    >
+      <div className="notice" style={{ marginBottom: 12 }}>
+        可突破岗位限制，为该同事单独勾选任意额外权限，或取消其角色默认权限。保存后即刻生效。
+      </div>
+      <div className="grid cols2" style={{ maxHeight: "55vh", overflowY: "auto" }}>
+        {(catalog?.groups || []).map((g: any) => (
+          <div key={g.group} style={{ border: "1px solid #e2e8f0", borderRadius: 8, padding: 10 }}>
+            <b style={{ fontSize: 13, display: "block", marginBottom: 6 }}>{g.group}</b>
+            <div style={{ display: "grid", gap: 4 }}>
+              {g.items.map((it: any) => {
+                const on = effective.includes(it.cap);
+                const isExtra = on && !roleBase.has(it.cap);
+                const isRevoked = !on && roleBase.has(it.cap);
+                return (
+                  <label key={it.cap} className="chk micro">
+                    <input type="checkbox" checked={on} onChange={() => toggle(it.cap)} />
+                    <span>
+                      {it.label}
+                      {isExtra && <span className="chip" style={{ marginLeft: 4 }}>+额外下发</span>}
+                      {isRevoked && <span className="chip red" style={{ marginLeft: 4 }}>-已回收</span>}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </Modal>
+  );
+}
+
 export default function Settings() {
   const { me, can } = useAuth();
+  const { notify, fail } = useToast();
   const [users, reloadUsers] = useLoad(() => (can("user.manage") ? get<any[]>("/users/") : Promise.resolve([])), []);
   const [ents, reloadEnts] = useLoad(() => get<any[]>("/legal-entities/"), []);
   const [audit] = useLoad(() => (can("audit.read") ? get("/audit-events/") : Promise.resolve({ results: [] })), []);
   const [last, setLast] = useState("");
   const [modal, setModal] = useState<any>(null);
+  const removeUser = async (u: any) => {
+    if (!confirm(`确定删除账号「${u.username}」（${u.display_name || "无姓名"}）？`)) return;
+    try {
+      await del(`/users/${u.id}/`);
+      notify(`已删除账号 ${u.username}`);
+      reloadUsers();
+    } catch (e) {
+      fail(e);
+    }
+  };
   return (
     <>
-      <PageHead k="SETTINGS" title="系统设置" sub="账号、报价出具主体、数据导入、操作审计" />
+      <PageHead k="SETTINGS" title="系统设置与权限下发" sub="账号角色、动态权限下发矩阵、三公司主体模板、业务字典、数据导入与操作审计">
+        {can("template.propose") && <Link className="btn" to="/template-approvals">模板审批待办 →</Link>}
+      </PageHead>
       <div className="grid">
         <div className="card cardpad">
           <div className="sectionhead"><h2>我的账号</h2><small>{me!.name} · {me!.role_label}</small></div>
@@ -970,20 +1204,36 @@ export default function Settings() {
         {can("user.manage") && (
           <div className="card cardpad">
             <div className="sectionhead"><h2>账号与角色</h2><button className="btn mini primary" onClick={() => setModal({ t: "user" })}>+ 新建账号</button></div>
-            <div className="notice" style={{ marginBottom: 10 }}>管理员只负责账号与系统配置，不能查看报价、金额与业绩。请为部门负责人、商务助理、销售、财务分别创建账号；停用、改角色、重置密码后对方需重新登录。</div>
+            <div className="notice" style={{ marginBottom: 10 }}>权限管理员拥有系统全部权限，可任意为任何角色或单个账号下发、回收任意功能与删除权限。</div>
             {last && <div className="err">{last}</div>}
             <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>用户名</th><th>姓名</th><th>角色</th><th>状态</th><th>最近登录</th><th /></tr></thead>
+              <thead><tr><th>用户名</th><th>姓名</th><th>角色</th><th>有效权限数</th><th>状态</th><th>最近登录</th><th /></tr></thead>
               <tbody>{(users || []).map((u) => (
-                <tr key={u.id}><td>{u.username}</td><td>{u.display_name}</td><td>{u.role_label}</td><td><Chip s={u.is_active ? "启用" : "停用"} cls={u.is_active ? "" : "red"} /></td><td>{dt(u.last_login, true)}</td>
-                  <td className="rowactions"><button className="btn mini" onClick={() => setModal({ t: "user", u })}>编辑</button>
-                    {u.id !== me!.id && <button className="btn mini" onClick={() => patch(`/users/${u.id}/`, { is_active: !u.is_active }).then(reloadUsers).catch((e) => setLast(e.message))}>{u.is_active ? "停用" : "启用"}</button>}</td></tr>
+                <tr key={u.id}>
+                  <td>{u.username}</td>
+                  <td>{u.display_name}</td>
+                  <td>{u.role_label}</td>
+                  <td className="micro">
+                    {(u.effective_caps || []).length} 项
+                    {(u.granted_caps?.length || 0) > 0 && <span className="chip" style={{ marginLeft: 4 }}>+{u.granted_caps.length}</span>}
+                    {(u.revoked_caps?.length || 0) > 0 && <span className="chip red" style={{ marginLeft: 4 }}>-{u.revoked_caps.length}</span>}
+                  </td>
+                  <td><Chip s={u.is_active ? "启用" : "停用"} cls={u.is_active ? "" : "red"} /></td>
+                  <td>{dt(u.last_login, true)}</td>
+                  <td className="rowactions">
+                    <button className="btn mini" onClick={() => setModal({ t: "user", u })}>编辑</button>
+                    <button className="btn mini primary" onClick={() => setModal({ t: "perm", u })}>权限下发</button>
+                    {u.id !== me!.id && <button className="btn mini" onClick={() => patch(`/users/${u.id}/`, { is_active: !u.is_active }).then(reloadUsers).catch((e) => setLast(e.message))}>{u.is_active ? "停用" : "启用"}</button>}
+                    {u.id !== me!.id && can("user.delete") && <button className="btn mini warn" onClick={() => removeUser(u)}>删除</button>}
+                  </td>
+                </tr>
               ))}</tbody>
             </table>
             </div>
           </div>
         )}
+        {can("user.manage") && <RolePolicyMatrix />}
         {can("project.read") && <StageConfig />}
         {can("dictionary.write") && <BusinessOptionConfig />}
         <div className="card cardpad">
@@ -1022,6 +1272,7 @@ export default function Settings() {
         )}
       </div>
       {modal?.t === "user" && <UserForm initial={modal.u} onClose={() => setModal(null)} onSaved={() => (setModal(null), reloadUsers())} />}
+      {modal?.t === "perm" && <UserPermModal user={modal.u} onClose={() => setModal(null)} onSaved={() => (setModal(null), reloadUsers())} />}
       {modal?.t === "ent" && <EntityForm e={modal.e} onClose={() => setModal(null)} onSaved={() => (setModal(null), reloadEnts())} />}
       {modal?.t === "imp" && <ImportModal kind={modal.k} onClose={() => setModal(null)} onDone={() => {}} />}
     </>

@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework import serializers, viewsets
@@ -130,12 +131,33 @@ class BusinessOptionSerializer(serializers.ModelSerializer):
 
 
 class BusinessOptionViewSet(viewsets.ModelViewSet):
-    """R02-04/07 + R12.1 统一业务字典：业务角色可读；LEADER/ASSISTANT 维护
-    （新增/改名/排序/停用）；表单保存时自动入库新值。不提供硬删除——停用即可，历史快照保持旧名。"""
+    """R02-04/07 + R12.1/R13 统一业务字典：业务角色可读；维护与受控删除按权限下发控制。"""
 
     serializer_class = BusinessOptionSerializer
     permission_classes = [HasCap.of("dictionary.write", read_cap="dictionary.read")]
-    http_method_names = ["get", "post", "patch"]
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "dictionary.delete"):
+            from rest_framework.exceptions import PermissionDenied
+
+            raise PermissionDenied("当前账号没有删除字典项的权限")
+        from apps.contracts.models import ContractLine, OrderSupplyLine
+        from apps.performances.models import PerformanceItem
+        from apps.products.models import Product
+        from apps.quotations.models import QuoteLine
+
+        with transaction.atomic():
+            obj = BusinessOption.objects.select_for_update().get(pk=self.get_object().pk)
+            oid, kind_lbl, name = obj.id, obj.get_kind_display(), obj.name
+            Product.objects.filter(supply_type=obj).update(supply_type=None)
+            QuoteLine.objects.filter(supply_option=obj).update(supply_option=None)
+            ContractLine.objects.filter(supply_option=obj).update(supply_option=None)
+            OrderSupplyLine.objects.filter(supply_option=obj).update(supply_option=None)
+            PerformanceItem.objects.filter(supply_option=obj).update(supply_option=None)
+            obj.delete()
+            audit(request, "delete", "business_option", oid, f"删除字典项 {kind_lbl}：{name}")
+        return Response(status=204)
 
     def get_queryset(self):
         qs = BusinessOption.objects.all()
@@ -506,10 +528,17 @@ class AccountViewSet(viewsets.ModelViewSet):
         if not can(request.user, "account.delete"):
             from rest_framework.exceptions import PermissionDenied
 
-            raise PermissionDenied("仅部门负责人可删除客户；被项目或报价引用的客户只能停用")
+            raise PermissionDenied("当前账号没有删除客户的权限")
+        from django.db.models.deletion import ProtectedError
+
         obj = self.get_object()
-        audit(request, "delete", "account", obj.id, f"删除客户 {obj.name}")
-        return super().destroy(request, *a, **kw)
+        aid, name = obj.id, obj.name
+        try:
+            obj.delete()
+        except ProtectedError:
+            raise BusinessError("该客户已被报价、合同或项目引用，请先删除或解除相关单据后再删除。", code="protected")
+        audit(request, "delete", "account", aid, f"删除客户 {name}")
+        return Response(status=204)
 
     def perform_create(self, s):
         a = s.save(created_by=self.request.user)

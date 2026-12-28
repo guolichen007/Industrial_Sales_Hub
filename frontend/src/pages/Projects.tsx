@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { dt, get, patch, post, qs } from "../api";
+import { ApiError, del, dt, get, patch, post, qs } from "../api";
 import { useAuth } from "../auth";
 import ComboSelect, { refreshBusinessOptions } from "../ComboSelect";
 import { EXECUTION_PHASES, PARTY_ROLES, PRESALE_PHASES } from "../options";
@@ -118,6 +118,7 @@ export function ProjectForm({ initial, onClose, onSaved }: { initial?: any; onCl
 
 export default function Projects() {
   const { can } = useAuth();
+  const { notify, fail } = useToast();
   const nav = useNavigate();
   const [sp, setSp] = useSearchParams();
   const [q, setQ] = useState("");
@@ -125,13 +126,37 @@ export default function Projects() {
   const [exec, setExec] = useState("");
   const [mine, setMine] = useState(false);
   const [creating, setCreating] = useState(sp.get("new") === "1");
-  const [list, , loading, err] = useLoad(() => get<any[]>("/projects/" + qs({ q, presale_phase: phase, execution_phase: exec, mine: mine ? 1 : "" })), [q, phase, exec, mine], 30000);
+  const [list, reloadList, loading, err] = useLoad(() => get<any[]>("/projects/" + qs({ q, presale_phase: phase, execution_phase: exec, mine: mine ? 1 : "" })), [q, phase, exec, mine], 30000);
   useEffect(() => {
     if (sp.get("new")) setSp({}, { replace: true });
   }, [sp, setSp]);
+  const removeProject = async (p: any) => {
+    if (!confirm(`确定删除项目「${p.name}」（${p.code}）？`)) return;
+    try {
+      await del(`/projects/${p.id}/`);
+      notify(`已删除项目 ${p.code}`);
+      reloadList();
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "protected_forceable") {
+        if (confirm(`${e.message}\n\n确认强制连带删除该项目及其下属全部测试单据吗？此操作不可撤销！`)) {
+          try {
+            await del(`/projects/${p.id}/?force=1`);
+            notify(`已强制删除项目 ${p.code} 及关联单据`);
+            reloadList();
+          } catch (e2) {
+            fail(e2);
+          }
+        }
+        return;
+      }
+      fail(e);
+    }
+  };
   return (
     <>
-      <PageHead k="PROJECT CENTER" title="项目中心" sub="项目独立建档：一个项目可关联多家主机厂、业主、投资方；售前与执行两条进度线">
+      <PageHead k="PROJECT MANAGEMENT" title="项目管理" sub="项目全生命周期状态总览：售前阶段、中标状态、交付与资金状态一目了然">
+        {can("account.read") && <Link className="btn" to="/customers">客户资料库</Link>}
+        {can("product.write") && <Link className="btn" to="/products">产品型号库</Link>}
         {can("project.create") && <button className="btn primary" onClick={() => setCreating(true)}>+ 创建项目</button>}
       </PageHead>
       <div className="toolbar">
@@ -144,7 +169,7 @@ export default function Projects() {
         {loading && !list ? <Loading err={err} /> : (
           <div className="tablewrap">
             <table className="data">
-              <thead><tr><th>项目 / 编号</th><th>参与方</th><th>行业 · 主机</th><th>区域</th><th>售前</th><th>交付 / 资金（项目总体）</th><th>销售</th><th>权限</th><th>资料最后修改</th></tr></thead>
+              <thead><tr><th>项目 / 编号</th><th>参与方</th><th>行业 · 主机</th><th>区域</th><th>售前</th><th>交付 / 资金（项目总体）</th><th>销售</th><th>权限</th><th>资料最后修改</th>{can("project.delete") && <th />}</tr></thead>
               <tbody>
                 {(list || []).map((p) => (
                   <tr key={p.id}>
@@ -157,9 +182,12 @@ export default function Projects() {
                     <td>{p.sales_owner_name || "—"}</td>
                     <td>{p.can_edit ? <span className="chip">可编辑</span> : <span className="chip gray">只读</span>}</td>
                     <td className="micro">{dt(p.updated_at, true)}<div>{p.updated_by_name || ""}</div></td>
+                    {can("project.delete") && (
+                      <td className="rowactions"><button className="btn mini warn" onClick={() => removeProject(p)}>删除</button></td>
+                    )}
                   </tr>
                 ))}
-                {list && list.length === 0 && <tr><td colSpan={9} className="empty-cell">没有符合条件的项目</td></tr>}
+                {list && list.length === 0 && <tr><td colSpan={can("project.delete") ? 10 : 9} className="empty-cell">没有符合条件的项目</td></tr>}
               </tbody>
             </table>
           </div>

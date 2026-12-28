@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { del, dt, get, money, patch, post, todayBusinessDate } from "../api";
+import { ApiError, del, dt, get, money, patch, post, todayBusinessDate } from "../api";
 import { useAuth } from "../auth";
 import { MILESTONE_STATES, PARTY_ROLES, PRESALE_PHASES, msLabel } from "../options";
 import { Chip, Field, Loading, Modal, useForm, useLoad, useToast } from "../ui";
@@ -288,6 +288,28 @@ export default function ProjectDetail() {
       fail(e);
     }
   };
+  const removeProject = async () => {
+    if (!confirm(`确定删除项目「${p.name}」（${p.code}）？`)) return;
+    try {
+      await del(`/projects/${pid}/`);
+      notify(`已删除项目 ${p.code}`);
+      nav("/projects");
+    } catch (e) {
+      if (e instanceof ApiError && e.code === "protected_forceable") {
+        if (confirm(`${e.message}\n\n确认强制连带删除该项目及其下属全部单据吗？此操作不可撤销！`)) {
+          try {
+            await del(`/projects/${pid}/?force=1`);
+            notify(`已强制删除项目 ${p.code}`);
+            nav("/projects");
+          } catch (e2) {
+            fail(e2);
+          }
+        }
+        return;
+      }
+      fail(e);
+    }
+  };
   const done = p.milestones.filter((m: any) => m.state === "DONE" || m.state === "SKIPPED").length;
   const tabs: [string, string][] = [["overview", "项目全景"], ["presale", "售前跟进"], ["execution", "合同执行"], ["activity", "操作记录"]];
   if (editable || can("project.read")) tabs.push(["files", editable ? "附件" : "交付文件"]);
@@ -315,6 +337,7 @@ export default function ProjectDetail() {
         {can("order.confirm") && <button className="btn dark" onClick={() => setModal("order")}>登记合同/订单</button>}
         {can("project.handoff") && !p.sales_locked_at && <button className="btn warn" onClick={handoff}>中标确认 · 转交商务</button>}
         {can("project.handoff_revert") && p.sales_locked_at && <button className="btn mini" onClick={revertHandoff}>撤销中标</button>}
+        {can("project.delete") && <button className="btn warn" onClick={removeProject}>删除项目</button>}
       </div>
       <div className="micro" style={{ marginBottom: 10 }}>创建：{p.created_by_name || "—"} {dt(p.created_at, true)} ｜ 最后修改：{p.updated_by_name || "—"} {dt(p.updated_at, true)}</div>
       <div className="tabbar">{tabs.map(([k, l]) => <button key={k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>

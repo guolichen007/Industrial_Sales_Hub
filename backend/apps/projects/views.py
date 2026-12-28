@@ -418,12 +418,46 @@ class ProjectViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *a, **kw):
         if not can(request.user, "project.delete"):
-            raise PermissionDenied("仅部门负责人可删除项目")
-        obj = self._locked()
-        if obj.quotes.exists() or obj.orders.exists() or obj.performances.exists():
-            raise BusinessError("项目已有报价、订单或业绩，不能删除。", code="protected")
-        audit(request, "delete", "project", obj.id, f"删除项目 {obj.code}")
-        obj.delete()
+            raise PermissionDenied("当前账号没有删除项目的权限")
+        from django.db import transaction
+
+        from apps.contracts.models import ContractDocument, InvoiceEntry, OrderConfirmation, PaymentEntry, RetentionPlan
+        from apps.performances.models import CasePhoto, Performance
+        from apps.quotations.models import Quote, QuotePresetUse
+
+        with transaction.atomic():
+            obj = self._locked()
+            force = request.query_params.get("force") == "1"
+            q_cnt = obj.quotes.count()
+            o_cnt = obj.orders.count()
+            p_cnt = obj.performances.count()
+            c_cnt = ContractDocument.objects.filter(project=obj).count()
+            if (q_cnt or o_cnt or p_cnt or c_cnt) and not force:
+                raise BusinessError(
+                    f"项目下存在关联记录（报价 {q_cnt}、合同 {c_cnt}、订单 {o_cnt}、业绩 {p_cnt}），可选择强制连带删除一并清理。",
+                    code="protected_forceable",
+                )
+            if force:
+                perfs = Performance.objects.filter(project=obj)
+                CasePhoto.objects.filter(performance__in=perfs).delete()
+                perfs.delete()
+                orders = OrderConfirmation.objects.filter(project=obj)
+                PaymentEntry.objects.filter(order__in=orders, reversal_of__isnull=False).delete()
+                PaymentEntry.objects.filter(order__in=orders).delete()
+                InvoiceEntry.objects.filter(order__in=orders, reversal_of__isnull=False).delete()
+                InvoiceEntry.objects.filter(order__in=orders).delete()
+                RetentionPlan.objects.filter(order__in=orders).update(superseded_by=None)
+                RetentionPlan.objects.filter(order__in=orders).delete()
+                orders.delete()
+                docs = ContractDocument.objects.filter(project=obj)
+                docs.update(current_revision=None)
+                docs.delete()
+                quotes = Quote.objects.filter(project=obj)
+                QuotePresetUse.objects.filter(Q(target_quote__in=quotes) | Q(target_revision__quote__in=quotes)).delete()
+                quotes.delete()
+            pid, code = obj.id, obj.code
+            obj.delete()
+            audit(request, "delete", "project", pid, f"删除项目 {code}" + ("（强制连带清理关联单据）" if force else ""))
         return Response(status=204)
 
     # ---------- 参与方 ----------

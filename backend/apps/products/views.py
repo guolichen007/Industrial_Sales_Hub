@@ -89,7 +89,27 @@ class ParameterDefinitionViewSet(viewsets.ModelViewSet):
 
 class ProductViewSet(viewsets.ModelViewSet):
     permission_classes = [HasCap.of("product.write", read_cap="*")]
-    http_method_names = ["get", "post", "patch"]  # 不提供删除：停用代替，保证历史报价可追溯
+    http_method_names = ["get", "post", "patch", "delete"]
+
+    def destroy(self, request, *a, **kw):
+        if not can(request.user, "product.delete"):
+            from rest_framework.exceptions import PermissionDenied
+
+            raise PermissionDenied("当前账号没有删除产品的权限")
+        from django.db import transaction
+
+        from apps.contracts.models import ContractLine
+        from apps.quotations.models import QuoteLine
+
+        with transaction.atomic():
+            obj = Product.objects.select_for_update().get(pk=self.get_object().pk)
+            pid, label = obj.id, f"{obj.model} {obj.name}".strip()
+            # 解除明细行外键，历史快照文本保持完整不变
+            QuoteLine.objects.filter(product=obj).update(product=None)
+            ContractLine.objects.filter(product=obj).update(product=None)
+            obj.delete()
+            audit(request, "delete", "product", pid, f"删除产品 {label}")
+        return Response(status=204)
 
     def get_serializer_class(self):
         return ProductSerializer if can(self.request.user, "product.see_price") else ProductPublicSerializer

@@ -32,7 +32,22 @@ class DashboardView(APIView):
             "tracking_projects": _tracking_count(projects),
             "recent_updates": [
                 {"id": x.id, "project_id": x.project_id, "project_name": x.project.name, "stream": x.stream, "title": x.title, "by": x.created_by.name if x.created_by else "", "at": x.happened_at}
-                for x in ProjectUpdate.objects.filter(project__in=projects).select_related("project", "created_by")[:8]
+                for x in ProjectUpdate.objects.filter(project__in=projects).select_related("project", "created_by")[:12]
+            ],
+            "recent_projects": [
+                {
+                    "id": p.id,
+                    "code": p.code,
+                    "name": p.name,
+                    "industry": p.industry,
+                    "machine_type": p.machine_type,
+                    "presale_phase": p.presale_phase,
+                    "created_by_name": p.created_by.name if p.created_by else "",
+                    "sales_owner_name": p.sales_owner.name if p.sales_owner else "",
+                    "created_at": p.created_at,
+                    "updated_at": p.updated_at,
+                }
+                for p in projects.select_related("created_by", "sales_owner").order_by("-created_at")[:8]
             ],
             "todos": [
                 {"project_id": x.project_id, "project_name": x.project.name, "next_action": x.next_action, "date": x.next_action_date}
@@ -66,6 +81,20 @@ class DashboardView(APIView):
                     overdue.append(item)  # RC2：已过有效期但仍为“已发送”，提示跟进或更新状态
             data["quotes_expiring"] = sorted(soon, key=lambda x: x["valid_until"])[:8]
             data["quotes_overdue"] = sorted(overdue, key=lambda x: x["valid_until"])[:8]
+            data["recent_quotes"] = [
+                {
+                    "id": q.id,
+                    "code": q.code,
+                    "entity_key": q.legal_entity.template_key,
+                    "entity_name": q.legal_entity.short_name,
+                    "recipient_name": q.recipient.name,
+                    "project_name": q.project.name if q.project_id else "",
+                    "status_label": q.get_status_display(),
+                    "owner_name": q.owner.name if q.owner_id else "",
+                    "updated_at": q.updated_at,
+                }
+                for q in Quote.objects.select_related("legal_entity", "recipient", "project", "owner").order_by("-updated_at")[:8]
+            ]
         from apps.performances.models import Performance
 
         if is_sales_restricted(u):
