@@ -168,21 +168,22 @@ class AttachmentListView(APIView):
                 raise BusinessError("关联报价版本不存在或不属于当前报价", code="bad_quote_revision", http_status=400)
         if purpose == "QUOTE_XLSX_EDITED":
             if ot != "quote":
-                raise BusinessError("修改版 Excel 仅支持上传到报价单", code="bad_purpose", http_status=400)
-            if ext != ".xlsx":
-                raise BusinessError("报价修改版回传仅支持 .xlsx 工作簿", code="bad_type", http_status=400)
-            import io
-            import zipfile
+                raise BusinessError("线下修改版/正式版归档仅支持上传到报价单", code="bad_purpose", http_status=400)
+            if ext not in (".xlsx", ".pdf"):
+                raise BusinessError("报价线下归档支持 .pdf 或 .xlsx 文件", code="bad_type", http_status=400)
+            if ext == ".xlsx":
+                import io
+                import zipfile
 
-            from openpyxl import load_workbook
+                from openpyxl import load_workbook
 
-            try:
-                wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-                if not wb.worksheets:
-                    raise ValueError("empty workbook")
-                wb.close()
-            except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
-                raise BusinessError("上传文件不是合法的 Excel (.xlsx) 工作簿", code="invalid_xlsx", http_status=400)
+                try:
+                    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                    if not wb.worksheets:
+                        raise ValueError("empty workbook")
+                    wb.close()
+                except (zipfile.BadZipFile, KeyError, OSError, ValueError, TypeError):
+                    raise BusinessError("上传文件不是合法的 Excel (.xlsx) 工作簿", code="invalid_xlsx", http_status=400)
         name = Path(f.name).name.replace("\\", "_")[:200]
         klass = request.data.get("klass") or ("PRESALE" if is_sales_restricted(request.user) else "INTERNAL")
         if not isinstance(klass, str) or klass not in dict(Attachment.CLASSES) or ot != "project" and klass != "INTERNAL":
@@ -206,11 +207,15 @@ class AttachmentDownloadView(APIView):
         if not att or not can_read_attachment(request.user, att):
             raise PermissionDenied("无权下载该附件")
         data = read_private(att.storage_key)
-        audit(request, "download", "attachment", att.id, f"下载附件 {att.filename}")
+        inline = request.query_params.get("inline") == "1" and (
+            att.content_type == "application/pdf" or att.content_type.startswith("image/")
+        )
+        audit(request, "preview" if inline else "download", "attachment", att.id, f"{'预览' if inline else '下载'}附件 {att.filename}")
         from urllib.parse import quote as urlquote
 
+        disp = "inline" if inline else "attachment"
         resp = HttpResponse(data, content_type=att.content_type)
-        resp["Content-Disposition"] = f"attachment; filename=\"file{Path(att.filename).suffix}\"; filename*=UTF-8''{urlquote(att.filename)}"
+        resp["Content-Disposition"] = f"{disp}; filename=\"file{Path(att.filename).suffix}\"; filename*=UTF-8''{urlquote(att.filename)}"
         return resp
 
 
@@ -243,8 +248,8 @@ class AttachmentDetailView(APIView):
         att = Attachment.objects.filter(pk=pk).first()
         if not att or not _owner_access(request.user, att.owner_type, att.owner_id, write=True) or not _klass_ok_for(request.user, att):
             raise PermissionDenied("无权删除该附件")
-        if att.uploaded_by_id != request.user.id and not has_role(request.user, LEADER):
-            raise PermissionDenied("只能删除自己上传的附件（负责人可删除任意附件）")
+        if att.uploaded_by_id != request.user.id and not (has_role(request.user, LEADER) or has_role(request.user, "ADMIN") or can(request.user, "project.delete")):
+            raise PermissionDenied("只能删除自己上传的附件（管理员或负责人可删除任意附件）")
         audit(request, "delete", "attachment", att.id, f"删除附件 {att.filename}", {"sha256": att.sha256, "owner": f"{att.owner_type}#{att.owner_id}"})
         att.delete()  # 文件本体保留在私有目录（备份/审计可追溯），不再可通过系统访问
         return Response(status=204)

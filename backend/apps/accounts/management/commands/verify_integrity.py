@@ -62,6 +62,12 @@ class Command(BaseCommand):
                     errors.append(f"主体 Logo 哈希不一致 {e.id}")
             except FileNotFoundError:
                 errors.append(f"主体 Logo 缺失 {e.id}")
+        for e in LegalEntity.objects.exclude(stamp_key=""):
+            try:
+                if sha256_bytes(read_private(e.stamp_key)) != e.stamp_sha256:
+                    errors.append(f"主体印章哈希不一致 {e.id}")
+            except FileNotFoundError:
+                errors.append(f"主体印章缺失 {e.id}")
         for a in Attachment.objects.all():
             try:
                 if sha256_bytes(read_private(a.storage_key)) != a.sha256:

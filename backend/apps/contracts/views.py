@@ -852,7 +852,8 @@ class ContractDocumentViewSet(viewsets.GenericViewSet):
 
         resp = HttpResponse(data, content_type="application/pdf")
         fname = f"合同-{doc.internal_code}-V{rev.version}.pdf"
-        resp["Content-Disposition"] = f"attachment; filename=\"contract-{doc.id}.pdf\"; filename*=UTF-8''{urlquote(fname)}"
+        disp = "inline" if request.query_params.get("inline") == "1" else "attachment"
+        resp["Content-Disposition"] = f"{disp}; filename=\"contract-{doc.id}.pdf\"; filename*=UTF-8''{urlquote(fname)}"
         resp["X-Content-SHA256"] = sha256_bytes(data)
         return resp
 

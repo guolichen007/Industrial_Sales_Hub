@@ -654,6 +654,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         s.is_valid(raise_exception=True)
         ln = s.save(revision=rev, product_id=pid)
         ensure_business_option("UNIT", ln.unit)
+        ensure_business_option("BRAND", ln.brand)
         for p in ln.params or []:
             if isinstance(p, dict) and p.get("label"):
                 ensure_business_option("PARAM_LABEL", p["label"], {"unit": p.get("unit") or ""})
@@ -675,7 +676,7 @@ class RevisionViewSet(viewsets.GenericViewSet):
         else:
             if rev.pricing_policy == QuoteRevision.PRICING_GROSS_FINAL and "discount_rate" in request.data:
                 raise serializers.ValidationError({"discount_rate": "含税口径下折扣通过“批量折扣”工具一次性改价，不能直接设置折扣率。"})
-            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "price_confirmed", "supply_type", "tax_rate", "discount_rate", "unit", "description", "part_location", "name", "model", "remark", "visible_param_keys", "params")}
+            before = {f: str(getattr(ln, f)) for f in ("qty", "multiplier", "unit_price", "price_confirmed", "supply_type", "tax_rate", "discount_rate", "unit", "brand", "description", "part_location", "name", "model", "remark", "visible_param_keys", "params")}
             payload = {k: v for k, v in request.data.items() if k != "expected_version"}
             # R12.1：行内新增参数且未显式传 visible_param_keys 时，保留已有勾选并自动勾选新加参数
             if "params" in payload and "visible_param_keys" not in payload and isinstance(payload["params"], list):
@@ -703,6 +704,8 @@ class RevisionViewSet(viewsets.GenericViewSet):
             s.save()
             if "unit" in s.validated_data:
                 ensure_business_option("UNIT", ln.unit)
+            if "brand" in s.validated_data:
+                ensure_business_option("BRAND", ln.brand)
             if "params" in s.validated_data:
                 for p in ln.params or []:
                     if isinstance(p, dict) and p.get("label"):

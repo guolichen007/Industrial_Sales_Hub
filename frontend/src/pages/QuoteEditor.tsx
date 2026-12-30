@@ -24,6 +24,7 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
     multiplier: l.multiplier,
     unit_price: l.price_confirmed === false && Number(l.unit_price || 0) === 0 ? "" : l.unit_price,
     tax_rate: l.tax_rate,
+    brand: l.brand || "",
     remark: l.remark || "",
     description: l.description || "",
     unit: l.unit || "",
@@ -187,7 +188,18 @@ function LineEditor({ line, rev, editable, onChanged, onSaveProduct }: { line: a
         {inp("tax_rate", "税率", "0.13=13%")}
       </div>
 
-      <div className="lineedit" style={{ gridTemplateColumns: isTemplateC ? "1.6fr 2.4fr" : "1fr" }}>
+      <div className="lineedit" style={{ gridTemplateColumns: isTemplateC ? "1.1fr 1.3fr 2fr" : "1.1fr 2.9fr" }}>
+        <div>
+          <label>产品品牌{isTemplateA && <span className="micro"> A 模板抬头显示</span>}</label>
+          <ComboSelect
+            kind="BRAND"
+            value={v.brand}
+            disabled={!editable}
+            placeholder="Bolenteck / Field / Kelad 或自填"
+            onChange={(val) => setV({ ...v, brand: val })}
+            onCommit={(val) => commit("brand", val)}
+          />
+        </div>
         {isTemplateC && inp("part_location", "润滑部位 *", "C模板正式生成必填", "例如：行走机构")}
         {inp(
           "description",
@@ -230,7 +242,7 @@ function CustomLineForm({ revId, lockVersion, tplKey, onSavedRev, onClose }: { r
   const [sync, setSync] = useState(false);
   const [rid] = useState(newRequestId);
   const [cats] = useLoad(() => get<any[]>("/product-categories/"), []);
-  const f = useForm({ name: "", model: "", part_location: "", description: "", qty: "1", unit: "套", unit_price: "", remark: "", category: "" });
+  const f = useForm({ name: "", model: "", brand: tplKey === "A" ? "Bolenteck" : tplKey === "B" ? "Field" : tplKey === "C" ? "Kelad" : "", part_location: "", description: "", qty: "1", unit: "套", unit_price: "", remark: "", category: "" });
   const [params, setParams] = useState<ParamRow[]>([]);
   const isTemplateA = tplKey === "A";
   const isTemplateC = tplKey === "C";
@@ -248,6 +260,7 @@ function CustomLineForm({ revId, lockVersion, tplKey, onSavedRev, onClose }: { r
         const o = await post<any>("/quotations/quick-create-product/", {
           model: f.v.model || f.v.name,
           name: f.v.name,
+          brand: f.v.brand || "",
           category: Number(f.v.category),
           unit: f.v.unit || "台",
           ...(can("product.write") ? { technical_desc: f.v.description, params: cleanedParams } : {}),
@@ -259,6 +272,7 @@ function CustomLineForm({ revId, lockVersion, tplKey, onSavedRev, onClose }: { r
         ...(productId ? { product: productId } : {}),
         name: f.v.name,
         model: f.v.model || "—",
+        brand: f.v.brand || "",
         part_location: f.v.part_location || "",
         description: f.v.description || "",
         params: cleanedParams,
@@ -288,6 +302,9 @@ function CustomLineForm({ revId, lockVersion, tplKey, onSavedRev, onClose }: { r
           <Field label="类别 *" full><select className="select" {...f.bind("category")}><option value="">请选择</option>{(cats || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></Field>
         )}
         <Field label="型号"><input className="input" {...f.bind("model")} /></Field>
+        <Field label="产品品牌" hint={isTemplateA ? "将汇总显示在 A 模板抬头“产品品牌”栏" : undefined}>
+          <ComboSelect kind="BRAND" value={f.v.brand} onChange={(val) => f.setV((x) => ({ ...x, brand: val }))} placeholder="Bolenteck / Field / Kelad 或自填" />
+        </Field>
         {isTemplateC && <Field label="润滑部位" hint="科莱德模板必填"><input className="input" {...f.bind("part_location")} placeholder="例如：行走机构" /></Field>}
         <Field label="数量"><input className="input" {...f.bind("qty")} /></Field>
         <Field label="单位"><ComboSelect kind="UNIT" value={f.v.unit} allowClear={false} onChange={(val) => f.setV((x) => ({ ...x, unit: val }))} placeholder="套/台/米" /></Field>
@@ -704,6 +721,14 @@ export default function QuoteEditor() {
     <>
       <PageHead k={`${quote.legal_entity_name} · 模板 ${tplKey}`} title={`${quote.code}`} sub={`项目：${quote.project_name || "（未关联项目）"} ｜ 接收客户：${quote.recipient_name}`}>
         <Link className="btn" to={backTo}>← 报价列表</Link>
+        {rev.lines.length > 0 && (
+          <button
+            className="btn primary"
+            onClick={() => setPreviewUrl(editable ? `/api/quote-revisions/${rev.id}/preview/?t=${Date.now()}` : `/api/quote-revisions/${rev.id}/pdf/?inline=1`)}
+          >
+            {editable ? "预览报价单 PDF" : "查看最终报价单 PDF"}
+          </button>
+        )}
         {!quote.project && <button className="btn" onClick={() => setAssignOpen(true)}>关联项目</button>}
         {QUOTE_NEXT[quote.status]?.map((s) => <button key={s} className="btn" onClick={() => setStatus(s)}>标记{QUOTE_STATUS[s]}</button>)}
         {can("quote.delete") && <button className="btn warn" onClick={removeQuote}>删除报价</button>}
@@ -740,7 +765,15 @@ export default function QuoteEditor() {
         <div>
           <div className="card cardpad">
             <div className="sectionhead">
-              <h2>报价明细（{rev.lines.length} 行）</h2>
+              <div>
+                <h2>报价明细（{rev.lines.length} 行）</h2>
+                {tplKey === "A" && (
+                  <small>
+                    A 模板抬头「产品品牌/Product Brand」自动汇总下方各行品牌：
+                    <b>{Array.from(new Set(rev.lines.map((x: any) => x.brand).filter(Boolean))).join("、") || "尚未填写（请在下方产品行填写品牌）"}</b>
+                  </small>
+                )}
+              </div>
               {editable && <div className="rowactions">{rev.pricing_policy === "GROSS_FINAL_V1" && <button className="btn mini" disabled={!rev.lines.length} onClick={() => setDiscountOpen(true)}>批量折扣</button>}<button className="btn mini" onClick={() => setPickModal("custom")}>+ 临时/手工行</button><button className="btn mini primary" onClick={() => setPickModal("pick")}>+ 选择产品</button></div>}
             </div>
             {rev.lines.map((l: any) => <LineEditor key={l.id} line={l} rev={rev} editable={editable} onChanged={setRev} onSaveProduct={setSaveProdLine} />)}
@@ -766,8 +799,15 @@ export default function QuoteEditor() {
               {!editable && <button className="btn" onClick={() => setPreviewUrl(`/api/quote-revisions/${rev.id}/pdf/?inline=1`)}>查看存档</button>}
             </div>
             {rev.last_error && <div className="err">上次生成失败：{rev.last_error}</div>}
-            {unsigned && editable && <div className="err">该出具主体的报价模板尚未经部门负责人签收（系统设置 → 出具主体）。现在只能生成带水印的试用 PDF。</div>}
-            <div className="hint" style={{ marginTop: 10 }}>未经盖章的系统 PDF 仅供线下发送参考；线下修改版 Excel 可在下方回传归档（不自动反向修改系统报价数据）。</div>
+            {unsigned && editable && (
+              <div className="err">
+                该公司的报价模板尚未完成首次签收。<b>提示：每家公司模板仅需在「系统设置 → 报价出具主体」签收一次，签收后今后所有报价均可直接生成正式 PDF，无需每次报价重复签收。</b>
+                {can("template.signoff") && <div style={{ marginTop: 6 }}><Link className="btn mini primary" to="/settings">前往系统设置完成首次签收 →</Link></div>}
+              </div>
+            )}
+            <div className="hint" style={{ marginTop: 10 }}>
+              正式非试用 PDF 会自动加盖在「系统设置 → 报价出具主体」中上传的公司印章（试用 PDF 不盖章）；如需灵活修改日期/排版，可在线下制作完成并将正式 PDF 或修改版 Excel 上传至下方归档并随时在线预览。
+            </div>
           </div>
           <div className="card cardpad">
             <Attachments
@@ -775,10 +815,11 @@ export default function QuoteEditor() {
               ownerId={quote.id}
               purpose="QUOTE_XLSX_EDITED"
               quoteRevisionId={rev.id}
-              accept=".xlsx"
-              uploadLabel="+ 回传修改版 Excel"
+              accept=".pdf,.xlsx"
+              uploadLabel="+ 上传线下正式 PDF / Excel"
               canUpload={quote.status !== "CANCELLED"}
-              title={`V${rev.version} 线下修改版 Excel 归档`}
+              title={`V${rev.version} 线下正式版 / 修改版归档（PDF / Excel）`}
+              emptyHint="支持上传线下做好的正式 PDF 或修改版 Excel（≤20MB），上传后可直接在线预览，便于历史核对归档。"
             />
           </div>
           <div className="card cardpad"><Attachments ownerType="quote" ownerId={quote.id} purpose="GENERAL" canUpload={quote.status !== "CANCELLED"} title="报价附件（技术方案等；仅商务与负责人可见，不并入报价 PDF）" /></div>

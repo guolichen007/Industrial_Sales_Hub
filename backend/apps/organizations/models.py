@@ -21,6 +21,7 @@ class BusinessOption(models.Model):
         ("SENDER", "发件人"),
         ("UNIT", "常用单位"),
         ("PARAM_LABEL", "常用参数"),
+        ("BRAND", "产品品牌"),
     ]
 
     kind = models.CharField(max_length=20, choices=KINDS, db_index=True)
@@ -201,6 +202,8 @@ class LegalEntity(models.Model):
     currency_label = models.CharField("币种说明", max_length=40, default="人民币 CNY")
     logo_key = models.CharField(max_length=200, blank=True)  # 私有存储中的 Logo（PNG/JPG）；更换时写新文件，旧文件保留供历史核对
     logo_sha256 = models.CharField(max_length=64, blank=True)
+    stamp_key = models.CharField(max_length=200, blank=True)  # 私有存储中的公司正式报价/合同印章（推荐透明底 PNG）
+    stamp_sha256 = models.CharField(max_length=64, blank=True)
     address = models.CharField("地址", max_length=200, blank=True)
     phone = models.CharField("电话", max_length=60, blank=True)
     fax = models.CharField("传真", max_length=60, blank=True)

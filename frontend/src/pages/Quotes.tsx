@@ -638,6 +638,86 @@ const ENTITY_DISPLAY: Record<string, { title: string; label: string }> = {
   C: { title: "科莱德 · 报价中心", label: "科莱德" },
 };
 
+/** 历史报价直观预览弹窗：一键直接查看最终 PDF（含各版本切换 + 线下归档 PDF 切换），不必先进入编辑表单。 */
+function QuoteQuickViewModal({ quote, onClose }: { quote: any; onClose: () => void }) {
+  const nav = useNavigate();
+  const revs: any[] = quote.revisions || [];
+  const defaultRev = revs[revs.length - 1];
+  const [revId, setRevId] = useState<number | null>(defaultRev?.id ?? null);
+  const curRev = revs.find((r) => r.id === revId) || defaultRev;
+  const [atts] = useLoad(
+    () => get<any[]>(`/attachments/?owner_type=quote&owner_id=${quote.id}`),
+    [quote.id],
+  );
+  const offlinePdfs = (atts || []).filter((a) => String(a.filename || "").toLowerCase().endsWith(".pdf"));
+  const [activeSrc, setActiveSrc] = useState<"system" | number>("system");
+  const isGenerated = curRev?.status === "GENERATED";
+  const pdfSrc =
+    activeSrc === "system"
+      ? curRev
+        ? isGenerated
+          ? `/api/quote-revisions/${curRev.id}/pdf/?inline=1`
+          : `/api/quote-revisions/${curRev.id}/preview/?t=${curRev.id}`
+        : ""
+      : `/api/attachments/${activeSrc}/download/?inline=1`;
+
+  return (
+    <Modal
+      wide
+      title={`报价单直观预览 · ${quote.code}（${quote.legal_entity_name}）`}
+      onClose={onClose}
+      foot={
+        <>
+          {curRev && (
+            <>
+              <a className="btn" href={isGenerated ? `/api/quote-revisions/${curRev.id}/pdf/` : `/api/quote-revisions/${curRev.id}/preview/`}>下载 PDF</a>
+              <a className="btn" href={`/api/quote-revisions/${curRev.id}/xlsx/`}>下载 Excel</a>
+            </>
+          )}
+          <button className="btn primary" onClick={() => { onClose(); nav(`/quotes/${quote.id}`); }}>进入报价编辑页 →</button>
+          <button className="btn" onClick={onClose}>关闭</button>
+        </>
+      }
+    >
+      <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
+        <div className="micro">
+          接收客户：<b>{quote.recipient_name}</b>
+          {quote.project_name && <> ｜ 项目：<b>{quote.project_name}</b></>}
+          {" ｜ "}最新含税总计：<b className="num" style={{ color: "#0b7d74" }}>{money(curRev?.total_gross ?? quote.latest?.total_gross)}</b>
+        </div>
+        <div className="rowactions">
+          {revs.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              className={"btn mini " + (activeSrc === "system" && curRev?.id === r.id ? "primary" : "")}
+              onClick={() => { setRevId(r.id); setActiveSrc("system"); }}
+            >
+              V{r.version} {r.status === "GENERATED" ? (r.is_trial ? "试用" : "正式") : "草稿"}
+            </button>
+          ))}
+          {offlinePdfs.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className={"btn mini " + (activeSrc === a.id ? "primary" : "soft")}
+              onClick={() => setActiveSrc(a.id)}
+              title={`查看线下归档 PDF：${a.filename}`}
+            >
+              线下归档：{a.filename.length > 18 ? a.filename.slice(0, 18) + "…" : a.filename}
+            </button>
+          ))}
+        </div>
+      </div>
+      {pdfSrc ? (
+        <iframe className="pdfframe" src={pdfSrc} title={`报价单 ${quote.code}`} />
+      ) : (
+        <div className="empty">暂无可预览的报价版本</div>
+      )}
+    </Modal>
+  );
+}
+
 export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
   const { can } = useAuth();
   const { notify, fail } = useToast();
@@ -672,6 +752,7 @@ export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
     [q, status, effectiveEntity, from, to, unlinked],
   );
   const [view, setView] = useState<"list" | "presets" | "history">("list");
+  const [quickViewQuote, setQuickViewQuote] = useState<any>(null);
 
   const removeQuote = async (x: any) => {
     if (!confirm(`确定删除报价「${x.code}」（${x.recipient_name}）？此操作不可撤销。`)) return;
@@ -742,7 +823,7 @@ export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
             {loading && !list ? <Loading err={err} /> : (
               <div className="tablewrap">
                 <table className="data">
-                  <thead><tr><th>报价编号</th><th>项目</th><th>接收客户</th><th>出具公司</th><th>版本</th><th className="right">最新含税合计</th><th>状态</th><th>报价人</th><th>创建</th>{can("quote.delete") && <th />}</tr></thead>
+                  <thead><tr><th>报价编号</th><th>项目</th><th>接收客户</th><th>出具公司</th><th>版本</th><th className="right">最新含税合计</th><th>状态</th><th>报价人</th><th>创建</th><th /></tr></thead>
                   <tbody>
                     {(list || []).map((x) => (
                       <tr key={x.id}>
@@ -752,14 +833,14 @@ export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
                         <td>{x.revisions.map((r: any) => <span key={r.id} className={"chip " + (r.status === "GENERATED" ? (r.is_trial ? "amber" : "") : "gray")} style={{ marginRight: 3 }} title={r.is_trial ? "试用报价（模板未签收）" : ""}>V{r.version}{r.is_trial ? "试" : ""}</span>)}</td>
                         <td className="right num">{money(x.latest?.total_gross)}</td>
                         <td><Chip s={x.status_label} /></td><td>{x.owner_name}</td><td className="micro">{dt(x.created_at)}</td>
-                        {can("quote.delete") && (
-                          <td className="rowactions">
-                            <button className="btn mini warn" onClick={() => removeQuote(x)}>删除</button>
-                          </td>
-                        )}
+                        <td className="rowactions">
+                          <button className="btn mini primary" onClick={() => setQuickViewQuote(x)}>查看报价单</button>
+                          <Link className="btn mini" to={`/quotes/${x.id}`}>编辑</Link>
+                          {can("quote.delete") && <button className="btn mini warn" onClick={() => removeQuote(x)}>删除</button>}
+                        </td>
                       </tr>
                     ))}
-                    {list && list.length === 0 && <tr><td colSpan={can("quote.delete") ? 10 : 9} className="empty-cell">暂无报价</td></tr>}
+                    {list && list.length === 0 && <tr><td colSpan={10} className="empty-cell">暂无报价</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -780,6 +861,7 @@ export default function Quotes({ entityKey }: { entityKey?: "A" | "B" | "C" }) {
       {modal?.kind === "blank" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} onClose={() => (setModal(null), setPresetProject(undefined))} />}
       {modal?.kind === "preset" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} preset={modal.preset} onClose={() => (setModal(null), setPresetProject(undefined))} />}
       {modal?.kind === "history" && <NewQuote projectId={presetProject} lockedEntityId={lockedEnt?.id} sourceRevision={modal.rev || null} onClose={() => (setModal(null), setPresetProject(undefined))} />}
+      {quickViewQuote && <QuoteQuickViewModal quote={quickViewQuote} onClose={() => setQuickViewQuote(null)} />}
     </>
   );
 }

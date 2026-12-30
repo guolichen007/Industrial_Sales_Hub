@@ -24,11 +24,12 @@ class LegalEntitySerializer(serializers.ModelSerializer):
     contract_signoff = serializers.SerializerMethodField()
     contract_signoff_status = serializers.SerializerMethodField()
     has_logo = serializers.SerializerMethodField()
+    has_stamp = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
         exclude = ["template_verified"]
-        read_only_fields = ["code", "logo_key", "logo_sha256"]
+        read_only_fields = ["code", "logo_key", "logo_sha256", "stamp_key", "stamp_sha256"]
 
     def get_template_version(self, obj):
         from apps.quotations.pdf import TEMPLATE_VERSION
@@ -64,6 +65,9 @@ class LegalEntitySerializer(serializers.ModelSerializer):
     def get_has_logo(self, obj):
         return bool(obj.logo_key)
 
+    def get_has_stamp(self, obj):
+        return bool(obj.stamp_key)
+
 
 class LegalEntityPublicSerializer(serializers.ModelSerializer):
     """无报价/配置权限的角色只看到公司名称与模板标识（用于订单登记、案例署名下拉）。
@@ -73,13 +77,14 @@ class LegalEntityPublicSerializer(serializers.ModelSerializer):
     template_ready = serializers.SerializerMethodField()
     contract_template_signed = serializers.SerializerMethodField()
     has_logo = serializers.SerializerMethodField()
+    has_stamp = serializers.SerializerMethodField()
     template_version = serializers.SerializerMethodField()
 
     class Meta:
         model = LegalEntity
         fields = [
             "id", "code", "name", "short_name", "name_en", "template_key", "active",
-            "template_ready", "contract_template_signed", "has_logo", "template_version",
+            "template_ready", "contract_template_signed", "has_logo", "has_stamp", "template_version",
         ]
 
     def get_contract_template_signed(self, obj):
@@ -90,6 +95,9 @@ class LegalEntityPublicSerializer(serializers.ModelSerializer):
 
     def get_has_logo(self, obj):
         return bool(obj.logo_key)
+
+    def get_has_stamp(self, obj):
+        return bool(obj.stamp_key)
 
     def get_template_version(self, obj):
         from apps.quotations.pdf import TEMPLATE_VERSION
@@ -442,6 +450,59 @@ class LegalEntityViewSet(viewsets.ModelViewSet):
 
             raise NotFound()
         return HttpResponse(read_private(e.logo_key), content_type="image/png")
+
+    @action(detail=True, methods=["post"], url_path="stamp")
+    def stamp(self, request, pk=None):
+        """R13.1：上传或移除公司正式报价/合同电子印章（推荐透明底 PNG；自动重编码保留透明通道，正式非试用 PDF 自动加盖）。"""
+        import io
+        from PIL import Image, UnidentifiedImageError
+        from apps.common.errors import BusinessError
+        from apps.common.pdfkit import sha256_bytes, store_private
+
+        e = self.get_object()
+        if str(request.data.get("clear") or "").lower() in ("1", "true", "yes"):
+            e.stamp_key = ""
+            e.stamp_sha256 = ""
+            e.save(update_fields=["stamp_key", "stamp_sha256"])
+            audit(request, "delete_stamp", "legal_entity", e.id, f"移除 {e.short_name} 正式印章")
+            return Response(LegalEntitySerializer(e).data)
+
+        f = request.FILES.get("file")
+        if not f:
+            raise BusinessError("请选择印章图片（推荐透明底 PNG，≤2MB）", code="no_file", http_status=400)
+        if f.size > 2 * 1024 * 1024:
+            raise BusinessError("印章图片不能超过 2MB", code="too_large", http_status=400)
+        raw = f.read()
+        try:
+            im = Image.open(io.BytesIO(raw))
+            im.verify()
+            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+        except (UnidentifiedImageError, OSError, ValueError):
+            raise BusinessError("无法识别图片文件，请上传 PNG / JPG / WebP 格式印章", code="bad_image", http_status=400)
+        if im.width > 1200 or im.height > 1200:
+            im.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        key = store_private("stamps", png_bytes, ".png")
+        sha = sha256_bytes(png_bytes)
+        e.stamp_key = key
+        e.stamp_sha256 = sha
+        e.save(update_fields=["stamp_key", "stamp_sha256"])
+        audit(request, "upload_stamp", "legal_entity", e.id, f"更新 {e.short_name} 正式印章", {"sha256": sha})
+        return Response(LegalEntitySerializer(e).data)
+
+    @action(detail=True, methods=["get"], url_path="stamp/image", renderer_classes=BINARY_RENDERERS)
+    def stamp_image(self, request, pk=None):
+        from django.http import HttpResponse
+        from apps.common.pdfkit import read_private
+
+        e = self.get_object()
+        if not e.stamp_key or not (can(request.user, "legal_entity.write") or can(request.user, "quote.access")):
+            from rest_framework.exceptions import NotFound
+
+            raise NotFound()
+        return HttpResponse(read_private(e.stamp_key), content_type="image/png")
 
 
 class ContactSerializer(serializers.ModelSerializer):

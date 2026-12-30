@@ -187,7 +187,7 @@ def build_snapshot_from(rev: QuoteRevision, line_objs, trial=False, signoff=None
         "pricing_policy": rev.pricing_policy,
         "show_tax_breakdown": (not gross_basis) or bool(ent.show_tax_columns),
         "legal_entity": {k: getattr(ent, k) for k in ["code", "name", "short_name", "name_en", "address", "address_en", "website", "phone", "fax", "email", "tax_no", "bank_name", "bank_account",
-                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "layout_config",
+                                                       "footer_note", "quote_title", "intro_text", "show_tax_columns", "currency_label", "logo_key", "logo_sha256", "stamp_key", "stamp_sha256", "layout_config",
                                                        "default_terms", "default_valid_days", "default_delivery_terms", "default_payment_terms", "default_warranty"]},
         "layout_config": dict(ent.layout_config or {}),
         "recipient": {"id": q.recipient_id, "name": q.recipient.name},

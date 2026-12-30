@@ -1173,6 +1173,65 @@ function UserPermModal({ user, onClose, onSaved }: { user: any; onClose: () => v
   );
 }
 
+function EntityStampControl({ e, onChanged }: { e: any; onChanged: () => void }) {
+  const { notify, fail } = useToast();
+  const ref = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [tick, setTick] = useState(0);
+  const upload = async (f: File) => {
+    const fd = new FormData();
+    fd.append("file", f);
+    setBusy(true);
+    try {
+      await api(`/legal-entities/${e.id}/stamp/`, { form: fd });
+      notify(`${e.short_name} 正式印章已更新（正式报价 PDF 将自动加盖）`);
+      setTick((x) => x + 1);
+      onChanged();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+      if (ref.current) ref.current.value = "";
+    }
+  };
+  const remove = async () => {
+    if (!confirm(`确定移除「${e.short_name}」的正式印章？`)) return;
+    setBusy(true);
+    try {
+      await post(`/legal-entities/${e.id}/stamp/`, { clear: true });
+      notify("已移除正式印章");
+      onChanged();
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed #dde4ec" }}>
+      <div className="micro" style={{ marginBottom: 4 }}>
+        <b>正式报价印章</b>（仅正式非试用 PDF 自动加盖；推荐透明底 PNG）
+      </div>
+      {e.has_stamp && (
+        <div style={{ marginBottom: 6 }}>
+          <img
+            src={`/api/legal-entities/${e.id}/stamp/image/?t=${e.stamp_sha256 || tick}`}
+            alt={`${e.short_name} 印章`}
+            style={{ height: 58, width: 58, objectFit: "contain", border: "1px solid #e2e8f0", borderRadius: 6, background: "#fff", padding: 3 }}
+          />
+        </div>
+      )}
+      <input ref={ref} type="file" hidden accept=".png,.jpg,.jpeg,.webp" onChange={(ev) => ev.target.files?.[0] && upload(ev.target.files[0])} />
+      <div className="rowactions">
+        <button type="button" className="btn mini soft" disabled={busy} onClick={() => ref.current?.click()}>
+          {busy ? "上传中…" : e.has_stamp ? "更换印章" : "+ 上传公司印章"}
+        </button>
+        {e.has_stamp && <button type="button" className="btn mini warn" disabled={busy} onClick={remove}>移除</button>}
+      </div>
+    </div>
+  );
+}
+
 export default function Settings() {
   const { me, can } = useAuth();
   const { notify, fail } = useToast();
@@ -1244,6 +1303,7 @@ export default function Settings() {
                 <h3>{e.short_name} · 模板 {e.template_key}</h3>
                 <small>{e.name}<br />{e.address}<br />{e.phone}<br />口径：{e.price_basis === "GROSS" ? "含税单价" : "未税单价"} · {e.signoff ? "模板已签收" : <b style={{ color: "#a96336" }}>模板未签收</b>}</small>
                 {can("legal_entity.write") && <div style={{ marginTop: 8 }}><button className="btn mini" onClick={() => setModal({ t: "ent", e })}>编辑信息与条款</button></div>}
+                {can("legal_entity.write") && <EntityStampControl e={e} onChanged={reloadEnts} />}
                 {e.template_version !== undefined && <SignoffPanel e={e} onChanged={reloadEnts} />}
               </div>
             ))}

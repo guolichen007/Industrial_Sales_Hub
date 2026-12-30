@@ -20,9 +20,10 @@ def _xlsx(kind, rows):
 
 
 def test_U09_performance_import_preview_commit_idempotent(client_for):
-    rows = [[f"历史项目{i}", 2020 + i % 5, "华东", "港口", "制动器", "斗轮机", "", "", "", 10000 + i, "", f"HT-{i}"] for i in range(100)]
-    rows.append(["历史项目1", 2021, "华东", "港口", "制动器", "斗轮机", "", "", "", 1, "", "HT-1"])  # 文件内重复
-    rows.append(["", "abc", "", "", "", "", "", "", "", "x", "", ""])  # 错误行
+    # R13.1 新版 14 列台账对齐模板：合同签订日期/所属公司/客户名称/项目名称/地区/行业/主机/产品名称/产品型号/单位/数量/内部金额/实际交付日期/公开简介
+    rows = [[f"{2020 + i % 5}-06-15", "", f"测试客户{i}", f"历史项目{i}", "华东", "港口", "斗轮机", "制动器", f"M-{i}", "台", 2, 10000 + i, "", ""] for i in range(100)]
+    rows.append(["2021-06-15", "", "测试客户1", "历史项目1", "华东", "港口", "斗轮机", "制动器", "M-1", "台", 2, 10001, "", ""])  # 文件内重复
+    rows.append(["abc", "", "", "", "", "", "", "", "", "", "", "x", "", ""])  # 错误行
     c = client_for("assistant")
     data = _xlsx("performances", rows)
     r = c.post("/api/import-batches/preview/", {"kind": "performances", "file": SimpleUploadedFile("p.xlsx", data)}, format="multipart")

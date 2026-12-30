@@ -45,7 +45,7 @@ export default function SearchSelect({ endpoint, params, value, selected, onChan
       setLoading(true);
       setErr("");
       try {
-        const d = await get<any>(endpoint + "?" + qs({ q: query || undefined, page: pageNo, page_size: 20, ...(params || {}) }));
+        const d = await get<any>(endpoint + qs({ q: query || undefined, page: pageNo, page_size: 20, ...(params || {}) }));
         if (mySeq !== seq.current) return; // 旧请求丢弃
         setRows((x) => (append ? [...x, ...d.results] : d.results));
         setHasMore(!!d.has_more);
@@ -61,11 +61,11 @@ export default function SearchSelect({ endpoint, params, value, selected, onChan
     [endpoint, paramsKey]
   );
 
-  // 打开/输入变化 → 300ms 防抖加载第一页
+  // 打开/输入变化 → 150ms 防抖加载第一页
   useEffect(() => {
     if (!open) return;
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => load(q, 1, false), 300);
+    timer.current = setTimeout(() => load(q, 1, false), 150);
     return () => {
       if (timer.current) clearTimeout(timer.current);
     };
@@ -150,7 +150,7 @@ export default function SearchSelect({ endpoint, params, value, selected, onChan
       )}
       {open && (
         <div className="searchselect-panel">
-          {loading && rows.length === 0 && <div className="ss-hint">搜索中…</div>}
+          {loading && <div className="ss-hint">搜索中…</div>}
           {err && (
             <div className="ss-hint err">
               {err}{" "}

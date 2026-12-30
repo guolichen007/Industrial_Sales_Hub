@@ -369,6 +369,7 @@ export default function Contracts({ embedded = false }: { embedded?: boolean }) 
   const [list, reload, loading, err] = useLoad(() => get<Doc[]>(`/contract-documents/${qs({ q, status })}`), [q, status], 30000);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<Doc | null>(null);
   const removeDoc = async (d: Doc) => {
     if (!confirm(`确定删除合同文档「${d.internal_code}」？此操作不可撤销。`)) return;
     try {
@@ -411,6 +412,7 @@ export default function Contracts({ embedded = false }: { embedded?: boolean }) 
                     <td className="micro">{d.signed_on ? dt(d.signed_on) : "—"}{d.external_ref ? ` · ${d.external_ref}` : ""}</td>
                     <td className="rowactions">
                       <button className="btn mini primary" onClick={() => setEditing(d.id)}>打开</button>
+                      <button className="btn mini" onClick={() => setPreviewDoc(d)}>预览 PDF</button>
                       <button className="btn mini" onClick={() => downloadFile(`/contract-documents/${d.id}/pdf/`, undefined, `合同-${d.internal_code}.pdf`)}>下载 PDF</button>
                       {can("contract.delete") && <button className="btn mini warn" onClick={() => removeDoc(d)}>删除</button>}
                     </td>
@@ -424,6 +426,11 @@ export default function Contracts({ embedded = false }: { embedded?: boolean }) 
       </div>
       {creating && <NewContractModal onClose={() => setCreating(false)} onSaved={(id) => (setCreating(false), setEditing(id), reload())} />}
       {editing && <ContractEditor docId={editing} onClose={() => setEditing(null)} onRefresh={reload} />}
+      {previewDoc && (
+        <Modal wide title={`合同预览 · ${previewDoc.internal_code}`} onClose={() => setPreviewDoc(null)}>
+          <iframe className="pdfframe" src={`/api/contract-documents/${previewDoc.id}/pdf/?inline=1`} title={previewDoc.internal_code} />
+        </Modal>
+      )}
     </>
   );
 }

@@ -60,7 +60,7 @@ class CommitView(APIView):
                 raise BusinessError("批次不存在", code="not_found", http_status=404)
             if b.status == "COMMITTED":
                 return Response({"id": b.id, "result": b.result, "already": True})
-            rows, summary = service.validate(b.kind, [{"row": r["row"], "values": r["values"]} for r in b.rows])  # 提交前重新校验
+            rows, summary = service.validate(b.kind, [{"row": r["row"], "values": r["values"], **({"legacy": True} if r.get("legacy") else {})} for r in b.rows])  # 提交前重新校验
             b.result = service.commit(b.kind, rows, request.user)
             b.status, b.committed_at = "COMMITTED", timezone.now()
             b.save()

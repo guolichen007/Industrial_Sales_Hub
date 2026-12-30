@@ -336,6 +336,18 @@ def get_font_profile(profile=None, font_name: str | None = None) -> dict:
     return register_fonts(key)
 
 
+# 常见异体/兼容字映射：当目标模板字体（如 GB2312 楷体/宋体）缺少异体字但包含规范简体字时自动归一，避免单字跳变黑体
+_CJK_VARIANT_MAP = {
+    "徳": "德",
+    "髙": "高",
+    "﨑": "崎",
+    "峯": "峰",
+    "啓": "启",
+    "眞": "真",
+    "內": "内",
+}
+
+
 def _styled_runs(text: str, profile=None, font_name: str | None = None) -> list[tuple[str, str]]:
     """按目标 Profile 的独立 cmap 切分文本，返回 [(role, segment)]，role ∈ {'cjk', 'latin', 'fallback'}。"""
     prof = get_font_profile(profile, font_name=font_name)
@@ -349,6 +361,9 @@ def _styled_runs(text: str, profile=None, font_name: str | None = None) -> list[
     out, cur, cur_role = [], "", None
     for ch in text:
         o = ord(ch)
+        if o not in cjk_cmap and ch in _CJK_VARIANT_MAP and ord(_CJK_VARIANT_MAP[ch]) in cjk_cmap:
+            ch = _CJK_VARIANT_MAP[ch]
+            o = ord(ch)
         if ch.isspace():
             role = cur_role if cur_role is not None else "cjk"
         elif strict_ascii and o < 0x80 and o in lat_cmap:

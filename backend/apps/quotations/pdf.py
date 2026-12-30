@@ -260,6 +260,40 @@ class _Ctx:
         k = min(mw / w, mh / h)
         return Image(io.BytesIO(data), width=w * k, height=h * k)
 
+    def stamp_overlay(self, x_offset=0, y_offset=0, max_size=36 * mm):
+        """正式非试用报价自动在落款处叠加透明公章（试用报价严禁盖章）。"""
+        if self.trial:
+            return None
+        key, sha = self.ent.get("stamp_key"), self.ent.get("stamp_sha256")
+        if not key:
+            return None
+        from reportlab.platypus import Flowable
+        from apps.common.pdfkit import read_private, sha256_bytes
+
+        try:
+            data = read_private(key)
+        except FileNotFoundError:
+            return None
+        if sha and sha256_bytes(data) != sha:
+            return None
+        ir = ImageReader(io.BytesIO(data))
+        w, h = ir.getSize()
+        scale = min(max_size / w, max_size / h)
+        dw, dh = w * scale, h * scale
+
+        class _StampOverlay(Flowable):
+            def __init__(self):
+                super().__init__()
+                self.width = 0
+                self.height = 0
+
+            def draw(self):
+                self.canv.saveState()
+                self.canv.drawImage(ir, x_offset, y_offset, width=dw, height=dh, mask="auto")
+                self.canv.restoreState()
+
+        return _StampOverlay()
+
 
 def _title(ctx, zh, en=None, size=17):
     t = ("【试用】" if ctx.trial else "") + zh
@@ -395,6 +429,9 @@ def _build_a(ctx, W):
     block = [Spacer(1, 4 * mm), ctx.p("Terms and conditions:", ctx.bold)] + term_paras
     if tail_paras:
         block += [Spacer(1, 3 * mm)] + tail_paras
+    stamp = ctx.stamp_overlay(x_offset=W - 44 * mm, y_offset=-4 * mm, max_size=36 * mm)
+    if stamp:
+        block.append(stamp)
     if len(block) <= 18:
         story.append(KeepTogether(block))
     else:
@@ -519,6 +556,9 @@ def _build_b(ctx, W):
     totals_flow = _totals_block(ctx, W, items=[("合计：", ctx.fmt_amount(t["gross"], default_compact=True))], show_upper=True, upper_left=True)
     notes_flow = _note_block(ctx, W, template_key="B")
     sign_block = [Spacer(1, 6 * mm), ctx.p("此致"), Spacer(1, 4 * mm), Paragraph(ctx.mx(ent["name"]), ParagraphStyle("sg", parent=ctx.base, leftIndent=12 * mm))]
+    stamp = ctx.stamp_overlay(x_offset=22 * mm, y_offset=-8 * mm, max_size=36 * mm)
+    if stamp:
+        sign_block.append(stamp)
     if notes_flow and len(assemble_terms_bc(snap, "B")) <= 8:
         story += totals_flow + [KeepTogether(notes_flow + sign_block)]
     elif len(notes_flow) >= 2:
@@ -609,7 +649,7 @@ def _build_c(ctx, W):
     for i, (ln, (name_p, loc_p, main_rmk_p, span_chunks, rh)) in enumerate(zip(snap["lines"], line_plans), 1):
         r = len(rows)
         same = not span_chunks and prev is not None and ln["name"] == prev and (r - start) < 10 and (group_h + rh) <= 100 * mm
-        rows.append([ctx.p(i, ctx.cell_c), "" if same else name_p, loc_p, ctx.p(ln["unit"], ParagraphStyle("ub", parent=ctx.cell_c, fontName=ctx.FB)),
+        rows.append([ctx.p(i, ctx.cell_c), "" if same else name_p, loc_p, ctx.p(ln["unit"], ctx.cell_c),
                      ctx.p(ln["qty_total"], ctx.cell_c),
                      _fit_para(ctx, ctx.fmt_amount(ln["unit_price"], default_compact=True), _aw[5] - 12, ctx.cell_c),   # 单价列（可加宽）
                      _fit_para(ctx, ctx.fmt_amount(ln["amount"], default_compact=True), _aw[6] - 12, ctx.cell_c),        # 总价列（可加宽）
@@ -661,15 +701,17 @@ def _build_c(ctx, W):
     notes_flow = _note_block(ctx, W, template_key="C")
     sign = Table([["", ctx.p(ent["name"])], ["", ctx.p(snap["quote_date"])]], colWidths=[W * 0.62, W * 0.38])
     sign.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    stamp_c = ctx.stamp_overlay(x_offset=W * 0.66, y_offset=-6 * mm, max_size=36 * mm)
+    sign_tail = [Spacer(1, 6 * mm), sign] + ([stamp_c] if stamp_c else [])
     # 避免末尾仅公司名与日期孤立占满一页：常规条款整体分组；条款较多时将末 2 条与落款绑定；无条款时将合计末项与落款绑定
     if notes_flow and len(assemble_terms_bc(snap, "C")) <= 8:
-        story += totals_flow + [KeepTogether(notes_flow + [Spacer(1, 6 * mm), sign])]
+        story += totals_flow + [KeepTogether(notes_flow + sign_tail)]
     elif len(notes_flow) >= 2:
-        story += totals_flow + notes_flow[:-2] + [KeepTogether(notes_flow[-2:] + [Spacer(1, 6 * mm), sign])]
+        story += totals_flow + notes_flow[:-2] + [KeepTogether(notes_flow[-2:] + sign_tail)]
     elif totals_flow:
-        story += totals_flow[:-1] + [KeepTogether(totals_flow[-1:] + notes_flow + [Spacer(1, 6 * mm), sign])]
+        story += totals_flow[:-1] + [KeepTogether(totals_flow[-1:] + notes_flow + sign_tail)]
     else:
-        story += [Spacer(1, 6 * mm), KeepTogether([sign])]
+        story += [KeepTogether(sign_tail)]
     return story
 
 
